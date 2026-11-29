@@ -1,0 +1,33 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+          package-manager-cache: false
+
+      - run: npm ci
+
+      - run: npm run check
+
+      - run: npm test
+
+      - name: 预览 tarball 内容
+        run: npm pack --dry-run
+
+      - name: 校验 tarball 内容
+        run: npm run pack:check

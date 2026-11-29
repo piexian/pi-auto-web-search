@@ -11,9 +11,23 @@
   "type": "module",
   "license": "MIT",
   "author": "Earendil",
+  "homepage": "https://github.com/piexian/pi-auto-web-search#readme",
+  "bugs": {
+    "url": "https://github.com/piexian/pi-auto-web-search/issues"
+  },
   "repository": {
     "type": "git",
     "url": "https://github.com/piexian/pi-auto-web-search.git"
+  },
+  "files": [
+    "extensions",
+    "src",
+    "README.md",
+    "CHANGELOG.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=22.19.0"
   },
   "pi": {
     "extensions": [
@@ -22,7 +36,8 @@
   },
   "scripts": {
     "check": "tsc --noEmit",
-    "test": "node --test tests/*.test.ts"
+    "test": "node --test tests/*.test.ts",
+    "pack:check": "node scripts/pack-check.mjs"
   },
   "dependencies": {
     "comment-json": "^4.2.5"

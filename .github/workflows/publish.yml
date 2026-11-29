@@ -1,0 +1,44 @@
+name: Publish
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+          registry-url: "https://registry.npmjs.org"
+          package-manager-cache: false
+
+      - name: 校验 tag 与 package 版本一致
+        run: |
+          version=$(node -p 'require("./package.json").version')
+          if [ "${GITHUB_REF_NAME#v}" != "$version" ]; then
+            echo "tag ${GITHUB_REF_NAME} 与 package.json 的版本 $version 不一致" >&2
+            exit 1
+          fi
+
+      - run: npm ci
+
+      - run: npm run check
+
+      - run: npm test
+
+      - name: 预览 tarball 内容
+        run: npm pack --dry-run
+
+      - name: 校验 tarball 内容
+        run: npm run pack:check
+
+      - name: 通过 npm trusted publishing 发布
+        run: npm publish
