@@ -1,0 +1,391 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { ExtensionAPI, ExtensionCommandContext, ExtensionToolContext, Theme } from "@earendil-works/pi-coding-agent";
+import extension from "../extensions/web-search.ts";
+import { createFetchTool, createSearchCommand, createSearchTool, SearchRuntime, statusText } from "../src/tools.ts";
+import { sendJson, startMockServer } from "./mock-server.ts";
+
+const ENV: NodeJS.ProcessEnv = {};
+
+const theme = {
+	fg: (_color: string, text: string) => text,
+	bold: (text: string) => text,
+} as unknown as Theme;
+
+const TOOL_CONTEXT = { cwd: process.cwd() } as unknown as ExtensionToolContext;
+
+interface Harness {
+	dir: string;
+	configPath: string;
+	runtime: SearchRuntime;
+}
+
+function harness(instances: Record<string, unknown>[], extra: Record<string, unknown> = {}): Harness {
+	const dir = mkdtempSync(join(tmpdir(), "pi-search-tools-"));
+	const configPath = join(dir, "search.json");
+	writeFileSync(configPath, `${JSON.stringify({ instances, ...extra }, null, 2)}\n`, "utf8");
+	return { dir, configPath, runtime: new SearchRuntime({ configPath, env: ENV }) };
+}
+
+function anysearchInstance(id: string, base: string): Record<string, unknown> {
+	return { id, preset: "anysearch", mode: "sdk", baseUrl: base, keys: [] };
+}
+
+function searchBody(results: { title: string; url: string; snippet?: string; content?: string }[]): unknown {
+	return { code: 0, message: "ok", data: { results } };
+}
+
+function extractBody(title: string, content: string): unknown {
+	return { code: 0, message: "ok", data: { title, content } };
+}
+
+function renderOptions(expanded: boolean) {
+	return { expanded, isPartial: false };
+}
+
+function textOf(content: readonly { type: string; text?: string }[]): string {
+	const first = content[0];
+	return first?.type === "text" ? first.text ?? "" : "";
+}
+
+function render(component: { render(width: number): readonly string[] }): string {
+	return component.render(80).join("\n");
+}
+
+async function waitFor(check: () => boolean, timeoutMs = 1_000): Promise<boolean> {
+	const started = Date.now();
+	while (Date.now() - started < timeoutMs) {
+		if (check()) return true;
+		await new Promise((resolve) => setTimeout(resolve, 10));
+	}
+	return check();
+}
+
+test("扩展注册两个工具与 /search 命令", () => {
+	const tools: string[] = [];
+	const commands: string[] = [];
+	const fake = {
+		registerTool: (tool: { name: string }) => tools.push(tool.name),
+		registerCommand: (name: string) => commands.push(name),
+	} as unknown as ExtensionAPI;
+
+	extension(fake);
+
+	assert.deepEqual(tools, ["web-search", "web-fetch"]);
+	assert.deepEqual(commands, ["search"]);
+});
+
+test("工具参数按计划暴露必填项与 limit 范围", () => {
+	const runtime = new SearchRuntime({ configPath: join(tmpdir(), "unused-search.json"), env: ENV });
+	const search = createSearchTool(runtime);
+	const fetch = createFetchTool(runtime);
+	const searchSchema = search.parameters as { required: string[]; properties: Record<string, { minimum?: number; maximum?: number }> };
+	const fetchSchema = fetch.parameters as { required: string[]; properties: Record<string, unknown> };
+
+	assert.deepEqual(searchSchema.required, ["query"]);
+	assert.deepEqual(fetchSchema.required, ["url"]);
+	assert.equal(searchSchema.properties.limit?.minimum, 1);
+	assert.equal(searchSchema.properties.limit?.maximum, 20);
+	assert.ok(search.outputSchema, "web-search 应声明 outputSchema");
+	assert.ok(fetch.outputSchema, "web-fetch 应声明 outputSchema");
+});
+
+test("真实本地服务上搜索返回统一结果与渲染摘要", async (t) => {
+	const server = await startMockServer((_request, response) =>
+		sendJson(response, 200, searchBody([
+			{ title: "Pi 文档", url: "https://example.com/pi", snippet: "pi 的扩展说明" },
+			{ title: "第二条", url: "https://example.com/two", snippet: "第二段摘要" },
+		])),
+	);
+	t.after(() => server.close());
+	const { dir, runtime } = harness([anysearchInstance("main", server.base)]);
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+	const tool = createSearchTool(runtime);
+	const result = await tool.execute("call-1", { query: "pi 扩展", limit: 2 }, undefined, undefined, TOOL_CONTEXT);
+
+	assert.equal(result.isError, undefined);
+	assert.match(textOf(result.content), /实例 main（anysearch）/);
+	assert.match(textOf(result.content), /https:\/\/example\.com\/pi/);
+	assert.equal(result.details.instance, "main");
+	assert.equal(result.details.count, 2);
+	assert.equal(result.details.degraded, false);
+	assert.ok(result.details.elapsedMs >= 0);
+	const structured = result.structuredContent as { results: { url: string; instance: string }[] };
+	assert.equal(structured.results[0]?.url, "https://example.com/pi");
+	assert.equal(structured.results[0]?.instance, "main");
+
+	const summary = render(tool.renderResult!(result, renderOptions(false), theme, {} as never));
+	assert.match(summary, /main/);
+	assert.match(summary, /2 条/);
+	assert.match(summary, /ms|s/);
+
+	const expanded = render(tool.renderResult!(result, renderOptions(true), theme, {} as never));
+	assert.match(expanded, /Pi 文档/);
+});
+
+test("instance 指定与 chain 覆盖都只打目标实例", async (t) => {
+	const first = await startMockServer((_request, response) =>
+		sendJson(response, 200, searchBody([{ title: "first", url: "https://example.com/first" }])),
+	);
+	const second = await startMockServer((_request, response) =>
+		sendJson(response, 200, searchBody([{ title: "second", url: "https://example.com/second" }])),
+	);
+	t.after(() => first.close());
+	t.after(() => second.close());
+	const { dir, runtime } = harness([anysearchInstance("a", first.base), anysearchInstance("b", second.base)]);
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+	const tool = createSearchTool(runtime);
+	const byInstance = await tool.execute("call-1", { query: "q", instance: "b" }, undefined, undefined, TOOL_CONTEXT);
+	assert.equal(byInstance.details.instance, "b");
+	assert.equal(first.requests.length, 0);
+	assert.equal(second.requests.length, 1);
+
+	const byChain = await tool.execute("call-2", { query: "q", chain: ["b"] }, undefined, undefined, TOOL_CONTEXT);
+	assert.equal(byChain.details.instance, "b");
+	assert.equal(first.requests.length, 0);
+	assert.equal(second.requests.length, 2);
+});
+
+test("链上首实例失败后换下一个并标记降级", async (t) => {
+	const down = await startMockServer((_request, response) => sendJson(response, 500, { detail: "boom" }));
+	const up = await startMockServer((_request, response) =>
+		sendJson(response, 200, searchBody([{ title: "ok", url: "https://example.com/ok" }])),
+	);
+	t.after(() => down.close());
+	t.after(() => up.close());
+	const { dir, runtime } = harness([anysearchInstance("a", down.base), anysearchInstance("b", up.base)], {
+		defaultChain: ["a", "b"],
+	});
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+	const tool = createSearchTool(runtime);
+	const result = await tool.execute("call-1", { query: "q" }, undefined, undefined, TOOL_CONTEXT);
+
+	assert.equal(result.details.instance, "b");
+	assert.equal(result.details.degraded, true);
+	assert.match(textOf(result.content), /已降级/);
+	assert.match(render(tool.renderResult!(result, renderOptions(false), theme, {} as never)), /降级/);
+});
+
+test("全部实例失败时返回错误与逐项原因，不返回空结果", async (t) => {
+	const first = await startMockServer((_request, response) => sendJson(response, 500, { detail: "boom" }));
+	const second = await startMockServer((_request, response) => sendJson(response, 500, { detail: "boom" }));
+	t.after(() => first.close());
+	t.after(() => second.close());
+	const { dir, runtime } = harness([anysearchInstance("a", first.base), anysearchInstance("b", second.base)], {
+		defaultChain: ["a", "b"],
+	});
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+	const tool = createSearchTool(runtime);
+	const result = await tool.execute("call-1", { query: "q" }, undefined, undefined, TOOL_CONTEXT);
+
+	assert.equal(result.isError, true);
+	assert.equal(result.details.count, 0);
+	assert.equal(result.structuredContent, undefined);
+	const text = textOf(result.content);
+	assert.match(text, /a: server/);
+	assert.match(text, /b: server/);
+	assert.match(render(tool.renderResult!(result, renderOptions(false), theme, {} as never)), /失败/);
+});
+
+test("没有可用实例时提示去 /search 配置", async (t) => {
+	const { dir, runtime } = harness([]);
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+	const result = await createSearchTool(runtime).execute("call-1", { query: "q" }, undefined, undefined, TOOL_CONTEXT);
+
+	assert.equal(result.isError, true);
+	const text = textOf(result.content);
+	assert.match(text, /没有可调用的实例/);
+	assert.match(text, /\/search/);
+});
+
+test("取消后请求停止并返回取消提示", async (t) => {
+	let closed = false;
+	const server = await startMockServer((_request, response) => {
+		response.on("close", () => {
+			closed = true;
+		});
+	});
+	t.after(() => server.close());
+	const { dir, runtime } = harness([anysearchInstance("slow", server.base)]);
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+	const controller = new AbortController();
+	const pending = createSearchTool(runtime).execute(
+		"call-1",
+		{ query: "q" },
+		controller.signal,
+		undefined,
+		TOOL_CONTEXT,
+	);
+	setTimeout(() => controller.abort(), 50);
+	const result = await pending;
+
+	assert.equal(result.isError, true);
+	assert.equal(textOf(result.content), "请求已取消");
+	assert.equal(server.requests.length, 1);
+	assert.equal(await waitFor(() => closed), true);
+});
+
+test("抓取返回 markdown 与截断标记", async (t) => {
+	const server = await startMockServer((_request, response) =>
+		sendJson(response, 200, extractBody("示例站", "# 标题\n\n正文内容")),
+	);
+	t.after(() => server.close());
+	const { dir, runtime } = harness([anysearchInstance("main", server.base)], { fetchChain: ["main"] });
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+	const tool = createFetchTool(runtime);
+	const result = await tool.execute(
+		"call-1",
+		{ url: "https://example.com/page" },
+		undefined,
+		undefined,
+		TOOL_CONTEXT,
+	);
+
+	assert.equal(result.isError, undefined);
+	assert.equal(result.details.instance, "main");
+	assert.match(textOf(result.content), /# 标题/);
+	assert.equal(result.details.chars, "# 标题\n\n正文内容".length);
+	const structured = result.structuredContent as { format: string; truncated: boolean };
+	assert.equal(structured.format, "markdown");
+	assert.equal(structured.truncated, false);
+	assert.match(render(tool.renderResult!(result, renderOptions(true), theme, {} as never)), /示例站/);
+});
+
+test("抓取 text 格式去掉 markdown 标记，未支持的格式明确报错", async (t) => {
+	const server = await startMockServer((_request, response) =>
+		sendJson(response, 200, extractBody("示例站", "# 标题\n\n**加粗** 与 [链接](https://example.com)")),
+	);
+	t.after(() => server.close());
+	const { dir, runtime } = harness([anysearchInstance("main", server.base)], { fetchChain: ["main"] });
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+	const tool = createFetchTool(runtime);
+	const text = await tool.execute(
+		"call-1",
+		{ url: "https://example.com/page", format: "text" },
+		undefined,
+		undefined,
+		TOOL_CONTEXT,
+	);
+	assert.doesNotMatch(textOf(text.content), /^# /);
+	assert.match(textOf(text.content), /加粗/);
+
+	const html = await tool.execute(
+		"call-2",
+		{ url: "https://example.com/page", format: "html" },
+		undefined,
+		undefined,
+		TOOL_CONTEXT,
+	);
+	assert.equal(html.isError, true);
+	assert.match(textOf(html.content), /format html 尚未支持/);
+
+	const schema = await tool.execute(
+		"call-3",
+		{ url: "https://example.com/page", schema: { fields: ["title"] } },
+		undefined,
+		undefined,
+		TOOL_CONTEXT,
+	);
+	assert.equal(schema.isError, true);
+	assert.match(textOf(schema.content), /schema 需要 JSON 抓取能力/);
+	assert.equal(server.requests.length, 1);
+});
+
+test("配置未变时复用服务，改动后重建", async (t) => {
+	const server = await startMockServer((_request, response) =>
+		sendJson(response, 200, searchBody([{ title: "ok", url: "https://example.com/ok" }])),
+	);
+	t.after(() => server.close());
+	const { dir, configPath, runtime } = harness([anysearchInstance("main", server.base)]);
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+	const first = runtime.snapshot().service;
+	assert.equal(runtime.snapshot().service, first);
+
+	writeFileSync(
+		configPath,
+		`${JSON.stringify({ instances: [anysearchInstance("main", server.base)], defaultChain: ["main"] }, null, 2)}\n`,
+		"utf8",
+	);
+	const bumped = new Date(Date.now() + 5_000);
+	utimesSync(configPath, bumped, bumped);
+
+	const second = runtime.snapshot();
+	assert.notEqual(second.service, first);
+	assert.deepEqual(second.config.searchChain, ["main"]);
+});
+
+test("/search 列出实例状态与配置提示", async (t) => {
+	const empty = harness([]);
+	t.after(() => rmSync(empty.dir, { recursive: true, force: true }));
+	assert.match(statusText(empty.runtime), /还没有实例/);
+	assert.match(statusText(empty.runtime), /anysearch/);
+
+	const configured = harness(
+		[
+			anysearchInstance("main", "http://127.0.0.1:9"),
+			{ id: "tavily-pool", preset: "tavily", mode: "pool", baseUrl: "https://tavily.example.com", keys: ["${UNSET_KEY}"] },
+			{ id: "off", preset: "anysearch", mode: "sdk", keys: [], enabled: false },
+		],
+		{ defaultChain: ["main"], fetchChain: ["main"] },
+	);
+	t.after(() => rmSync(configured.dir, { recursive: true, force: true }));
+
+	const text = statusText(configured.runtime);
+	assert.match(text, /main\s+anysearch · sdk · 已配置/);
+	assert.match(text, /tavily-pool\s+tavily · pool · 未配置（凭证变量未设置：UNSET_KEY）/);
+	assert.match(text, /off\s+anysearch · sdk · 已禁用/);
+	assert.match(text, /搜索链：main/);
+	assert.match(text, /抓取链：main/);
+	assert.match(text, /\/search test/);
+
+	writeFileSync(configured.configPath, "{ not json", "utf8");
+	const bumped = new Date(Date.now() + 10_000);
+	utimesSync(configured.configPath, bumped, bumped);
+	assert.match(statusText(configured.runtime), /读取失败/);
+});
+
+test("/search 命令列状态、测试连接与用法提示", async (t) => {
+	const server = await startMockServer((_request, response) =>
+		sendJson(response, 200, searchBody([{ title: "ok", url: "https://example.com/ok" }])),
+	);
+	t.after(() => server.close());
+	const { dir, runtime } = harness([anysearchInstance("main", server.base)]);
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+	const notices: { message: string; type?: string }[] = [];
+	const ctx = {
+		ui: {
+			notify: (message: string, type?: string) => notices.push({ message, type }),
+		},
+	} as unknown as ExtensionCommandContext;
+	const command = createSearchCommand(runtime);
+
+	await command.handler("", ctx);
+	assert.equal(notices.at(-1)?.type, "info");
+	assert.match(notices.at(-1)?.message ?? "", /实例：/);
+
+	await command.handler("test", ctx);
+	assert.equal(notices.at(-1)?.type, "info");
+	assert.match(notices.at(-1)?.message ?? "", /连接正常：main（anysearch）/);
+	assert.equal(server.requests.length, 1);
+
+	await command.handler("test missing", ctx);
+	assert.equal(notices.at(-1)?.type, "error");
+	assert.match(notices.at(-1)?.message ?? "", /未知实例/);
+
+	await command.handler("bogus", ctx);
+	assert.equal(notices.at(-1)?.type, "warning");
+	assert.match(notices.at(-1)?.message ?? "", /用法：\/search/);
+});

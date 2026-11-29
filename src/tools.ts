@@ -1,0 +1,513 @@
+import { statSync } from "node:fs";
+import type { ExtensionCommandContext, Theme, ToolDefinition } from "@earendil-works/pi-coding-agent";
+import type { JsonValue } from "@earendil-works/pi-ai";
+import { Text } from "@earendil-works/pi-tui";
+import { Type, type Static } from "typebox";
+import { callableInstance, ConfigStore, type LoadedConfig } from "./config.ts";
+import { DEFAULT_CONFIG_PATH } from "./cloudflare-oauth.ts";
+import { HttpClient, ProviderError } from "./http.ts";
+import { SearchService, type ExtractResponse, type SearchResponse } from "./search-service.ts";
+import type { SearchResult } from "./adapters/types.ts";
+
+/** 单条摘要在工具输出里的上限，避免把长正文全部塞回模型上下文。 */
+const SNIPPET_CHARS = 400;
+
+/** contents 为 markdown 时单条结果的正文上限。 */
+const CONTENT_CHARS = 2_000;
+
+/** 抓取正文上限；超出部分截断并在结果里标注。 */
+const FETCH_CHARS = 12_000;
+
+/** 工具支持的搜索与抓取结果格式。 */
+const FETCH_FORMATS = ["markdown", "text", "html", "json", "links"] as const;
+
+type FetchFormat = (typeof FETCH_FORMATS)[number];
+
+/** 配置文件路径：默认 ~/.pi/agent/search.json，PI_SEARCH_CONFIG 供测试与临时配置覆盖。 */
+export function resolveConfigPath(env: NodeJS.ProcessEnv = process.env): string {
+	return env.PI_SEARCH_CONFIG ?? DEFAULT_CONFIG_PATH;
+}
+
+/** 搜索与抓取工具的运行期状态：配置未变时复用同一个 HttpClient，冷却与并发闸门才能跨调用生效。 */
+export class SearchRuntime {
+	readonly configPath: string;
+	private readonly store: ConfigStore;
+	private readonly env: NodeJS.ProcessEnv;
+	private loaded?: { signature: string; config: LoadedConfig; service: SearchService };
+
+	constructor(options: { configPath: string; env?: NodeJS.ProcessEnv }) {
+		this.configPath = options.configPath;
+		this.store = new ConfigStore(options.configPath);
+		this.env = options.env ?? process.env;
+	}
+
+	/** 读取配置并返回服务；文件改动后重建，解析失败时直接抛出配置错误。 */
+	snapshot(): { config: LoadedConfig; service: SearchService } {
+		const signature = this.signature();
+		if (this.loaded?.signature !== signature) {
+			const config = this.store.load(this.env);
+			const service = new SearchService(config, new HttpClient(config, { env: this.env }));
+			this.loaded = { signature, config, service };
+		}
+		return this.loaded;
+	}
+
+	private signature(): string {
+		try {
+			const stats = statSync(this.configPath);
+			return `${stats.mtimeMs}:${stats.size}`;
+		} catch {
+			return "missing";
+		}
+	}
+}
+
+/** 纯 enum 的字符串枚举：各供应商都接受，且能保留字面量类型。 */
+function stringEnum<const T extends readonly string[]>(values: T, description: string) {
+	return Type.Unsafe<T[number]>({ type: "string", enum: [...values], description });
+}
+
+/** 搜索工具参数。 */
+const searchParameters = Type.Object({
+	query: Type.String({ description: "搜索关键词" }),
+	instance: Type.Optional(Type.String({ description: "指定实例 id，跳过默认链" })),
+	chain: Type.Optional(Type.Array(Type.String(), { description: "临时覆盖实例顺序" })),
+	limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 20, description: "结果条数，默认 10，上限 20" })),
+	domains: Type.Optional(Type.Array(Type.String(), { description: "只保留这些域名" })),
+	excludeDomains: Type.Optional(Type.Array(Type.String(), { description: "排除这些域名" })),
+	freshness: Type.Optional(stringEnum(["day", "week", "month", "year"] as const, "结果时间范围")),
+	contents: Type.Optional(stringEnum(["none", "summary", "markdown"] as const, "结果正文的形式")),
+	answer: Type.Optional(Type.Boolean({ description: "同时返回整理后的答案，仅部分供应商支持" })),
+});
+
+/** 抓取工具参数。 */
+const fetchParameters = Type.Object({
+	url: Type.String({ description: "要抓取的 http(s) 地址" }),
+	format: Type.Optional(stringEnum(FETCH_FORMATS, "返回格式，当前支持 markdown 与 text")),
+	schema: Type.Optional(
+		Type.Record(Type.String(), Type.Unknown(), { description: "JSON 抓取的结构，当前适配器尚未提供" }),
+	),
+	instance: Type.Optional(Type.String({ description: "指定实例 id，跳过默认抓取链" })),
+});
+
+/** 搜索工具的结构化输出。 */
+const searchOutput = Type.Object({
+	query: Type.String(),
+	instance: Type.String(),
+	providerUsed: Type.String(),
+	degraded: Type.Boolean(),
+	elapsedMs: Type.Number(),
+	notes: Type.Array(Type.String()),
+	answer: Type.Optional(Type.String()),
+	results: Type.Array(
+		Type.Object({
+			title: Type.String(),
+			url: Type.String(),
+			instance: Type.String(),
+			providerUsed: Type.String(),
+			snippet: Type.Optional(Type.String()),
+			content: Type.Optional(Type.String()),
+			date: Type.Optional(Type.String()),
+			score: Type.Optional(Type.Number()),
+			degraded: Type.Optional(Type.Boolean()),
+		}),
+	),
+});
+
+/** 抓取工具的结构化输出。 */
+const fetchOutput = Type.Object({
+	url: Type.String(),
+	instance: Type.String(),
+	providerUsed: Type.String(),
+	degraded: Type.Boolean(),
+	elapsedMs: Type.Number(),
+	format: Type.String(),
+	chars: Type.Number(),
+	truncated: Type.Boolean(),
+	notes: Type.Array(Type.String()),
+	title: Type.Optional(Type.String()),
+	content: Type.String(),
+});
+
+type SearchParams = Static<typeof searchParameters>;
+
+type FetchParams = Static<typeof fetchParameters>;
+
+/** 搜索工具的结果详情，供 TUI 渲染与测试使用。 */
+export interface SearchDetails {
+	instance: string;
+	count: number;
+	elapsedMs: number;
+	degraded: boolean;
+	items: string[];
+	error?: string;
+}
+
+/** 抓取工具的结果详情。 */
+export interface FetchDetails {
+	instance: string;
+	chars: number;
+	elapsedMs: number;
+	degraded: boolean;
+	title?: string;
+	error?: string;
+}
+
+function messageOf(error: unknown): string {
+	return error instanceof Error ? error.message : String(error);
+}
+
+/** 把失败翻译成用户能读懂的一句话，不重复上游 body。 */
+export function failureText(error: unknown, configPath: string): string {
+	if (error instanceof ProviderError) {
+		const parts = [error.message];
+		if (error.requestId) parts.push(`请求 ${error.requestId}`);
+		if (error.retryAfter !== undefined) parts.push(`建议 ${error.retryAfter}s 后重试`);
+		const text = parts.join("；");
+		if (error.code === "aborted") return "请求已取消";
+		if (error.message.includes("没有可调用的实例") || error.message.includes("实例不可用")) {
+			return `${text}。运行 /search 查看实例状态（${configPath}）`;
+		}
+		return text;
+	}
+	return `读取配置或请求失败：${messageOf(error)}。运行 /search 查看实例状态（${configPath}）`;
+}
+
+function clip(text: string, limit: number): string {
+	const value = text.trim();
+	return value.length > limit ? `${value.slice(0, limit)}…` : value;
+}
+
+/** 秒级与毫秒级的时长写法。 */
+function formatDuration(elapsedMs: number): string {
+	return elapsedMs < 1_000 ? `${elapsedMs} ms` : `${(elapsedMs / 1_000).toFixed(1)} s`;
+}
+
+/** markdown 转纯文本：去掉标题、强调、链接与代码围栏标记，保留正文。 */
+function toPlainText(markdown: string): string {
+	return markdown
+		.replace(/```[^\n]*\n([\s\S]*?)```/g, "$1")
+		.replace(/!\[([^\]]*)\]\([^)]*\)/g, "$1")
+		.replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")
+		.replace(/^\s{0,3}#{1,6}\s+/gm, "")
+		.replace(/(\*\*|__)(.*?)\1/g, "$2")
+		.replace(/`([^`]*)`/g, "$1")
+		.replace(/^\s*>\s?/gm, "")
+		.replace(/\n{3,}/g, "\n\n")
+		.trim();
+}
+
+/** 单条结果的 JSON 形态，作为 structuredContent 的一部分。 */
+function resultJson(item: SearchResult): Record<string, JsonValue> {
+	const json: Record<string, JsonValue> = {
+		title: item.title,
+		url: item.url,
+		instance: item.instance,
+		providerUsed: item.providerUsed,
+	};
+	if (item.snippet !== undefined) json.snippet = item.snippet;
+	if (item.content !== undefined) json.content = item.content;
+	if (item.date !== undefined) json.date = item.date;
+	if (item.score !== undefined) json.score = item.score;
+	if (item.degraded !== undefined) json.degraded = item.degraded;
+	return json;
+}
+
+/** 模型看到的搜索结果文本。 */
+function searchText(response: SearchResponse, elapsedMs: number): string {
+	const lines = [
+		`实例 ${response.instance}（${response.providerUsed}）`,
+		`${response.results.length} 条结果，耗时 ${formatDuration(elapsedMs)}${response.degraded ? "，已降级" : ""}`,
+	];
+	if (response.answer) lines.push("", `答案：${response.answer}`);
+	response.results.forEach((item, index) => {
+		lines.push("", `${index + 1}. ${item.title}`, `   ${item.url}`);
+		if (item.date) lines.push(`   日期：${item.date}`);
+		const body = item.snippet ?? item.content;
+		if (body) lines.push(`   ${clip(body, item.snippet ? SNIPPET_CHARS : CONTENT_CHARS)}`);
+	});
+	if (response.notes.length > 0) lines.push("", `备注：${response.notes.join("；")}`);
+	return lines.join("\n");
+}
+
+/** 模型看到的抓取结果文本。 */
+function fetchText(response: ExtractResponse, content: string, truncated: boolean): string {
+	const lines = [`实例 ${response.instance}（${response.providerUsed}）`, `地址：${response.url}`];
+	if (response.title) lines.push(`标题：${response.title}`);
+	lines.push("", content);
+	if (truncated) lines.push("", `正文已截断到 ${FETCH_CHARS} 字符`);
+	if (response.notes.length > 0) lines.push("", `备注：${response.notes.join("；")}`);
+	return lines.join("\n");
+}
+
+/** 搜索结果的 TUI 摘要：实例、结果数、耗时、是否降级。 */
+function searchSummary(details: SearchDetails, theme: Theme, expanded: boolean): string {
+	if (details.error) return theme.fg("error", `失败：${details.error}`);
+	let text =
+		theme.fg("accent", details.instance) +
+		theme.fg("dim", ` · ${details.count} 条 · ${formatDuration(details.elapsedMs)}`);
+	if (details.degraded) text += theme.fg("warning", " · 降级");
+	if (expanded && details.items.length > 0) {
+		text += `\n${details.items.map((item) => theme.fg("muted", item)).join("\n")}`;
+	}
+	return text;
+}
+
+/** 抓取结果的 TUI 摘要。 */
+function fetchSummary(details: FetchDetails, theme: Theme, expanded: boolean): string {
+	if (details.error) return theme.fg("error", `失败：${details.error}`);
+	let text =
+		theme.fg("accent", details.instance) +
+		theme.fg("dim", ` · ${details.chars} 字符 · ${formatDuration(details.elapsedMs)}`);
+	if (details.degraded) text += theme.fg("warning", " · 降级");
+	if (expanded && details.title) text += `\n${theme.fg("muted", details.title)}`;
+	return text;
+}
+
+/** 搜索工具：参数校验交由 search-service，这里只负责翻译错误与组织输出。 */
+export function createSearchTool(runtime: SearchRuntime): ToolDefinition<typeof searchParameters, SearchDetails> {
+	return {
+		name: "web-search",
+		label: "Web Search",
+		description: "搜索互联网，结果是带实例来源的统一格式；失败会说明原因，不会返回空结果。",
+		promptSnippet: "Search the web through the configured provider chain",
+		promptGuidelines: [
+			"Use web-search for internet searches and cite the returned urls.",
+			"Use web-fetch when a page's full content is needed instead of a snippet.",
+		],
+		parameters: searchParameters,
+		outputSchema: searchOutput,
+		async execute(_toolCallId, params: SearchParams, signal) {
+			const started = Date.now();
+			try {
+				const { service } = runtime.snapshot();
+				const response = await service.search({
+					query: params.query,
+					limit: params.limit,
+					domains: params.domains,
+					excludeDomains: params.excludeDomains,
+					freshness: params.freshness,
+					contents: params.contents,
+					answer: params.answer,
+					instance: params.instance,
+					chain: params.chain,
+					signal,
+				});
+				const elapsedMs = Date.now() - started;
+				return {
+					content: [{ type: "text", text: searchText(response, elapsedMs) }],
+					details: {
+						instance: response.instance,
+						count: response.results.length,
+						elapsedMs,
+						degraded: response.degraded,
+						items: response.results.map((item) => item.title),
+					},
+					structuredContent: {
+						query: params.query,
+						instance: response.instance,
+						providerUsed: response.providerUsed,
+						degraded: response.degraded,
+						elapsedMs,
+						notes: response.notes,
+						...(response.answer === undefined ? {} : { answer: response.answer }),
+						results: response.results.map(resultJson),
+					},
+				};
+			} catch (error) {
+				const message = failureText(error, runtime.configPath);
+				return {
+					content: [{ type: "text", text: message }],
+					details: {
+						instance: "",
+						count: 0,
+						elapsedMs: Date.now() - started,
+						degraded: false,
+						items: [],
+						error: message,
+					},
+					isError: true,
+				};
+			}
+		},
+		renderCall(args, theme) {
+			let text = theme.fg("toolTitle", theme.bold("web-search ")) + theme.fg("muted", `"${args.query}"`);
+			const hints = [args.instance && `实例 ${args.instance}`, args.limit !== undefined && `${args.limit} 条`];
+			const visible = hints.filter((hint): hint is string => Boolean(hint));
+			if (visible.length > 0) text += theme.fg("dim", ` · ${visible.join(" · ")}`);
+			return new Text(text, 0, 0);
+		},
+		renderResult(result, { expanded }, theme) {
+			return new Text(searchSummary(result.details, theme, expanded), 0, 0);
+		},
+	};
+}
+
+/** 抓取工具：正文截断后返回，格式不支持时明确报错。 */
+export function createFetchTool(runtime: SearchRuntime): ToolDefinition<typeof fetchParameters, FetchDetails> {
+	return {
+		name: "web-fetch",
+		label: "Web Fetch",
+		description: "抓取单个网页的正文；默认返回 markdown，可转纯文本。",
+		promptSnippet: "Fetch a web page as markdown or plain text",
+		parameters: fetchParameters,
+		outputSchema: fetchOutput,
+		async execute(_toolCallId, params: FetchParams, signal) {
+			const started = Date.now();
+			const format: FetchFormat = params.format ?? "markdown";
+			const failure = rejectedFormat(format, params.schema, started);
+			if (failure) return failure;
+
+			try {
+				const { service } = runtime.snapshot();
+				const response = await service.extract({ url: params.url, instance: params.instance, signal });
+				const body = format === "text" ? toPlainText(response.content) : response.content;
+				const truncated = body.length > FETCH_CHARS;
+				const content = truncated ? body.slice(0, FETCH_CHARS) : body;
+				const elapsedMs = Date.now() - started;
+				return {
+					content: [{ type: "text", text: fetchText(response, content, truncated) }],
+					details: {
+						instance: response.instance,
+						chars: content.length,
+						elapsedMs,
+						degraded: response.degraded,
+						...(response.title === undefined ? {} : { title: response.title }),
+					},
+					structuredContent: {
+						url: response.url,
+						instance: response.instance,
+						providerUsed: response.providerUsed,
+						degraded: response.degraded,
+						elapsedMs,
+						format,
+						chars: content.length,
+						truncated,
+						notes: response.notes,
+						...(response.title === undefined ? {} : { title: response.title }),
+						content,
+					},
+				};
+			} catch (error) {
+				const message = failureText(error, runtime.configPath);
+				return {
+					content: [{ type: "text", text: message }],
+					details: {
+						instance: "",
+						chars: 0,
+						elapsedMs: Date.now() - started,
+						degraded: false,
+						error: message,
+					},
+					isError: true,
+				};
+			}
+		},
+		renderCall(args, theme) {
+			let text = theme.fg("toolTitle", theme.bold("web-fetch ")) + theme.fg("muted", args.url);
+			const hints = [args.format && args.format, args.instance && `实例 ${args.instance}`];
+			const visible = hints.filter((hint): hint is string => Boolean(hint));
+			if (visible.length > 0) text += theme.fg("dim", ` · ${visible.join(" · ")}`);
+			return new Text(text, 0, 0);
+		},
+		renderResult(result, { expanded }, theme) {
+			return new Text(fetchSummary(result.details, theme, expanded), 0, 0);
+		},
+	};
+}
+
+/** 当前适配器只提供 markdown 正文，其余格式给出明确提示而不是静默降级。 */
+function rejectedFormat(
+	format: FetchFormat,
+	schema: Record<string, unknown> | undefined,
+	started: number,
+): { content: { type: "text"; text: string }[]; details: FetchDetails; isError: true } | undefined {
+	const message = schema !== undefined
+		? "schema 需要 JSON 抓取能力，当前适配器只提供 markdown 正文"
+		: format === "markdown" || format === "text"
+			? undefined
+			: `format ${format} 尚未支持，当前只提供 markdown 与 text`;
+	if (message === undefined) return undefined;
+	return {
+		content: [{ type: "text", text: message }],
+		details: { instance: "", chars: 0, elapsedMs: Date.now() - started, degraded: false, error: message },
+		isError: true,
+	};
+}
+
+/** 实例状态列表；配置文件缺失时提示去哪里创建。 */
+export function statusText(runtime: SearchRuntime): string {
+	const header = `搜索配置：${runtime.configPath}`;
+	let config: LoadedConfig;
+	try {
+		config = runtime.snapshot().config;
+	} catch (error) {
+		return [header, `读取失败：${messageOf(error)}`].join("\n");
+	}
+	if (config.instances.length === 0) {
+		return [
+			header,
+			"还没有实例。在该文件里加入，例如：",
+			'{"instances": [{"id": "anysearch", "preset": "anysearch", "mode": "sdk", "keys": []}]}',
+			"保存后运行 /search 查看状态，/search test [实例] 发一次真实请求。",
+		].join("\n");
+	}
+
+	const width = Math.max(...config.instances.map((instance) => instance.id.length));
+	const lines = [header, "实例："];
+	for (const instance of config.instances) {
+		const state = !instance.enabled ? "已禁用" : callableInstance(instance) ? "已配置" : "未配置";
+		const warnings = instance.warnings.length > 0 ? `（${instance.warnings.join("；")}）` : "";
+		lines.push(`  ${instance.id.padEnd(width)}  ${instance.preset.id} · ${instance.mode} · ${state}${warnings}`);
+	}
+	lines.push(`搜索链：${config.searchChain.join(" → ") || "（空）"}`);
+	lines.push(`抓取链：${config.fetchChain.join(" → ") || "（空）"}`);
+	lines.push("测试连接：/search test [实例]");
+	return lines.join("\n");
+}
+
+/** /search 命令：列出实例状态或发一次真实请求验证连接；面板编辑留给后续阶段。 */
+export function createSearchCommand(runtime: SearchRuntime): {
+	description: string;
+	handler: (args: string, ctx: ExtensionCommandContext) => Promise<void>;
+} {
+	return {
+		description: "查看搜索实例状态或测试连接：/search [status|test [实例]]",
+		async handler(args, ctx) {
+			const [action, target] = args.trim().split(/\s+/).filter(Boolean);
+			if (action === "test") {
+				await testConnection(runtime, target, ctx);
+				return;
+			}
+			if (action !== undefined && action !== "status") {
+				ctx.ui.notify("用法：/search 列出实例；/search test [实例] 发一次真实请求", "warning");
+				return;
+			}
+			ctx.ui.notify(statusText(runtime), "info");
+		},
+	};
+}
+
+async function testConnection(
+	runtime: SearchRuntime,
+	instance: string | undefined,
+	ctx: ExtensionCommandContext,
+): Promise<void> {
+	const started = Date.now();
+	try {
+		const { service } = runtime.snapshot();
+		const response = await service.search({
+			query: "pi coding agent",
+			limit: 3,
+			...(instance === undefined ? {} : { instance }),
+		});
+		const lines = [
+			`连接正常：${response.instance}（${response.providerUsed}）`,
+			`返回 ${response.results.length} 条，耗时 ${formatDuration(Date.now() - started)}${response.degraded ? "，已降级" : ""}`,
+		];
+		for (const item of response.results) lines.push(`  ${item.title}  ${item.url}`);
+		ctx.ui.notify(lines.join("\n"), "info");
+	} catch (error) {
+		ctx.ui.notify(`连接失败：${failureText(error, runtime.configPath)}`, "error");
+	}
+}
