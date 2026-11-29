@@ -1,0 +1,147 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { resolveConfig, type ConfigFile, type LoadedConfig } from "../src/config.ts";
+import { HttpClient, ProviderError } from "../src/http.ts";
+import { SearchService } from "../src/search-service.ts";
+import { sendJson, startMockServer } from "./mock-server.ts";
+
+const ENV: NodeJS.ProcessEnv = { KEY_A: "key-a" };
+
+const SEARCH_RESPONSE = {
+	success: true,
+	data: {
+		web: [
+			{
+				title: "Firecrawl source",
+				url: "https://example.com/firecrawl",
+				description: "Short description of the page.",
+				markdown: "# Firecrawl source\n\nFull markdown.",
+			},
+		],
+	},
+	warning: null,
+	id: "firecrawl-job-1",
+	creditsUsed: 2,
+};
+
+function config(instances: Record<string, unknown>[], extra: Record<string, unknown> = {}): LoadedConfig {
+	return resolveConfig({ instances, ...extra } as ConfigFile, ENV);
+}
+
+function firecrawl(base: string, overrides: Record<string, unknown> = {}): Record<string, unknown> {
+	return { id: "firecrawl", preset: "firecrawl", mode: "sdk", baseUrl: base, keys: ["${KEY_A}"], ...overrides };
+}
+
+function service(loaded: LoadedConfig): SearchService {
+	return new SearchService(loaded, new HttpClient(loaded, { env: ENV }));
+}
+
+async function rejection(promise: Promise<unknown>): Promise<ProviderError> {
+	try {
+		await promise;
+	} catch (error) {
+		assert.ok(error instanceof ProviderError, `预期 ProviderError，实际 ${String(error)}`);
+		return error;
+	}
+	assert.fail("预期请求失败，但成功返回了");
+}
+
+test("搜索请求构造与结果映射", async (t) => {
+	const server = await startMockServer((request, response) => sendJson(response, 200, SEARCH_RESPONSE));
+	t.after(() => server.close());
+
+	const response = await service(config([firecrawl(server.base)])).search({
+		query: "node 26",
+		limit: 5,
+		domains: ["example.com"],
+		freshness: "day",
+		contents: "markdown",
+	});
+
+	const request = server.requests[0];
+	assert.ok(request);
+	assert.equal(request.method, "POST");
+	assert.equal(request.path, "/v2/search");
+	assert.equal(request.headers.authorization, "Bearer key-a");
+	assert.deepEqual(request.json, {
+		query: "node 26",
+		limit: 5,
+		sources: ["web"],
+		includeDomains: ["example.com"],
+		tbs: "qdr:d",
+		scrapeOptions: { formats: ["markdown"] },
+	});
+
+	const result = response.results[0];
+	assert.ok(result);
+	assert.equal(result.title, "Firecrawl source");
+	assert.equal(result.url, "https://example.com/firecrawl");
+	assert.equal(result.snippet, "Short description of the page.");
+	assert.equal(result.content, "# Firecrawl source\n\nFull markdown.");
+	assert.equal(result.instance, "firecrawl");
+	assert.equal(result.providerUsed, "firecrawl");
+	assert.deepEqual(response.notes, []);
+});
+
+test("success: false 按业务失败处理并保留错误码", async (t) => {
+	const server = await startMockServer((request, response) =>
+		sendJson(response, 200, { success: false, code: "UNKNOWN_ERROR", error: "Request timed out" }),
+	);
+	t.after(() => server.close());
+
+	const error = await rejection(service(config([firecrawl(server.base)])).search({ query: "node 26" }));
+	assert.equal(error.code, "invalidRequest");
+	assert.equal(error.status, 200);
+	assert.match(error.message, /UNKNOWN_ERROR/);
+	assert.match(error.message, /Request timed out/);
+});
+
+test("版本接口 401 保留状态码与 x-request-id", async (t) => {
+	const server = await startMockServer((request, response) =>
+		sendJson(response, 401, { success: false, error: "Unauthorized: Invalid token" }, { "x-request-id": "fc-req-9" }),
+	);
+	t.after(() => server.close());
+
+	const error = await rejection(service(config([firecrawl(server.base)])).search({ query: "node 26" }));
+	assert.equal(error.code, "auth");
+	assert.equal(error.status, 401);
+	assert.equal(error.requestId, "fc-req-9");
+	assert.match(error.message, /Invalid token/);
+	assert.doesNotMatch(error.message, /key-a/);
+});
+
+test("scrape 请求只发 url 与 markdown 格式", async (t) => {
+	const server = await startMockServer((request, response) =>
+		sendJson(response, 200, {
+			success: true,
+			data: { markdown: "Extracted markdown.", metadata: { title: "Example page" } },
+		}),
+	);
+	t.after(() => server.close());
+
+	const response = await service(config([firecrawl(server.base)])).extract({ url: "https://example.com/a" });
+	const request = server.requests[0];
+	assert.ok(request);
+	assert.equal(request.path, "/v2/scrape");
+	assert.deepEqual(request.json, { url: "https://example.com/a", formats: ["markdown"] });
+	assert.equal(response.title, "Example page");
+	assert.equal(response.content, "Extracted markdown.");
+	assert.equal(response.instance, "firecrawl");
+});
+
+test("domains 与 excludeDomains 同时给出时不发请求", async (t) => {
+	const server = await startMockServer((request, response) => sendJson(response, 200, SEARCH_RESPONSE));
+	t.after(() => server.close());
+
+	const error = await rejection(
+		service(config([firecrawl(server.base)])).search({
+			query: "node 26",
+			instance: "firecrawl",
+			domains: ["example.com"],
+			excludeDomains: ["spam.example"],
+		}),
+	);
+	assert.equal(error.code, "invalidRequest");
+	assert.match(error.message, /includeDomains|excludeDomains/);
+	assert.equal(server.requests.length, 0);
+});

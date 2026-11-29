@@ -1,0 +1,161 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { resolveConfig, type ConfigFile, type LoadedConfig } from "../src/config.ts";
+import { HttpClient, ProviderError } from "../src/http.ts";
+import { SearchService } from "../src/search-service.ts";
+import { sendJson, startMockServer } from "./mock-server.ts";
+
+const ENV: NodeJS.ProcessEnv = { KEY_A: "key-a", CF_ACCOUNT_ID: "acct-1" };
+
+const SEARCH_RESPONSE = {
+	result: {
+		items: [
+			{
+				url: "https://example.com/salt-lake-city",
+				title: "Fall in Salt Lake City",
+				description: "From scenic drives to pumpkin patches.",
+			},
+		],
+		metadata: { query: "salt lake city", requestId: "cf-websearch-1", latencyMs: 612 },
+	},
+	success: true,
+	errors: [],
+	messages: [],
+};
+
+function config(instances: Record<string, unknown>[], extra: Record<string, unknown> = {}): LoadedConfig {
+	return resolveConfig({ instances, ...extra } as ConfigFile, ENV);
+}
+
+function cloudflare(base: string, overrides: Record<string, unknown> = {}): Record<string, unknown> {
+	return {
+		id: "cloudflare",
+		preset: "cloudflare",
+		mode: "sdk",
+		baseUrl: `${base}/client/v4`,
+		accountId: "${CF_ACCOUNT_ID}",
+		keys: ["${KEY_A}"],
+		...overrides,
+	};
+}
+
+function service(loaded: LoadedConfig): SearchService {
+	return new SearchService(loaded, new HttpClient(loaded, { env: ENV }));
+}
+
+async function rejection(promise: Promise<unknown>): Promise<ProviderError> {
+	try {
+		await promise;
+	} catch (error) {
+		assert.ok(error instanceof ProviderError, `预期 ProviderError，实际 ${String(error)}`);
+		return error;
+	}
+	assert.fail("预期请求失败，但成功返回了");
+}
+
+test("搜索请求构造与结果映射，accountId 进入路径", async (t) => {
+	const server = await startMockServer((request, response) =>
+		sendJson(response, 200, SEARCH_RESPONSE, { "cf-ray": "8f2b1c9d4e5f-SJC" }),
+	);
+	t.after(() => server.close());
+
+	const response = await service(config([cloudflare(server.base)])).search({
+		query: "salt lake city",
+		instance: "cloudflare",
+		limit: 5,
+	});
+
+	const request = server.requests[0];
+	assert.ok(request);
+	assert.equal(request.method, "POST");
+	assert.equal(request.path, "/client/v4/accounts/acct-1/ai/websearch/");
+	assert.equal(request.headers.authorization, "Bearer key-a");
+	assert.deepEqual(request.json, {
+		query: "salt lake city",
+		limit: 5,
+		options: { gateway: { id: "default" } },
+	});
+
+	const result = response.results[0];
+	assert.ok(result);
+	assert.equal(result.title, "Fall in Salt Lake City");
+	assert.equal(result.url, "https://example.com/salt-lake-city");
+	assert.equal(result.snippet, "From scenic drives to pumpkin patches.");
+	assert.equal(result.instance, "cloudflare");
+	assert.equal(response.requestId, "8f2b1c9d4e5f-SJC");
+});
+
+test("success: false 按业务失败处理并带出 errors 的码与消息", async (t) => {
+	const server = await startMockServer((request, response) =>
+		sendJson(response, 200, {
+			result: null,
+			success: false,
+			errors: [{ code: 10000, message: "Authentication error" }],
+			messages: [],
+		}),
+	);
+	t.after(() => server.close());
+
+	const error = await rejection(
+		service(config([cloudflare(server.base)])).search({ query: "node 26", instance: "cloudflare" }),
+	);
+	assert.equal(error.code, "invalidRequest");
+	assert.equal(error.status, 200);
+	assert.match(error.message, /10000/);
+	assert.match(error.message, /Authentication error/);
+});
+
+test("markdown 抓取走默认抓取链，正文取 result", async (t) => {
+	const server = await startMockServer((request, response) =>
+		sendJson(response, 200, { result: "# Example page\n\nBody in markdown.", success: true, errors: [], messages: [] }),
+	);
+	t.after(() => server.close());
+
+	const loaded = config([cloudflare(server.base)]);
+	assert.deepEqual(loaded.fetchChain, ["cloudflare"]);
+
+	const response = await service(loaded).extract({ url: "https://example.com/a" });
+	const request = server.requests[0];
+	assert.ok(request);
+	assert.equal(request.path, "/client/v4/accounts/acct-1/browser-rendering/markdown");
+	assert.deepEqual(request.json, { url: "https://example.com/a" });
+	assert.equal(response.content, "# Example page\n\nBody in markdown.");
+	assert.equal(response.instance, "cloudflare");
+	assert.equal(response.providerUsed, "cloudflare");
+});
+
+test("403 保留状态码与 cf-ray", async (t) => {
+	const server = await startMockServer((request, response) =>
+		sendJson(
+			response,
+			403,
+			{ result: null, success: false, errors: [{ code: 9109, message: "Unauthorized to access requested resource" }] },
+			{ "cf-ray": "8f2b1c9d4e60-SJC" },
+		),
+	);
+	t.after(() => server.close());
+
+	const error = await rejection(
+		service(config([cloudflare(server.base)])).search({ query: "node 26", instance: "cloudflare" }),
+	);
+	assert.equal(error.code, "auth");
+	assert.equal(error.status, 403);
+	assert.equal(error.requestId, "8f2b1c9d4e60-SJC");
+	assert.match(error.message, /Unauthorized to access requested resource/);
+	assert.doesNotMatch(error.message, /key-a/);
+});
+
+test("缺少 accountId 时不发请求，直接报缺字段", async (t) => {
+	const server = await startMockServer((request, response) => sendJson(response, 200, SEARCH_RESPONSE));
+	t.after(() => server.close());
+
+	const error = await rejection(
+		service(config([cloudflare(server.base, { accountId: undefined })])).search({
+			query: "node 26",
+			instance: "cloudflare",
+		}),
+	);
+	assert.equal(error.code, "invalidRequest");
+	assert.match(error.message, /accountId/);
+	assert.equal(server.requests.length, 0);
+});

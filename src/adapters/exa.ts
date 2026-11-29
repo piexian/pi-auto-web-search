@@ -1,0 +1,115 @@
+import type { ResolvedInstance } from "../config.ts";
+import type { ProviderResponse, RequestSpec } from "../http.ts";
+import type { ExtractOutput, SearchAdapter, SearchHit, SearchOutput, SearchParams } from "./types.ts";
+import { asArray, asNumber, asRecord, asString, businessFailure, rejectUnsupported } from "./util.ts";
+
+const MAX_RESULTS = 100;
+
+/** 官方 startPublishedDate 的精度是天，按 freshness 回溯固定天数。 */
+const FRESHNESS_DAYS = { day: 1, week: 7, month: 30, year: 365 } as const;
+
+/** 搜索结果里没有 answer 字段，答案来自独立的 /answer 端点。 */
+function unsupportedParams(params: SearchParams): string[] {
+	return params.answer ? ["answer"] : [];
+}
+
+function publishedAfter(params: SearchParams, now: number): string | undefined {
+	if (!params.freshness) return undefined;
+	const days = FRESHNESS_DAYS[params.freshness];
+	return new Date(now - days * 24 * 60 * 60 * 1000).toISOString();
+}
+
+function contentsOf(params: SearchParams): Record<string, unknown> | undefined {
+	if (params.contents === "markdown") return { text: true };
+	if (params.contents === "summary") return { summary: { query: params.query } };
+	return undefined;
+}
+
+function hitOf(value: unknown, params: SearchParams): SearchHit | undefined {
+	const item = asRecord(value);
+	if (!item) return undefined;
+	const url = asString(item.url);
+	if (!url) return undefined;
+
+	const hit: SearchHit = { title: asString(item.title) ?? url, url };
+	const summary = asString(item.summary);
+	if (summary) hit.snippet = summary;
+
+	if (params.contents === "markdown") {
+		const text = asString(item.text);
+		if (text) hit.content = text;
+	} else if (params.contents === "summary" && summary) {
+		hit.content = summary;
+	}
+
+	const date = asString(item.publishedDate);
+	if (date) hit.date = date;
+	const score = asNumber(item.score);
+	if (score !== undefined) hit.score = score;
+	return hit;
+}
+
+/** Exa：x-api-key 鉴权，search 返回 results，contents 按 ids 抓正文。 */
+export const exaAdapter: SearchAdapter = {
+	preset: "exa",
+	capabilities: { search: true, fetch: true },
+
+	unsupported: unsupportedParams,
+
+	buildSearch(instance: ResolvedInstance, params: SearchParams): RequestSpec {
+		rejectUnsupported(instance, "exa", unsupportedParams(params));
+
+		const body: Record<string, unknown> = {
+			query: params.query,
+			numResults: Math.min(params.limit, MAX_RESULTS),
+		};
+		if (params.domains?.length) body.includeDomains = params.domains;
+		if (params.excludeDomains?.length) body.excludeDomains = params.excludeDomains;
+		const after = publishedAfter(params, Date.now());
+		if (after) body.startPublishedDate = after;
+		const contents = contentsOf(params);
+		if (contents) body.contents = contents;
+		return { instance, path: "search", method: "POST", body };
+	},
+
+	checkSearch(response: ProviderResponse): void {
+		const data = asRecord(response.data);
+		if (!data || !Array.isArray(data.results)) {
+			throw businessFailure(response, "exa 响应缺少 results");
+		}
+	},
+
+	mapSearch(response: ProviderResponse, params: SearchParams): SearchOutput {
+		const data = asRecord(response.data) ?? {};
+		const hits = asArray(data.results)
+			.map((item) => hitOf(item, params))
+			.filter((hit): hit is SearchHit => hit !== undefined);
+		return { hits, rateLimit: response.rateLimit };
+	},
+
+	buildExtract(instance: ResolvedInstance, url: string): RequestSpec {
+		// Contents 的 HTTP 请求体用 ids 传 URL 或搜索结果里的文档 id。
+		return { instance, path: "contents", method: "POST", body: { ids: [url], text: true } };
+	},
+
+	checkExtract(response: ProviderResponse): void {
+		const data = asRecord(response.data);
+		if (!data) throw businessFailure(response, "exa 响应格式无法解析");
+
+		const status = asRecord(asArray(data.statuses)[0]);
+		const state = asString(status?.status);
+		if (state !== undefined && state !== "success") {
+			const reason = asString(status?.error) ?? state;
+			throw businessFailure(response, `exa 抓取失败：${reason}`, "network");
+		}
+		if (!asString(asRecord(asArray(data.results)[0])?.text)) {
+			throw businessFailure(response, "exa 抓取未返回正文", "network");
+		}
+	},
+
+	mapExtract(response: ProviderResponse): ExtractOutput {
+		const data = asRecord(response.data) ?? {};
+		const first = asRecord(asArray(data.results)[0]) ?? {};
+		return { title: asString(first.title), content: asString(first.text) ?? "" };
+	},
+};

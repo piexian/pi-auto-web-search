@@ -236,13 +236,13 @@ test("baseUrl 规范化后拼接，Cloudflare 保留 /client/v4", () => {
 	assert.equal(custom?.baseUrl, "https://api.cloudflare.com/client");
 	assert.equal(
 		joinUrl(custom?.baseUrl ?? "", custom?.paths.search ?? ""),
-		"https://api.cloudflare.com/client/v4/accounts/{accountId}/ai/websearch",
+		"https://api.cloudflare.com/client/v4/accounts/{accountId}/ai/websearch/",
 	);
 
 	const presetDefault = resolveConfig({ instances: [instance("cloudflare")] }, {}).instances[0];
 	assert.equal(
 		joinUrl(presetDefault?.baseUrl ?? "", presetDefault?.paths.search ?? ""),
-		"https://api.cloudflare.com/client/v4/accounts/{accountId}/ai/websearch",
+		"https://api.cloudflare.com/client/v4/accounts/{accountId}/ai/websearch/",
 	);
 });
 

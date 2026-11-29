@@ -32,6 +32,7 @@ function hitOf(value: unknown, params: SearchParams): SearchHit | undefined {
 /** Tavily：Bearer 鉴权，search 与 extract 都是 POST；结果字段见官方 API 参考。 */
 export const tavilyAdapter: SearchAdapter = {
 	preset: "tavily",
+	capabilities: { search: true, fetch: true },
 
 	unsupported(): string[] {
 		return [];

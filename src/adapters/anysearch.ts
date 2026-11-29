@@ -1,7 +1,7 @@
 import type { ResolvedInstance } from "../config.ts";
-import { ProviderError, type ProviderResponse, type RequestSpec } from "../http.ts";
+import type { ProviderResponse, RequestSpec } from "../http.ts";
 import type { ExtractOutput, SearchAdapter, SearchHit, SearchOutput, SearchParams } from "./types.ts";
-import { asArray, asRecord, asString, businessFailure } from "./util.ts";
+import { asArray, asRecord, asString, businessFailure, rejectUnsupported } from "./util.ts";
 
 const MAX_RESULTS = 10;
 
@@ -41,18 +41,12 @@ function hitOf(value: unknown, params: SearchParams): SearchHit | undefined {
 /** AnySearch：默认匿名，按信封里的 code 判成败，正文随搜索结果一起返回。 */
 export const anysearchAdapter: SearchAdapter = {
 	preset: "anysearch",
+	capabilities: { search: true, fetch: true },
 
 	unsupported: unsupportedParams,
 
 	buildSearch(instance: ResolvedInstance, params: SearchParams): RequestSpec {
-		const names = unsupportedParams(params);
-		if (names.length > 0) {
-			throw new ProviderError({
-				instance: instance.id,
-				code: "invalidRequest",
-				message: `anysearch 不支持 ${names.join("、")}`,
-			});
-		}
+		rejectUnsupported(instance, "anysearch", unsupportedParams(params));
 		const body: Record<string, unknown> = {
 			query: params.query,
 			max_results: Math.min(params.limit, MAX_RESULTS),

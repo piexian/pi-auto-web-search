@@ -46,9 +46,16 @@ export interface ExtractOutput {
 	content: string;
 }
 
+/** 预制板能兑现的能力；没有抓取接口的预制板在抓取链上被跳过。 */
+export interface AdapterCapabilities {
+	search: boolean;
+	fetch: boolean;
+}
+
 /** 一家供应商的请求构造、业务校验与响应映射。 */
 export interface SearchAdapter {
 	readonly preset: PresetId;
+	readonly capabilities: AdapterCapabilities;
 	/** 该供应商无法兑现的搜索参数；search-service 据此跳过实例。 */
 	unsupported(params: SearchParams): string[];
 	buildSearch(instance: ResolvedInstance, params: SearchParams): RequestSpec;

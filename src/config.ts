@@ -55,6 +55,8 @@ export interface ResolvedInstance {
 	keys: string[];
 	auth: AuthSetting;
 	accountId?: string;
+	/** 模型名，仅 xai 这类按模型调用的预制板使用。 */
+	model?: string;
 	paths: Record<string, string>;
 	concurrency: number;
 	cooldownSeconds: number;
@@ -267,6 +269,7 @@ function resolveInstance(value: unknown, index: number, env: NodeJS.ProcessEnv):
 		keys,
 		auth,
 		accountId,
+		model: raw.model === undefined ? undefined : requiredString(raw.model, `${label}.model`),
 		paths: resolvePaths(raw.paths, preset, label),
 		concurrency: integerInRange(raw.concurrency, `${label}.concurrency`, 1, 64, 4),
 		cooldownSeconds: integerInRange(raw.cooldownSeconds, `${label}.cooldownSeconds`, 0, 86_400, 600),

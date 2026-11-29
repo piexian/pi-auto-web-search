@@ -84,7 +84,7 @@ export const PRESETS: Readonly<Record<PresetId, Preset>> = {
 		baseUrl: "https://api.cloudflare.com/client/v4",
 		auth: { type: "bearer" },
 		paths: {
-			search: "/v4/accounts/{accountId}/ai/websearch",
+			search: "/v4/accounts/{accountId}/ai/websearch/",
 			markdown: "/v4/accounts/{accountId}/browser-rendering/markdown",
 			json: "/v4/accounts/{accountId}/browser-rendering/json",
 			crawl: "/v4/accounts/{accountId}/browser-rendering/crawl",

@@ -174,7 +174,9 @@ export class SearchService {
 
 	async extract(request: ExtractRequest): Promise<ExtractResponse> {
 		const url = normalizeUrl(request.url);
-		const { chain, notes } = this.resolveChain(request, this.config.fetchChain);
+		const { chain, notes } = this.resolveChain(request, this.config.fetchChain, (instance) =>
+			this.fetchGap(instance),
+		);
 		const response = await this.client.execute(
 			chain,
 			(instance) => this.adapterFor(instance).buildExtract(instance, url),
@@ -252,6 +254,11 @@ export class SearchService {
 		const adapter = this.adapters[instance.preset.id];
 		if (!adapter) throw requestError(`实例 ${instance.id} 的 ${instance.preset.id} 适配器尚未实现`);
 		return adapter;
+	}
+
+	/** 预制板没有抓取接口时返回缺失的能力名，供 resolveChain 跳过或报错。 */
+	private fetchGap(instance: ResolvedInstance): string[] {
+		return this.adapterFor(instance).capabilities.fetch ? [] : ["抓取"];
 	}
 
 	private unavailableReason(instance: ResolvedInstance): string | undefined {

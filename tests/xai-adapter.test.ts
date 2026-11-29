@@ -1,0 +1,157 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { resolveConfig, type ConfigFile, type LoadedConfig } from "../src/config.ts";
+import { HttpClient, ProviderError } from "../src/http.ts";
+import { SearchService } from "../src/search-service.ts";
+import { sendJson, startMockServer } from "./mock-server.ts";
+
+const ENV: NodeJS.ProcessEnv = { KEY_A: "key-a" };
+
+const RESPONSE_BODY = {
+	id: "resp-1",
+	output: [
+		{ type: "web_search_call", id: "call-1", status: "completed" },
+		{
+			type: "message",
+			role: "assistant",
+			content: [
+				{
+					type: "output_text",
+					text: "xAI is an AI company.[[1]](https://x.ai/company)",
+					annotations: [
+						{ type: "url_citation", url: "https://x.ai/company", start_index: 18, end_index: 47, title: "1" },
+						{ type: "url_citation", url: "https://x.ai/", start_index: 0, end_index: 0, title: "2" },
+					],
+				},
+			],
+		},
+	],
+	citations: ["https://x.ai/", "https://example.com/report"],
+};
+
+function config(instances: Record<string, unknown>[], extra: Record<string, unknown> = {}): LoadedConfig {
+	return resolveConfig({ instances, ...extra } as ConfigFile, ENV);
+}
+
+function xai(base: string, overrides: Record<string, unknown> = {}): Record<string, unknown> {
+	return { id: "xai", preset: "xai", mode: "sdk", baseUrl: base, keys: ["${KEY_A}"], ...overrides };
+}
+
+function service(loaded: LoadedConfig): SearchService {
+	return new SearchService(loaded, new HttpClient(loaded, { env: ENV }));
+}
+
+async function rejection(promise: Promise<unknown>): Promise<ProviderError> {
+	try {
+		await promise;
+	} catch (error) {
+		assert.ok(error instanceof ProviderError, `预期 ProviderError，实际 ${String(error)}`);
+		return error;
+	}
+	assert.fail("预期请求失败，但成功返回了");
+}
+
+test("搜索请求构造与答案、来源映射", async (t) => {
+	const server = await startMockServer((request, response) => sendJson(response, 200, RESPONSE_BODY));
+	t.after(() => server.close());
+
+	const response = await service(config([xai(server.base)])).search({ query: "What is xAI?", limit: 5 });
+
+	const request = server.requests[0];
+	assert.ok(request);
+	assert.equal(request.method, "POST");
+	assert.equal(request.path, "/v1/responses");
+	assert.equal(request.headers.authorization, "Bearer key-a");
+	assert.deepEqual(request.json, {
+		model: "grok-4.7",
+		input: [{ role: "user", content: "What is xAI?" }],
+		tools: [{ type: "web_search" }],
+	});
+
+	assert.equal(response.answer, "xAI is an AI company.[[1]](https://x.ai/company)");
+	assert.deepEqual(
+		response.results.map((result) => result.url),
+		["https://x.ai/company", "https://x.ai/", "https://example.com/report"],
+	);
+	assert.equal(response.results[0]?.title, "https://x.ai/company");
+	assert.equal(response.instance, "xai");
+	assert.deepEqual(response.notes, []);
+});
+
+test("域名过滤放进 web_search 工具，模型可用实例配置覆盖", async (t) => {
+	const server = await startMockServer((request, response) => sendJson(response, 200, RESPONSE_BODY));
+	t.after(() => server.close());
+
+	await service(config([xai(server.base, { model: "grok-4-fast" })])).search({
+		query: "node 26",
+		instance: "xai",
+		domains: ["example.com", "example.org"],
+	});
+
+	const request = server.requests[0];
+	assert.ok(request);
+	assert.deepEqual(request.json, {
+		model: "grok-4-fast",
+		input: [{ role: "user", content: "node 26" }],
+		tools: [{ type: "web_search", filters: { allowed_domains: ["example.com", "example.org"] } }],
+	});
+});
+
+test("401 保留状态码与上游消息", async (t) => {
+	const server = await startMockServer((request, response) =>
+		sendJson(response, 401, { error: { message: "Invalid API key", type: "authentication_error" } }, {
+			"x-request-id": "xai-req-401",
+		}),
+	);
+	t.after(() => server.close());
+
+	const error = await rejection(service(config([xai(server.base)])).search({ query: "node 26" }));
+	assert.equal(error.code, "auth");
+	assert.equal(error.status, 401);
+	assert.equal(error.requestId, "xai-req-401");
+	assert.match(error.message, /Invalid API key/);
+});
+
+test("400 模型错误按请求错误返回", async (t) => {
+	const server = await startMockServer((request, response) =>
+		sendJson(response, 400, {
+			error: { message: "Model not found: grok-4.7", type: "invalid_request_error", code: "model_not_found" },
+		}),
+	);
+	t.after(() => server.close());
+
+	const error = await rejection(service(config([xai(server.base)])).search({ query: "node 26" }));
+	assert.equal(error.code, "invalidRequest");
+	assert.equal(error.status, 400);
+	assert.match(error.message, /Model not found/);
+});
+
+test("显式实例拒绝 contents 与 freshness，不发请求", async (t) => {
+	const server = await startMockServer((request, response) => sendJson(response, 200, RESPONSE_BODY));
+	t.after(() => server.close());
+
+	const search = service(config([xai(server.base)]));
+	for (const params of [{ contents: "markdown" as const }, { freshness: "week" as const }]) {
+		const error = await rejection(search.search({ query: "node 26", instance: "xai", ...params }));
+		assert.equal(error.code, "invalidRequest");
+		assert.match(error.message, /不支持/);
+	}
+	assert.equal(server.requests.length, 0);
+});
+
+test("抓取链上跳过 xai，显式指定时报不支持抓取", async (t) => {
+	const server = await startMockServer((request, response) => sendJson(response, 200, RESPONSE_BODY));
+	t.after(() => server.close());
+
+	const loaded = config([xai(server.base, { priority: 5 })]);
+	assert.deepEqual(loaded.fetchChain, ["xai"]);
+
+	const error = await rejection(service(loaded).extract({ url: "https://example.com/a", instance: "xai" }));
+	assert.equal(error.code, "invalidRequest");
+	assert.match(error.message, /不支持 抓取/);
+
+	const skipped = await rejection(service(loaded).extract({ url: "https://example.com/a" }));
+	assert.match(skipped.message, /已跳过 xai/);
+	assert.match(skipped.message, /抓取/);
+	assert.equal(server.requests.length, 0);
+});

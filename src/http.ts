@@ -244,7 +244,15 @@ function responseMessage(status: number, data: unknown, text: string): string {
 }
 
 function requestIdOf(headers: Headers, data: unknown): string | undefined {
-	if (isRecord(data) && typeof data.request_id === "string" && data.request_id) return data.request_id;
+	if (!isRecord(data)) return headerRequestId(headers);
+	for (const name of ["request_id", "requestId"]) {
+		const value = data[name];
+		if (typeof value === "string" && value) return value;
+	}
+	return headerRequestId(headers);
+}
+
+function headerRequestId(headers: Headers): string | undefined {
 	for (const name of REQUEST_ID_HEADERS) {
 		const value = headers.get(name);
 		if (value) return value;

@@ -1,5 +1,6 @@
-import type { ErrorClass } from "../config.ts";
+import type { ErrorClass, ResolvedInstance } from "../config.ts";
 import { ProviderError, type ProviderResponse } from "../http.ts";
+import type { PresetId } from "../presets.ts";
 
 export function asRecord(value: unknown): Record<string, unknown> | undefined {
 	return typeof value === "object" && value !== null && !Array.isArray(value)
@@ -31,5 +32,19 @@ export function businessFailure(
 		status: response.status,
 		requestId: response.requestId,
 		message,
+	});
+}
+
+/** 显式指定实例时不经链过滤，在请求构造处拦住该供应商兑现不了的参数。 */
+export function rejectUnsupported(
+	instance: ResolvedInstance,
+	preset: PresetId,
+	unsupported: string[],
+): void {
+	if (unsupported.length === 0) return;
+	throw new ProviderError({
+		instance: instance.id,
+		code: "invalidRequest",
+		message: `${preset} 不支持 ${unsupported.join("、")}`,
 	});
 }
