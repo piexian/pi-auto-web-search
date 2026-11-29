@@ -1,0 +1,470 @@
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { dirname } from "node:path";
+import { randomUUID } from "node:crypto";
+import { parse, stringify } from "comment-json";
+import { assertBaseUrl } from "./base-url.ts";
+import { resolveSecret, secretVariables } from "./secrets.ts";
+import { PRESETS, isPresetId, type AuthSetting, type AuthType, type ChainKind, type Preset } from "./presets.ts";
+
+export type InstanceMode = "sdk" | "pool" | "proxy";
+
+export type InstanceStatus = "ready" | "unconfigured";
+
+export const ERROR_CLASSES = [
+	"auth",
+	"quota",
+	"rateLimit",
+	"server",
+	"network",
+	"timeout",
+	"invalidRequest",
+	"aborted",
+] as const;
+
+export type ErrorClass = (typeof ERROR_CLASSES)[number];
+
+export interface Limits {
+	maxResults: number;
+	maxPages: number;
+	timeoutMs: number;
+	crawlTimeoutMs: number;
+}
+
+export interface FailoverConfig {
+	enabled: boolean;
+	on: ErrorClass[];
+	stopOn: ErrorClass[];
+	maxAttempts: number;
+	retrySameInstance: number;
+}
+
+export interface CloudflareOAuthConfig {
+	clientId: string;
+	redirectUri: string;
+	authorizeUrl: string;
+	tokenUrl: string;
+	scopes: string;
+}
+
+/** 实例配置解析后的形态：地址已规范化，凭据保持原值，请求前才插值。 */
+export interface ResolvedInstance {
+	id: string;
+	preset: Preset;
+	mode: InstanceMode;
+	baseUrl: string;
+	keys: string[];
+	auth: AuthSetting;
+	accountId?: string;
+	paths: Record<string, string>;
+	concurrency: number;
+	cooldownSeconds: number;
+	enabled: boolean;
+	failover: boolean;
+	priority?: number;
+	userAgent?: string;
+	status: InstanceStatus;
+	warnings: string[];
+}
+
+export interface ConfigFile {
+	instances?: unknown;
+	defaultChain?: unknown;
+	fetchChain?: unknown;
+	limits?: unknown;
+	failover?: unknown;
+	cloudflareOAuth?: unknown;
+	userAgent?: unknown;
+	[key: string]: unknown;
+}
+
+export interface LoadedConfig {
+	file: ConfigFile;
+	instances: ResolvedInstance[];
+	searchChain: string[];
+	fetchChain: string[];
+	limits: Limits;
+	failover: FailoverConfig;
+	cloudflareOAuth: CloudflareOAuthConfig;
+	userAgent?: string;
+	warnings: string[];
+}
+
+const MODES: readonly InstanceMode[] = ["sdk", "pool", "proxy"];
+
+const AUTH_TYPES: readonly AuthType[] = ["bearer", "header", "query", "body", "none"];
+
+const DEFAULT_LIMITS: Limits = {
+	maxResults: 20,
+	maxPages: 3,
+	timeoutMs: 20_000,
+	crawlTimeoutMs: 90_000,
+};
+
+const DEFAULT_FAILOVER: FailoverConfig = {
+	enabled: true,
+	on: ["auth", "quota", "rateLimit", "server", "network"],
+	stopOn: ["timeout", "invalidRequest", "aborted"],
+	maxAttempts: 3,
+	retrySameInstance: 0,
+};
+
+const DEFAULT_CLOUDFLARE_OAUTH: CloudflareOAuthConfig = {
+	clientId: "9f211403f438578c72d299494764ff22",
+	redirectUri: "https://browser-run.alxy.app/callback",
+	authorizeUrl: "https://dash.cloudflare.com/oauth2/auth",
+	tokenUrl: "https://dash.cloudflare.com/oauth2/token",
+	scopes: "browser-rendering.write account-settings.read offline_access",
+};
+
+function invalid(message: string): never {
+	throw new Error(message);
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+	return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function record(value: unknown, label: string): Record<string, unknown> {
+	if (!isRecord(value)) invalid(`${label} 必须是对象`);
+	return value;
+}
+
+function optionalRecord(value: unknown, label: string): Record<string, unknown> {
+	if (value === undefined) return {};
+	return record(value, label);
+}
+
+/** 允许空字符串，用于 userAgent 表示不发送该头。 */
+function stringValue(value: unknown, label: string): string {
+	if (typeof value !== "string") invalid(`${label} 必须是字符串`);
+	return value;
+}
+
+function requiredString(value: unknown, label: string): string {
+	if (typeof value !== "string" || !value.trim()) invalid(`${label} 必须是非空字符串`);
+	return value;
+}
+
+function integerInRange(value: unknown, label: string, min: number, max: number, fallback: number): number {
+	if (value === undefined) return fallback;
+	if (typeof value !== "number" || !Number.isInteger(value) || value < min || value > max) {
+		invalid(`${label} 必须是 ${min} 到 ${max} 的整数`);
+	}
+	return value;
+}
+
+function integerAtLeast(value: unknown, label: string, min: number, fallback: number): number {
+	if (value === undefined) return fallback;
+	if (typeof value !== "number" || !Number.isInteger(value) || value < min) {
+		invalid(`${label} 必须是不小于 ${min} 的整数`);
+	}
+	return value;
+}
+
+function booleanValue(value: unknown, label: string, fallback: boolean): boolean {
+	if (value === undefined) return fallback;
+	if (typeof value !== "boolean") invalid(`${label} 必须是布尔值`);
+	return value;
+}
+
+function keyList(value: unknown, label: string, warnings: string[], mode: InstanceMode): string[] {
+	if (value === undefined) return [];
+	if (!Array.isArray(value)) invalid(`${label}.keys 必须是字符串数组`);
+	const keys = Array.from(value, (item, index) => requiredString(item, `${label}.keys[${index}]`));
+	if (mode === "pool" && keys.length > 1) {
+		warnings.push(`pool 模式只用一个凭证，已忽略后 ${keys.length - 1} 个`);
+		return keys.slice(0, 1);
+	}
+	return keys;
+}
+
+function resolveAuth(value: unknown, preset: Preset, label: string): AuthSetting {
+	if (value === undefined) return { ...preset.auth };
+	const raw = record(value, `${label}.auth`);
+	const type = raw.type === undefined ? preset.auth.type : requiredString(raw.type, `${label}.auth.type`);
+	if (!(AUTH_TYPES as readonly string[]).includes(type)) {
+		invalid(`${label}.auth.type 未知鉴权类型：${type}`);
+	}
+	if (type === "bearer" || type === "none") return { type: type as AuthType };
+	const name = raw.name === undefined ? preset.auth.name : requiredString(raw.name, `${label}.auth.name`);
+	if (!name) invalid(`${label}.auth.name 在 ${type} 类型下必填`);
+	return { type: type as AuthType, name };
+}
+
+function resolvePaths(value: unknown, preset: Preset, label: string): Record<string, string> {
+	const paths = { ...preset.paths };
+	if (value === undefined) return paths;
+	const raw = record(value, `${label}.paths`);
+	for (const [key, item] of Object.entries(raw)) {
+		const path = requiredString(item, `${label}.paths.${key}`);
+		if (!path.startsWith("/")) invalid(`${label}.paths.${key} 必须以 / 开头`);
+		paths[key] = path;
+	}
+	return paths;
+}
+
+function resolveMode(value: unknown, label: string): InstanceMode {
+	if (value === undefined) return "sdk";
+	const mode = requiredString(value, `${label}.mode`);
+	if (!(MODES as readonly string[]).includes(mode)) invalid(`${label}.mode 未知模式：${mode}`);
+	return mode as InstanceMode;
+}
+
+function missingVariables(keys: string[], env: NodeJS.ProcessEnv): string[] {
+	const names = new Set<string>();
+	for (const key of keys) {
+		for (const name of secretVariables(key)) {
+			if (!env[name]) names.add(name);
+		}
+	}
+	return [...names];
+}
+
+function resolveInstance(value: unknown, index: number, env: NodeJS.ProcessEnv): ResolvedInstance {
+	const label = `instances[${index}]`;
+	const raw = record(value, label);
+	const id = requiredString(raw.id, `${label}.id`);
+	if (!/^[A-Za-z0-9_-]+$/.test(id)) invalid(`${label}.id 只能包含字母、数字、下划线和短横线：${id}`);
+	const presetId = requiredString(raw.preset, `${label}.preset`);
+	if (!isPresetId(presetId)) invalid(`${label}.preset 未知预制板：${presetId}`);
+	const preset = PRESETS[presetId];
+	const mode = resolveMode(raw.mode, label);
+	const explicitBase = raw.baseUrl === undefined ? undefined : requiredString(raw.baseUrl, `${label}.baseUrl`);
+	if (explicitBase === undefined && mode !== "sdk") invalid(`${label}.baseUrl 在 ${mode} 模式下必填`);
+	const baseUrl = explicitBase === undefined ? preset.baseUrl : assertBaseUrl(explicitBase, `${label}.baseUrl`);
+	const auth = resolveAuth(raw.auth, preset, label);
+
+	const warnings: string[] = [];
+	const keys = keyList(raw.keys, label, warnings, mode);
+	const resolvedKeys = keys.filter((key) => resolveSecret(key, env) !== undefined);
+	let status: InstanceStatus = "ready";
+	if (auth.type === "none" && keys.length === 0) {
+		status = "ready";
+	} else if (resolvedKeys.length === 0) {
+		status = "unconfigured";
+		const missing = missingVariables(keys, env);
+		warnings.push(missing.length ? `凭证变量未设置：${missing.join(", ")}` : "没有可用凭证");
+	}
+
+	let accountId: string | undefined;
+	if (raw.accountId !== undefined) {
+		const value = requiredString(raw.accountId, `${label}.accountId`);
+		const resolved = resolveSecret(value, env);
+		if (resolved === undefined) {
+			const missing = missingVariables([value], env);
+			warnings.push(`accountId 变量未设置：${missing.join(", ") || value}`);
+		} else {
+			accountId = resolved;
+		}
+	}
+	if (preset.requiresAccountId && !accountId) warnings.push("accountId 待回填，OAuth 登录后自动写入");
+
+	return {
+		id,
+		preset,
+		mode,
+		baseUrl,
+		keys,
+		auth,
+		accountId,
+		paths: resolvePaths(raw.paths, preset, label),
+		concurrency: integerInRange(raw.concurrency, `${label}.concurrency`, 1, 64, 4),
+		cooldownSeconds: integerInRange(raw.cooldownSeconds, `${label}.cooldownSeconds`, 0, 86_400, 600),
+		enabled: booleanValue(raw.enabled, `${label}.enabled`, true),
+		failover: booleanValue(raw.failover, `${label}.failover`, true),
+		priority: raw.priority === undefined
+			? undefined
+			: integerInRange(raw.priority, `${label}.priority`, 0, 999, 0),
+		userAgent: raw.userAgent === undefined ? undefined : stringValue(raw.userAgent, `${label}.userAgent`),
+		status,
+		warnings,
+	};
+}
+
+function chainPosition(instance: ResolvedInstance, kind: ChainKind): number | undefined {
+	return instance.priority ?? instance.preset.defaultPriority[kind];
+}
+
+function buildChain(value: unknown, kind: ChainKind, field: string, instances: ResolvedInstance[]): string[] {
+	if (value !== undefined) {
+		if (!Array.isArray(value)) invalid(`${field} 必须是数组`);
+		const byId = new Map(instances.map((instance) => [instance.id, instance]));
+		return Array.from(value, (item, index) => {
+				const id = requiredString(item, `${field}[${index}]`);
+				const instance = byId.get(id);
+				if (!instance) invalid(`${field} 引用了不存在的实例：${id}`);
+				return instance;
+			})
+			.filter((instance) => instance.enabled)
+			.map((instance) => instance.id);
+	}
+
+	const order = new Map(instances.map((instance, index) => [instance.id, index]));
+	return instances
+		.filter((instance) => instance.enabled && chainPosition(instance, kind) !== undefined)
+		.sort((left, right) => {
+			const position = (chainPosition(left, kind) ?? 0) - (chainPosition(right, kind) ?? 0);
+			if (position !== 0) return position;
+			return (order.get(left.id) ?? 0) - (order.get(right.id) ?? 0);
+		})
+		.map((instance) => instance.id);
+}
+
+function resolveLimits(value: unknown): Limits {
+	const raw = optionalRecord(value, "limits");
+	return {
+		maxResults: integerInRange(raw.maxResults, "limits.maxResults", 1, 20, DEFAULT_LIMITS.maxResults),
+		maxPages: integerAtLeast(raw.maxPages, "limits.maxPages", 1, DEFAULT_LIMITS.maxPages),
+		timeoutMs: integerAtLeast(raw.timeoutMs, "limits.timeoutMs", 1, DEFAULT_LIMITS.timeoutMs),
+		crawlTimeoutMs: integerAtLeast(raw.crawlTimeoutMs, "limits.crawlTimeoutMs", 1, DEFAULT_LIMITS.crawlTimeoutMs),
+	};
+}
+
+function errorClassList(value: unknown, label: string, fallback: readonly ErrorClass[]): ErrorClass[] {
+	if (value === undefined) return [...fallback];
+	if (!Array.isArray(value)) invalid(`${label} 必须是数组`);
+	return Array.from(value, (item, index) => {
+		const name = requiredString(item, `${label}[${index}]`);
+		if (!(ERROR_CLASSES as readonly string[]).includes(name)) invalid(`${label} 含未知错误类：${name}`);
+		return name as ErrorClass;
+	});
+}
+
+function resolveFailover(value: unknown, chainLength: number): FailoverConfig {
+	const raw = optionalRecord(value, "failover");
+	const on = errorClassList(raw.on, "failover.on", DEFAULT_FAILOVER.on);
+	const stopOn = errorClassList(raw.stopOn, "failover.stopOn", DEFAULT_FAILOVER.stopOn);
+	const overlap = on.filter((name) => stopOn.includes(name));
+	if (overlap.length) invalid(`failover.on 与 failover.stopOn 不能重叠：${overlap.join(", ")}`);
+
+	const ceiling = Math.max(1, chainLength);
+	const fallbackAttempts = Math.min(DEFAULT_FAILOVER.maxAttempts, ceiling);
+	return {
+		enabled: booleanValue(raw.enabled, "failover.enabled", DEFAULT_FAILOVER.enabled),
+		on,
+		stopOn,
+		maxAttempts: integerInRange(raw.maxAttempts, "failover.maxAttempts", 1, ceiling, fallbackAttempts),
+		retrySameInstance: integerAtLeast(
+			raw.retrySameInstance,
+			"failover.retrySameInstance",
+			0,
+			DEFAULT_FAILOVER.retrySameInstance,
+		),
+	};
+}
+
+function resolveCloudflareOAuth(value: unknown): CloudflareOAuthConfig {
+	const raw = optionalRecord(value, "cloudflareOAuth");
+	const field = (name: keyof CloudflareOAuthConfig): string =>
+		raw[name] === undefined
+			? DEFAULT_CLOUDFLARE_OAUTH[name]
+			: requiredString(raw[name], `cloudflareOAuth.${name}`);
+	return {
+		clientId: field("clientId"),
+		redirectUri: field("redirectUri"),
+		authorizeUrl: field("authorizeUrl"),
+		tokenUrl: field("tokenUrl"),
+		scopes: field("scopes"),
+	};
+}
+
+/** 校验并解析配置，纯函数，便于测试与面板复用。 */
+export function resolveConfig(file: ConfigFile, env: NodeJS.ProcessEnv = process.env): LoadedConfig {
+	if (!isRecord(file)) invalid("配置必须是对象");
+	const rawInstances = file.instances ?? [];
+	if (!Array.isArray(rawInstances)) invalid("instances 必须是数组");
+
+	const instances = Array.from(rawInstances, (value, index) => resolveInstance(value, index, env));
+	const ids = new Set<string>();
+	for (const instance of instances) {
+		if (ids.has(instance.id)) invalid(`实例 id 重复：${instance.id}`);
+		ids.add(instance.id);
+	}
+
+	const searchChain = buildChain(file.defaultChain, "search", "defaultChain", instances);
+	const fetchChain = buildChain(file.fetchChain, "fetch", "fetchChain", instances);
+
+	return {
+		file,
+		instances,
+		searchChain,
+		fetchChain,
+		limits: resolveLimits(file.limits),
+		failover: resolveFailover(file.failover, Math.max(searchChain.length, fetchChain.length)),
+		cloudflareOAuth: resolveCloudflareOAuth(file.cloudflareOAuth),
+		userAgent: file.userAgent === undefined ? undefined : stringValue(file.userAgent, "userAgent"),
+		warnings: instances.flatMap((instance) => instance.warnings.map((warning) => `${instance.id}: ${warning}`)),
+	};
+}
+
+/** 空文件与不存在的文件都按空配置处理，其余解析失败直接报错。 */
+function parseConfigText(text: string, path: string): ConfigFile {
+	if (!text.trim()) return {};
+	let parsed: unknown;
+	try {
+		parsed = parse(text);
+	} catch {
+		invalid(`配置文件无法解析，未修改文件: ${path}`);
+	}
+	if (!isRecord(parsed)) invalid(`配置文件必须是对象，未修改文件: ${path}`);
+	return parsed as ConfigFile;
+}
+
+/** 配置读写：JSONC 注释与 BOM、换行符保留，写入走临时文件 + rename。 */
+export class ConfigStore {
+	readonly path: string;
+
+	constructor(path: string) {
+		this.path = path;
+	}
+
+	load(env: NodeJS.ProcessEnv = process.env): LoadedConfig {
+		const { text } = this.read();
+		return resolveConfig(parseConfigText(text, this.path), env);
+	}
+
+	/** 读入、修改、校验后原子写回；任一步失败都不改动原文件。 */
+	update(mutate: (file: ConfigFile) => void, env: NodeJS.ProcessEnv = process.env): LoadedConfig {
+		const { raw, text, exists } = this.read();
+		const file = parseConfigText(text, this.path);
+		mutate(file);
+		const loaded = resolveConfig(file, env);
+		this.write(file, raw, exists);
+		return loaded;
+	}
+
+	save(file: ConfigFile, env: NodeJS.ProcessEnv = process.env): void {
+		const { raw, exists } = this.read();
+		resolveConfig(file, env);
+		this.write(file, raw, exists);
+	}
+
+	private read(): { raw: string; text: string; exists: boolean } {
+		const exists = existsSync(this.path);
+		const raw = exists ? readFileSync(this.path, "utf8") : "";
+		return { raw, text: raw.replace(/^\uFEFF/, ""), exists };
+	}
+
+	private write(file: ConfigFile, previousRaw: string, existed: boolean): void {
+		const newline = previousRaw.includes("\r\n") ? "\r\n" : "\n";
+		const bom = previousRaw.startsWith("\uFEFF") ? "\uFEFF" : "";
+		const next = bom + `${stringify(file, null, 2)}\n`.replace(/\r?\n/g, newline);
+
+		mkdirSync(dirname(this.path), { recursive: true });
+		const temp = `${this.path}.${randomUUID()}.tmp`;
+		const mode = existed ? statSync(this.path).mode & 0o777 : 0o600;
+		const fd = openSync(temp, "wx", mode);
+		try {
+			try {
+				writeFileSync(fd, next, "utf8");
+			} finally {
+				closeSync(fd);
+			}
+			const current = existsSync(this.path) ? readFileSync(this.path, "utf8") : "";
+			if (current !== previousRaw) invalid(`配置文件已被其他进程修改，未写入: ${this.path}`);
+			renameSync(temp, this.path);
+		} finally {
+			if (existsSync(temp)) unlinkSync(temp);
+		}
+	}
+}

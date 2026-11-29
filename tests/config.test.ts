@@ -1,0 +1,269 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
+import { ConfigStore, resolveConfig } from "../src/config.ts";
+import { joinUrl } from "../src/base-url.ts";
+
+const PRESET_IDS = ["tavily", "exa", "firecrawl", "deepseek", "xai", "cloudflare", "anysearch"] as const;
+
+function instance(preset: string, id = preset, extra: Record<string, unknown> = {}): Record<string, unknown> {
+	return {
+		id,
+		preset,
+		keys: preset === "anysearch" ? [] : ["test-key"],
+		...extra,
+	};
+}
+
+function allPresetInstances(): Record<string, unknown>[] {
+	return PRESET_IDS.map((preset) => instance(preset));
+}
+
+function tempPath(name = "search.json"): string {
+	return join(mkdtempSync(join(tmpdir(), "pi-search-config-")), name);
+}
+
+test("默认搜索链与抓取链按预制板位置排序", () => {
+	const loaded = resolveConfig({ instances: allPresetInstances() }, {});
+	assert.deepEqual(loaded.searchChain, ["exa", "firecrawl", "anysearch", "tavily", "deepseek", "xai"]);
+	assert.deepEqual(loaded.fetchChain, ["exa", "cloudflare", "firecrawl", "anysearch", "tavily", "deepseek"]);
+});
+
+test("预制板默认不参与的链被跳过", () => {
+	const loaded = resolveConfig({ instances: allPresetInstances() }, {});
+	assert.ok(!loaded.searchChain.includes("cloudflare"));
+	assert.ok(!loaded.fetchChain.includes("xai"));
+});
+
+test("显式 defaultChain / fetchChain 完全覆盖默认顺序", () => {
+	const loaded = resolveConfig(
+		{ instances: allPresetInstances(), defaultChain: ["anysearch", "exa"], fetchChain: ["cloudflare"] },
+		{},
+	);
+	assert.deepEqual(loaded.searchChain, ["anysearch", "exa"]);
+	assert.deepEqual(loaded.fetchChain, ["cloudflare"]);
+});
+
+test("显式链引用不存在的实例时报错", () => {
+	assert.throws(
+		() => resolveConfig({ instances: [instance("tavily")], defaultChain: ["tavily", "missing"] }, {}),
+		/不存在的实例：missing/,
+	);
+});
+
+test("实例 priority 覆盖预制板位置，同一预制板仍按配置顺序", () => {
+	const loaded = resolveConfig(
+		{
+			instances: [
+				instance("exa"),
+				instance("tavily", "tavily-main"),
+				instance("tavily", "tavily-pool", { priority: 5 }),
+			],
+		},
+		{},
+	);
+	assert.deepEqual(loaded.searchChain, ["tavily-pool", "exa", "tavily-main"]);
+
+	const same = resolveConfig(
+		{
+			instances: [
+				instance("exa", "exa-b", { priority: 5 }),
+				instance("exa", "exa-a", { priority: 5 }),
+			],
+		},
+		{},
+	);
+	assert.deepEqual(same.searchChain, ["exa-b", "exa-a"]);
+});
+
+test("cloudflare 写 priority 后才进搜索链", () => {
+	const loaded = resolveConfig(
+		{ instances: [instance("exa"), instance("cloudflare", "cloudflare", { priority: 5 })] },
+		{},
+	);
+	assert.deepEqual(loaded.searchChain, ["cloudflare", "exa"]);
+});
+
+test("零凭证可用性看有效 auth.type", () => {
+	const loaded = resolveConfig(
+		{
+			instances: [
+				{ id: "anysearch", preset: "anysearch", keys: [] },
+				{ id: "tavily-main", preset: "tavily", keys: [] },
+				{ id: "tavily-anonymous", preset: "tavily", auth: { type: "none" }, keys: [] },
+			],
+		},
+		{},
+	);
+	assert.equal(loaded.instances[0]?.status, "ready");
+	assert.equal(loaded.instances[1]?.status, "unconfigured");
+	assert.equal(loaded.instances[2]?.status, "ready");
+});
+
+test("凭证变量缺失时标记未配置并列出变量名", () => {
+	const loaded = resolveConfig(
+		{ instances: [{ id: "tavily-main", preset: "tavily", keys: ["${TAVILY_API_KEY}"] }] },
+		{},
+	);
+	assert.equal(loaded.instances[0]?.status, "unconfigured");
+	assert.match(loaded.instances[0]?.warnings.join(" ") ?? "", /TAVILY_API_KEY/);
+
+	const ready = resolveConfig(
+		{ instances: [{ id: "tavily-main", preset: "tavily", keys: ["${TAVILY_API_KEY}"] }] },
+		{ TAVILY_API_KEY: "tvly-test" },
+	);
+	assert.equal(ready.instances[0]?.status, "ready");
+});
+
+test("pool 多凭据给出警告并只取第一个", () => {
+	const loaded = resolveConfig(
+		{
+			instances: [
+				{
+					id: "tavily-pool",
+					preset: "tavily",
+					mode: "pool",
+					baseUrl: "https://tavily.example.com",
+					keys: ["first", "second"],
+				},
+			],
+		},
+		{},
+	);
+	assert.deepEqual(loaded.instances[0]?.keys, ["first"]);
+	assert.match(loaded.instances[0]?.warnings.join(" ") ?? "", /pool/);
+});
+
+test("校验 id 重复、未知 preset、未知 mode、pool 缺 baseUrl", () => {
+	assert.throws(
+		() => resolveConfig({ instances: [instance("tavily", "same"), instance("exa", "same")] }, {}),
+		/id 重复：same/,
+	);
+	assert.throws(
+		() => resolveConfig({ instances: [{ id: "x", preset: "brave", keys: ["k"] }] }, {}),
+		/未知预制板：brave/,
+	);
+	assert.throws(
+		() => resolveConfig({ instances: [instance("tavily", "x", { mode: "grpc" })] }, {}),
+		/未知模式：grpc/,
+	);
+	assert.throws(
+		() => resolveConfig({ instances: [{ id: "p", preset: "tavily", mode: "pool", keys: ["k"] }] }, {}),
+		/baseUrl 在 pool 模式下必填/,
+	);
+});
+
+test("数值越界与未知错误类报错", () => {
+	assert.throws(
+		() => resolveConfig({ instances: [instance("tavily", "x", { priority: 1000 })] }, {}),
+		/priority/,
+	);
+	assert.throws(
+		() => resolveConfig({ instances: [instance("tavily", "x", { concurrency: 0 })] }, {}),
+		/concurrency/,
+	);
+	assert.throws(
+		() => resolveConfig({ instances: [instance("tavily", "x", { cooldownSeconds: 86_401 })] }, {}),
+		/cooldownSeconds/,
+	);
+	assert.throws(() => resolveConfig({ instances: [], limits: { maxResults: 21 } }, {}), /maxResults/);
+	assert.throws(
+		() => resolveConfig({ instances: [instance("tavily")], failover: { on: ["auth", "strange"] } }, {}),
+		/未知错误类：strange/,
+	);
+	assert.throws(
+		() => resolveConfig({ instances: [instance("tavily")], failover: { on: ["auth"], stopOn: ["auth"] } }, {}),
+		/不能重叠/,
+	);
+});
+
+test("baseUrl 规范化后拼接，Cloudflare 保留 /client/v4", () => {
+	const firecrawl = resolveConfig(
+		{ instances: [instance("firecrawl", "firecrawl-main", { baseUrl: "https://api.firecrawl.dev/v2/" })] },
+		{},
+	);
+	const fc = firecrawl.instances[0];
+	assert.equal(fc?.baseUrl, "https://api.firecrawl.dev");
+	assert.equal(joinUrl(fc?.baseUrl ?? "", fc?.paths.search ?? ""), "https://api.firecrawl.dev/v2/search");
+
+	const custom = resolveConfig(
+		{ instances: [instance("cloudflare", "cloudflare", { baseUrl: "https://api.cloudflare.com/client/v4" })] },
+		{},
+	).instances[0];
+	assert.equal(custom?.baseUrl, "https://api.cloudflare.com/client");
+	assert.equal(
+		joinUrl(custom?.baseUrl ?? "", custom?.paths.search ?? ""),
+		"https://api.cloudflare.com/client/v4/accounts/{accountId}/ai/websearch",
+	);
+
+	const presetDefault = resolveConfig({ instances: [instance("cloudflare")] }, {}).instances[0];
+	assert.equal(
+		joinUrl(presetDefault?.baseUrl ?? "", presetDefault?.paths.search ?? ""),
+		"https://api.cloudflare.com/client/v4/accounts/{accountId}/ai/websearch",
+	);
+});
+
+test("cloudflare 缺 accountId 只警告待回填", () => {
+	const loaded = resolveConfig({ instances: [instance("cloudflare")] }, {});
+	assert.equal(loaded.instances[0]?.status, "ready");
+	assert.match(loaded.instances[0]?.warnings.join(" ") ?? "", /待回填/);
+});
+
+test("userAgent 空字符串保留，表示不发送该头", () => {
+	const loaded = resolveConfig(
+		{ instances: [instance("tavily", "x", { userAgent: "" })], userAgent: "" },
+		{},
+	);
+	assert.equal(loaded.instances[0]?.userAgent, "");
+	assert.equal(loaded.userAgent, "");
+});
+
+test("JSONC 注释在写入后保留", () => {
+	const path = tempPath();
+	writeFileSync(
+		path,
+		[
+			"{",
+			"  // 搜索实例",
+			'  "instances": [',
+			'    { "id": "tavily-main", "preset": "tavily", "keys": ["test-key"] } // 行尾注释',
+			"  ],",
+			'  "limits": { "maxResults": 20 }',
+			"}",
+			"",
+		].join("\n"),
+	);
+
+	const store = new ConfigStore(path);
+	const loaded = store.update((file) => {
+		(file.limits as Record<string, unknown>).maxResults = 5;
+	});
+	assert.equal(loaded.limits.maxResults, 5);
+
+	const raw = readFileSync(path, "utf8");
+	assert.match(raw, /\/\/ 搜索实例/);
+	assert.match(raw, /\/\/ 行尾注释/);
+	assert.match(raw, /"maxResults": 5/);
+});
+
+test("解析失败时报错含文件路径且文件未被改动", () => {
+	const path = tempPath();
+	const broken = '{ "instances": [ }';
+	writeFileSync(path, broken);
+
+	const store = new ConfigStore(path);
+	assert.throws(() => store.load(), (error: Error) => error.message.includes(path));
+	assert.throws(() => store.update(() => {}), (error: Error) => error.message.includes(path));
+	assert.equal(readFileSync(path, "utf8"), broken);
+});
+
+test("配置文件不存在时返回默认配置", () => {
+	const store = new ConfigStore(tempPath("missing.json"));
+	const loaded = store.load({});
+	assert.deepEqual(loaded.instances, []);
+	assert.deepEqual(loaded.searchChain, []);
+	assert.equal(loaded.limits.maxResults, 20);
+	assert.equal(loaded.failover.maxAttempts, 1);
+});
