@@ -1,0 +1,264 @@
+import { callableInstance, type LoadedConfig, type ResolvedInstance } from "./config.ts";
+import { ProviderError, type HttpClient, type RateLimitInfo } from "./http.ts";
+import type { PresetId } from "./presets.ts";
+import { ADAPTERS } from "./adapters/index.ts";
+import type { ContentsMode, Freshness, SearchAdapter, SearchHit, SearchParams, SearchResult } from "./adapters/types.ts";
+
+export const MAX_LIMIT = 20;
+
+const DEFAULT_LIMIT = 10;
+
+export interface SearchRequest {
+	query: string;
+	limit?: number;
+	domains?: string[];
+	excludeDomains?: string[];
+	freshness?: Freshness;
+	contents?: ContentsMode;
+	answer?: boolean;
+	instance?: string;
+	chain?: string[];
+	signal?: AbortSignal;
+}
+
+export interface SearchResponse {
+	results: SearchResult[];
+	answer?: string;
+	instance: string;
+	providerUsed: PresetId;
+	degraded: boolean;
+	notes: string[];
+	requestId?: string;
+	rateLimit?: RateLimitInfo;
+}
+
+export interface ExtractRequest {
+	url: string;
+	instance?: string;
+	chain?: string[];
+	signal?: AbortSignal;
+}
+
+export interface ExtractResponse {
+	url: string;
+	title?: string;
+	content: string;
+	instance: string;
+	providerUsed: PresetId;
+	degraded: boolean;
+	notes: string[];
+	requestId?: string;
+	rateLimit?: RateLimitInfo;
+}
+
+interface ResolvedChain {
+	chain: string[];
+	notes: string[];
+}
+
+function requestError(message: string): ProviderError {
+	return new ProviderError({ instance: "", code: "invalidRequest", message });
+}
+
+function normalizeUrl(raw: string): string {
+	const value = raw.trim();
+	let url: URL;
+	try {
+		url = new URL(value);
+	} catch {
+		throw requestError(`url 无效：${value}`);
+	}
+	if (url.protocol !== "http:" && url.protocol !== "https:") {
+		throw requestError(`url 必须是 http(s) 地址：${value}`);
+	}
+	return url.toString();
+}
+
+function domainList(value: string[] | undefined, label: string): string[] | undefined {
+	if (value === undefined) return undefined;
+	const list = value.map((item) => item.trim()).filter(Boolean);
+	if (list.length !== value.length) throw requestError(`${label} 不能包含空字符串`);
+	return list.length > 0 ? list : undefined;
+}
+
+/** 校验并补齐搜索参数；limit 上限取工具契约与配置里更小的一个。 */
+function normalizeParams(
+	config: LoadedConfig,
+	request: SearchRequest,
+): { params: SearchParams; notes: string[] } {
+	const query = request.query.trim();
+	if (!query) throw requestError("query 不能为空");
+
+	const limit = request.limit ?? DEFAULT_LIMIT;
+	if (!Number.isInteger(limit) || limit < 1 || limit > MAX_LIMIT) {
+		throw requestError(`limit 必须是 1 到 ${MAX_LIMIT} 的整数`);
+	}
+	const capped = Math.min(limit, config.limits.maxResults);
+	const notes = capped < limit ? [`limit 已按 limits.maxResults 从 ${limit} 裁剪到 ${capped}`] : [];
+
+	const params: SearchParams = { query, limit: capped };
+	const domains = domainList(request.domains, "domains");
+	const excludeDomains = domainList(request.excludeDomains, "excludeDomains");
+	if (domains) params.domains = domains;
+	if (excludeDomains) params.excludeDomains = excludeDomains;
+	if (request.freshness) params.freshness = request.freshness;
+	if (request.contents) params.contents = request.contents;
+	if (request.answer !== undefined) params.answer = request.answer;
+	return { params, notes };
+}
+
+/** 按 URL 去重并保留首次出现的顺序；重复项不占结果名额。 */
+function uniqueHits(hits: SearchHit[], limit: number): SearchHit[] {
+	const seen = new Set<string>();
+	const unique: SearchHit[] = [];
+	for (const hit of hits) {
+		if (seen.has(hit.url)) continue;
+		seen.add(hit.url);
+		unique.push(hit);
+		if (unique.length >= limit) break;
+	}
+	return unique;
+}
+
+/** 搜索服务：按链调用适配器，供应商业务失败也参与换实例。 */
+export class SearchService {
+	private readonly config: LoadedConfig;
+	private readonly client: HttpClient;
+	private readonly adapters: Partial<Record<PresetId, SearchAdapter>>;
+	private readonly instances: Map<string, ResolvedInstance>;
+
+	constructor(
+		config: LoadedConfig,
+		client: HttpClient,
+		adapters: Partial<Record<PresetId, SearchAdapter>> = ADAPTERS,
+	) {
+		this.config = config;
+		this.client = client;
+		this.adapters = adapters;
+		this.instances = new Map(config.instances.map((instance) => [instance.id, instance]));
+	}
+
+	async search(request: SearchRequest): Promise<SearchResponse> {
+		const { params, notes: paramNotes } = normalizeParams(this.config, request);
+		const { chain, notes } = this.resolveChain(
+			request,
+			this.config.searchChain,
+			(instance) => this.adapterFor(instance).unsupported(params),
+		);
+		const response = await this.client.execute(
+			chain,
+			(instance) => this.adapterFor(instance).buildSearch(instance, params),
+			{ signal: request.signal },
+			(result) => this.adapterFor(this.instanceOf(result.instance)).checkSearch?.(result),
+		);
+		const instance = this.instanceOf(response.instance);
+		const output = this.adapterFor(instance).mapSearch(response, params);
+		const degraded = response.degraded === true;
+		const results = uniqueHits(output.hits, params.limit).map((hit) => ({
+			...hit,
+			instance: instance.id,
+			providerUsed: instance.preset.id,
+			...(degraded ? { degraded } : {}),
+		}));
+		return {
+			results,
+			answer: output.answer,
+			instance: instance.id,
+			providerUsed: instance.preset.id,
+			degraded,
+			notes: [...notes, ...paramNotes, ...(output.notes ?? [])],
+			requestId: response.requestId,
+			rateLimit: output.rateLimit,
+		};
+	}
+
+	async extract(request: ExtractRequest): Promise<ExtractResponse> {
+		const url = normalizeUrl(request.url);
+		const { chain, notes } = this.resolveChain(request, this.config.fetchChain);
+		const response = await this.client.execute(
+			chain,
+			(instance) => this.adapterFor(instance).buildExtract(instance, url),
+			{ signal: request.signal },
+			(result) => this.adapterFor(this.instanceOf(result.instance)).checkExtract?.(result),
+		);
+		const instance = this.instanceOf(response.instance);
+		const output = this.adapterFor(instance).mapExtract(response);
+		return {
+			url,
+			title: output.title,
+			content: output.content,
+			instance: instance.id,
+			providerUsed: instance.preset.id,
+			degraded: response.degraded === true,
+			notes,
+			requestId: response.requestId,
+			rateLimit: response.rateLimit,
+		};
+	}
+
+	/** 显式实例不做裁剪，直接报出不能兑现的参数；默认链则跳过并记录原因。 */
+	private resolveChain(
+		request: { instance?: string; chain?: string[] },
+		fallback: string[],
+		capability?: (instance: ResolvedInstance) => string[],
+	): ResolvedChain {
+		if (request.instance !== undefined) {
+			const instance = this.instanceOf(request.instance);
+			const unavailable = this.unavailableReason(instance);
+			if (unavailable) throw requestError(`实例不可用：${instance.id}（${unavailable}）`);
+			const unsupported = capability?.(instance) ?? [];
+			if (unsupported.length > 0) {
+				throw requestError(`实例 ${instance.id} 不支持 ${unsupported.join("、")}`);
+			}
+			return { chain: [instance.id], notes: [] };
+		}
+
+		const ids = request.chain ?? fallback;
+		const chain: string[] = [];
+		const notes: string[] = [];
+		for (const id of ids) {
+			const instance = this.instanceOf(id);
+			const unavailable = this.unavailableReason(instance);
+			if (unavailable) {
+				notes.push(`已跳过 ${id}：${unavailable}`);
+				continue;
+			}
+			const unsupported = capability?.(instance) ?? [];
+			if (unsupported.length > 0) {
+				notes.push(`已跳过 ${id}：不支持 ${unsupported.join("、")}`);
+				continue;
+			}
+			chain.push(id);
+		}
+
+		if (chain.length === 0) {
+			const reasons = notes.length > 0
+				? notes.join("；")
+				: this.config.instances
+						.map((instance) => `${instance.id}：${this.unavailableReason(instance) ?? "不在链上"}`)
+						.join("；");
+			throw requestError(`没有可调用的实例：${reasons || "链为空"}`);
+		}
+		return { chain, notes };
+	}
+
+	private instanceOf(id: string): ResolvedInstance {
+		const instance = this.instances.get(id);
+		if (!instance) throw requestError(`未知实例：${id}`);
+		return instance;
+	}
+
+	private adapterFor(instance: ResolvedInstance): SearchAdapter {
+		const adapter = this.adapters[instance.preset.id];
+		if (!adapter) throw requestError(`实例 ${instance.id} 的 ${instance.preset.id} 适配器尚未实现`);
+		return adapter;
+	}
+
+	private unavailableReason(instance: ResolvedInstance): string | undefined {
+		if (!callableInstance(instance)) {
+			return instance.warnings.join("；") || (instance.enabled ? "未配置" : "已禁用");
+		}
+		if (!this.adapters[instance.preset.id]) return `${instance.preset.id} 适配器尚未实现`;
+		return undefined;
+	}
+}

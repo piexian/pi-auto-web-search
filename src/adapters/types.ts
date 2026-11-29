@@ -1,0 +1,61 @@
+import type { ResolvedInstance } from "../config.ts";
+import type { ProviderResponse, RateLimitInfo, RequestSpec } from "../http.ts";
+import type { PresetId } from "../presets.ts";
+
+export type Freshness = "day" | "week" | "month" | "year";
+
+export type ContentsMode = "none" | "summary" | "markdown";
+
+/** 与供应商无关的搜索参数；limit 已由 search-service 规范化。 */
+export interface SearchParams {
+	query: string;
+	limit: number;
+	domains?: string[];
+	excludeDomains?: string[];
+	freshness?: Freshness;
+	contents?: ContentsMode;
+	answer?: boolean;
+}
+
+/** 供应商返回的单条结果。 */
+export interface SearchHit {
+	title: string;
+	url: string;
+	snippet?: string;
+	content?: string;
+	date?: string;
+	score?: number;
+}
+
+/** 统一结果；instance、providerUsed 与 degraded 由 search-service 补齐。 */
+export interface SearchResult extends SearchHit {
+	instance: string;
+	providerUsed: PresetId;
+	degraded?: boolean;
+}
+
+export interface SearchOutput {
+	hits: SearchHit[];
+	answer?: string;
+	notes?: string[];
+	rateLimit?: RateLimitInfo;
+}
+
+export interface ExtractOutput {
+	title?: string;
+	content: string;
+}
+
+/** 一家供应商的请求构造、业务校验与响应映射。 */
+export interface SearchAdapter {
+	readonly preset: PresetId;
+	/** 该供应商无法兑现的搜索参数；search-service 据此跳过实例。 */
+	unsupported(params: SearchParams): string[];
+	buildSearch(instance: ResolvedInstance, params: SearchParams): RequestSpec;
+	/** HTTP 200 里的业务失败在这里抛 ProviderError。 */
+	checkSearch?(response: ProviderResponse): void;
+	mapSearch(response: ProviderResponse, params: SearchParams): SearchOutput;
+	buildExtract(instance: ResolvedInstance, url: string): RequestSpec;
+	checkExtract?(response: ProviderResponse): void;
+	mapExtract(response: ProviderResponse): ExtractOutput;
+}

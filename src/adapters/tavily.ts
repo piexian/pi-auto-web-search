@@ -1,0 +1,93 @@
+import type { ResolvedInstance } from "../config.ts";
+import type { ProviderResponse, RequestSpec } from "../http.ts";
+import type { ExtractOutput, SearchAdapter, SearchHit, SearchOutput, SearchParams } from "./types.ts";
+import { asArray, asNumber, asRecord, asString, businessFailure } from "./util.ts";
+
+const MAX_RESULTS = 20;
+
+function hitOf(value: unknown, params: SearchParams): SearchHit | undefined {
+	const item = asRecord(value);
+	if (!item) return undefined;
+	const url = asString(item.url);
+	if (!url) return undefined;
+
+	const snippet = asString(item.content);
+	const hit: SearchHit = { title: asString(item.title) ?? url, url };
+	if (snippet) hit.snippet = snippet;
+
+	if (params.contents === "markdown") {
+		const raw = asString(item.raw_content);
+		if (raw) hit.content = raw;
+	} else if (params.contents !== "none" && snippet) {
+		hit.content = snippet;
+	}
+
+	const date = asString(item.published_date);
+	if (date) hit.date = date;
+	const score = asNumber(item.score);
+	if (score !== undefined) hit.score = score;
+	return hit;
+}
+
+/** Tavily：Bearer 鉴权，search 与 extract 都是 POST；结果字段见官方 API 参考。 */
+export const tavilyAdapter: SearchAdapter = {
+	preset: "tavily",
+
+	unsupported(): string[] {
+		return [];
+	},
+
+	buildSearch(instance: ResolvedInstance, params: SearchParams): RequestSpec {
+		const body: Record<string, unknown> = {
+			query: params.query,
+			max_results: Math.min(params.limit, MAX_RESULTS),
+			include_answer: params.answer === true,
+			include_raw_content: params.contents === "markdown",
+		};
+		if (params.domains?.length) body.include_domains = params.domains;
+		if (params.excludeDomains?.length) body.exclude_domains = params.excludeDomains;
+		if (params.freshness) body.time_range = params.freshness;
+		return { instance, path: "search", method: "POST", body };
+	},
+
+	checkSearch(response: ProviderResponse): void {
+		const data = asRecord(response.data);
+		if (!data || !Array.isArray(data.results)) {
+			throw businessFailure(response, "tavily 响应缺少 results");
+		}
+	},
+
+	mapSearch(response: ProviderResponse, params: SearchParams): SearchOutput {
+		const data = asRecord(response.data) ?? {};
+		const hits = asArray(data.results)
+			.map((item) => hitOf(item, params))
+			.filter((hit): hit is SearchHit => hit !== undefined);
+		const answer = asString(data.answer);
+		return { hits, answer, rateLimit: response.rateLimit };
+	},
+
+	buildExtract(instance: ResolvedInstance, url: string): RequestSpec {
+		return { instance, path: "extract", method: "POST", body: { urls: [url] } };
+	},
+
+	checkExtract(response: ProviderResponse): void {
+		const data = asRecord(response.data);
+		if (!data) throw businessFailure(response, "tavily 响应格式无法解析");
+
+		const failed = asArray(data.failed_results);
+		if (failed.length > 0) {
+			const first = asRecord(failed[0]);
+			const url = asString(first?.url) ?? "目标地址";
+			const reason = asString(first?.error) ?? "未知原因";
+			throw businessFailure(response, `tavily 提取失败：${url}（${reason}）`, "network");
+		}
+		const raw = asString(asRecord(asArray(data.results)[0])?.raw_content);
+		if (!raw) throw businessFailure(response, "tavily 提取未返回正文", "network");
+	},
+
+	mapExtract(response: ProviderResponse): ExtractOutput {
+		const data = asRecord(response.data) ?? {};
+		const content = asString(asRecord(asArray(data.results)[0])?.raw_content) ?? "";
+		return { content };
+	},
+};

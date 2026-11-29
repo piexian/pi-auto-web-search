@@ -1,0 +1,181 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { resolveConfig, type ConfigFile, type LoadedConfig } from "../src/config.ts";
+import { HttpClient, ProviderError } from "../src/http.ts";
+import { SearchService } from "../src/search-service.ts";
+import { sendJson, startMockServer } from "./mock-server.ts";
+
+const ENV: NodeJS.ProcessEnv = { KEY_A: "key-a" };
+
+function config(instances: Record<string, unknown>[], extra: Record<string, unknown> = {}): LoadedConfig {
+	return resolveConfig({ instances, ...extra } as ConfigFile, ENV);
+}
+
+function tavily(base: string, overrides: Record<string, unknown> = {}): Record<string, unknown> {
+	return { id: "tavily", preset: "tavily", mode: "sdk", baseUrl: base, keys: ["${KEY_A}"], ...overrides };
+}
+
+function service(loaded: LoadedConfig): SearchService {
+	return new SearchService(loaded, new HttpClient(loaded, { env: ENV }));
+}
+
+async function rejection(promise: Promise<unknown>): Promise<ProviderError> {
+	try {
+		await promise;
+	} catch (error) {
+		assert.ok(error instanceof ProviderError, `预期 ProviderError，实际 ${String(error)}`);
+		return error;
+	}
+	assert.fail("预期请求失败，但成功返回了");
+}
+
+const SEARCH_RESPONSE = {
+	query: "node 26",
+	answer: "Node 26 ships a smaller runtime.",
+	results: [
+		{
+			title: "Node.js 26",
+			url: "https://example.com/node",
+			content: "Node 26 release summary.",
+			raw_content: "# Node 26\n\nFull markdown.",
+			score: 0.92,
+			published_date: "Tue, 11 Mar 2025 17:00:00 GMT",
+		},
+	],
+	request_id: "req-search-1",
+};
+
+test("搜索请求构造与结果映射", async (t) => {
+	const server = await startMockServer((request, response) => sendJson(response, 200, SEARCH_RESPONSE));
+	t.after(() => server.close());
+
+	const search = service(config([tavily(server.base)]));
+	const response = await search.search({
+		query: "node 26",
+		limit: 5,
+		domains: ["example.com"],
+		excludeDomains: ["spam.example"],
+		freshness: "week",
+		contents: "summary",
+		answer: true,
+	});
+
+	const request = server.requests[0];
+	assert.ok(request);
+	assert.equal(request.method, "POST");
+	assert.equal(request.path, "/search");
+	assert.equal(request.headers.authorization, "Bearer key-a");
+	assert.deepEqual(request.json, {
+		query: "node 26",
+		max_results: 5,
+		include_answer: true,
+		include_raw_content: false,
+		include_domains: ["example.com"],
+		exclude_domains: ["spam.example"],
+		time_range: "week",
+	});
+
+	const result = response.results[0];
+	assert.ok(result);
+	assert.equal(result.title, "Node.js 26");
+	assert.equal(result.url, "https://example.com/node");
+	assert.equal(result.snippet, "Node 26 release summary.");
+	assert.equal(result.content, "Node 26 release summary.");
+	assert.equal(result.date, "Tue, 11 Mar 2025 17:00:00 GMT");
+	assert.equal(result.score, 0.92);
+	assert.equal(result.instance, "tavily");
+	assert.equal(result.providerUsed, "tavily");
+	assert.equal(result.degraded, undefined);
+	assert.equal(response.answer, "Node 26 ships a smaller runtime.");
+	assert.equal(response.requestId, "req-search-1");
+	assert.deepEqual(response.notes, []);
+	assert.equal(response.degraded, false);
+});
+
+test("contents: none 不带正文，contents: markdown 取 raw_content", async (t) => {
+	for (const contents of ["none", "markdown"] as const) {
+		const server = await startMockServer((request, response) => sendJson(response, 200, SEARCH_RESPONSE));
+		t.after(() => server.close());
+
+		const response = await service(config([tavily(server.base)])).search({
+			query: "node 26",
+			limit: 1,
+			contents,
+		});
+		const request = server.requests[0];
+		assert.ok(request);
+		assert.equal((request.json as Record<string, unknown>).include_raw_content, contents === "markdown", contents);
+
+		const result = response.results[0];
+		assert.ok(result);
+		if (contents === "none") {
+			assert.equal(result.content, undefined, contents);
+		} else {
+			assert.equal(result.content, "# Node 26\n\nFull markdown.", contents);
+		}
+	}
+});
+
+test("自定义鉴权落点 body: api_key", async (t) => {
+	const server = await startMockServer((request, response) => sendJson(response, 200, SEARCH_RESPONSE));
+	t.after(() => server.close());
+
+	const search = service(config([tavily(server.base, { auth: { type: "body", name: "api_key" } })]));
+	await search.search({ query: "node 26", limit: 1 });
+
+	const request = server.requests[0];
+	assert.ok(request);
+	assert.equal(request.headers.authorization, undefined);
+	assert.equal((request.json as Record<string, unknown>).api_key, "key-a");
+});
+
+test("extract 请求只发 urls，正文取 raw_content", async (t) => {
+	const server = await startMockServer((request, response) =>
+		sendJson(response, 200, {
+			results: [{ url: "https://example.com/a", raw_content: "Extracted body." }],
+			failed_results: [],
+			response_time: 0.4,
+			request_id: "req-extract-1",
+		}),
+	);
+	t.after(() => server.close());
+
+	const response = await service(config([tavily(server.base)])).extract({ url: "https://example.com/a" });
+	const request = server.requests[0];
+	assert.ok(request);
+	assert.equal(request.path, "/extract");
+	assert.deepEqual(request.json, { urls: ["https://example.com/a"] });
+	assert.equal(response.content, "Extracted body.");
+	assert.equal(response.instance, "tavily");
+	assert.equal(response.requestId, "req-extract-1");
+	assert.equal(response.degraded, false);
+});
+
+test("extract HTTP 200 仍检查 failed_results", async (t) => {
+	const server = await startMockServer((request, response) =>
+		sendJson(response, 200, {
+			results: [],
+			failed_results: [{ url: "https://example.com/a", error: "Failed to retrieve content" }],
+			request_id: "req-extract-2",
+		}),
+	);
+	t.after(() => server.close());
+
+	const error = await rejection(service(config([tavily(server.base)])).extract({ url: "https://example.com/a" }));
+	assert.equal(error.code, "network");
+	assert.equal(error.status, 200);
+	assert.equal(error.requestId, "req-extract-2");
+	assert.match(error.message, /Failed to retrieve content/);
+});
+
+test("401 保留状态码与 x-tavily-request-id", async (t) => {
+	const server = await startMockServer((request, response) =>
+		sendJson(response, 401, { detail: { error: "unauthorized" } }, { "x-tavily-request-id": "tavily-req-9" }),
+	);
+	t.after(() => server.close());
+
+	const error = await rejection(service(config([tavily(server.base)])).search({ query: "node 26" }));
+	assert.equal(error.code, "auth");
+	assert.equal(error.status, 401);
+	assert.equal(error.requestId, "tavily-req-9");
+});

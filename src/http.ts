@@ -88,12 +88,21 @@ export interface RequestOptions {
 	signal?: AbortSignal;
 }
 
+/** 限流窗口元数据；reset 是 epoch 秒。 */
+export interface RateLimitInfo {
+	limit?: number;
+	remaining?: number;
+	reset?: number;
+}
+
 /** 成功响应；data 是解析后的 JSON，解析不了时保留原文。 */
 export interface ProviderResponse<T = unknown> {
 	instance: string;
 	status: number;
 	data: T;
 	requestId?: string;
+	/** 限流窗口元数据，AnySearch 等供应商从响应头带回。 */
+	rateLimit?: RateLimitInfo;
 	/** 实际使用凭证的摘要。 */
 	keyMasked?: string;
 	/** 换过实例后成功。 */
@@ -164,7 +173,7 @@ class Semaphore {
 	}
 }
 
-const REQUEST_ID_HEADERS = ["x-tavily-request-id", "x-proxy-request-id", "cf-ray"];
+const REQUEST_ID_HEADERS = ["x-request-id", "x-tavily-request-id", "x-proxy-request-id", "cf-ray"];
 
 const PI_PACKAGE = "@earendil-works/pi-coding-agent";
 
@@ -228,6 +237,8 @@ function errorDetail(data: unknown): string | undefined {
 }
 
 function responseMessage(status: number, data: unknown, text: string): string {
+	// AnySearch 的 402 body 可能带新生成的凭据，只保留状态码。
+	if (status === 402) return "HTTP 402: 额度不足";
 	const detail = errorDetail(data) ?? text.trim().slice(0, 200);
 	return detail ? `HTTP ${status}: ${detail}` : `HTTP ${status}`;
 }
@@ -239,6 +250,23 @@ function requestIdOf(headers: Headers, data: unknown): string | undefined {
 		if (value) return value;
 	}
 	return undefined;
+}
+
+/** 数值响应头；缺失或非法时返回 undefined。 */
+function numberHeader(headers: Headers, name: string): number | undefined {
+	const value = headers.get(name);
+	if (!value) return undefined;
+	const parsed = Number(value.trim());
+	return Number.isFinite(parsed) ? parsed : undefined;
+}
+
+/** 限流元数据；响应头一个都没有时返回 undefined。 */
+function rateLimitOf(headers: Headers): RateLimitInfo | undefined {
+	const limit = numberHeader(headers, "x-ratelimit-limit");
+	const remaining = numberHeader(headers, "x-ratelimit-remaining");
+	const reset = numberHeader(headers, "x-ratelimit-reset");
+	if (limit === undefined && remaining === undefined && reset === undefined) return undefined;
+	return { limit, remaining, reset };
 }
 
 function errorMessage(error: unknown): string {
@@ -271,6 +299,7 @@ export class HttpClient {
 		chain: string[],
 		build: (instance: ResolvedInstance) => RequestSpec,
 		options: RequestOptions = {},
+		check?: (response: ProviderResponse) => void,
 	): Promise<ProviderResponse> {
 		const ids = chain
 			.map((id) => this.instances.get(id))
@@ -301,6 +330,7 @@ export class HttpClient {
 			tried += 1;
 			try {
 				const response = await this.request(build(instance), options);
+				check?.(response);
 				if (tried > 1) response.degraded = true;
 				return response;
 			} catch (error) {
@@ -518,6 +548,7 @@ export class HttpClient {
 				status: response.status,
 				data,
 				requestId,
+				rateLimit: rateLimitOf(response.headers),
 				keyMasked: key === undefined ? undefined : maskKey(key),
 			};
 		} catch (error) {

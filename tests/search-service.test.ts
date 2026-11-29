@@ -1,0 +1,212 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { resolveConfig, type ConfigFile, type LoadedConfig } from "../src/config.ts";
+import { HttpClient, ProviderError } from "../src/http.ts";
+import { SearchService } from "../src/search-service.ts";
+import { sendJson, startMockServer } from "./mock-server.ts";
+
+const ENV: NodeJS.ProcessEnv = { KEY_A: "key-a", KEY_B: "key-b" };
+
+function config(instances: Record<string, unknown>[], extra: Record<string, unknown> = {}): LoadedConfig {
+	return resolveConfig({ instances, ...extra } as ConfigFile, ENV);
+}
+
+function tavily(id: string, base: string): Record<string, unknown> {
+	return { id, preset: "tavily", mode: "sdk", baseUrl: base, keys: ["${KEY_A}"] };
+}
+
+function anysearch(base: string): Record<string, unknown> {
+	return { id: "anysearch", preset: "anysearch", mode: "sdk", baseUrl: base, keys: [] };
+}
+
+function service(loaded: LoadedConfig): SearchService {
+	return new SearchService(loaded, new HttpClient(loaded, { env: ENV }));
+}
+
+async function rejection(promise: Promise<unknown>): Promise<ProviderError> {
+	try {
+		await promise;
+	} catch (error) {
+		assert.ok(error instanceof ProviderError, `预期 ProviderError，实际 ${String(error)}`);
+		return error;
+	}
+	assert.fail("预期请求失败，但成功返回了");
+}
+
+const OK_SEARCH = {
+	query: "node 26",
+	results: [{ title: "Node.js 26", url: "https://example.com/node", content: "Summary." }],
+	request_id: "req-ok",
+};
+
+test("链上 5xx 后换下一个实例并标记 degraded", async (t) => {
+	const first = await startMockServer((request, response) => sendJson(response, 500, { detail: "boom" }));
+	const second = await startMockServer((request, response) => sendJson(response, 200, OK_SEARCH));
+	t.after(() => first.close());
+	t.after(() => second.close());
+
+	const loaded = config([tavily("i1", first.base), tavily("i2", second.base)], {
+		defaultChain: ["i1", "i2"],
+	});
+	const response = await service(loaded).search({ query: "node 26" });
+
+	assert.equal(first.requests.length, 1);
+	assert.equal(second.requests.length, 1);
+	assert.equal(response.instance, "i2");
+	assert.equal(response.degraded, true);
+	assert.equal(response.results[0]?.instance, "i2");
+	assert.equal(response.results[0]?.degraded, true);
+});
+
+test("stopOn 的 invalidRequest 不换实例", async (t) => {
+	const first = await startMockServer((request, response) => sendJson(response, 400, { detail: "bad query" }));
+	const second = await startMockServer((request, response) => sendJson(response, 200, OK_SEARCH));
+	t.after(() => first.close());
+	t.after(() => second.close());
+
+	const loaded = config([tavily("i1", first.base), tavily("i2", second.base)], {
+		defaultChain: ["i1", "i2"],
+	});
+	const error = await rejection(service(loaded).search({ query: "node 26" }));
+
+	assert.equal(error.code, "invalidRequest");
+	assert.equal(error.instance, "i1");
+	assert.equal(first.requests.length, 1);
+	assert.equal(second.requests.length, 0);
+});
+
+test("extract 在 failed_results 后换到下一个适配器", async (t) => {
+	const first = await startMockServer((request, response) =>
+		sendJson(response, 200, {
+			results: [],
+			failed_results: [{ url: "https://example.com/a", error: "Failed to retrieve content" }],
+			request_id: "req-failed",
+		}),
+	);
+	const second = await startMockServer((request, response) =>
+		sendJson(response, 200, {
+			code: 0,
+			message: "success",
+			request_id: "req-any",
+			data: { url: "https://example.com/a", title: "Example", content: "AnySearch body." },
+		}),
+	);
+	t.after(() => first.close());
+	t.after(() => second.close());
+
+	const loaded = config([tavily("tavily", first.base), anysearch(second.base)], {
+		fetchChain: ["tavily", "anysearch"],
+	});
+	const response = await service(loaded).extract({ url: "https://example.com/a" });
+
+	assert.equal(first.requests.length, 1);
+	assert.equal(second.requests.length, 1);
+	assert.equal(response.instance, "anysearch");
+	assert.equal(response.content, "AnySearch body.");
+	assert.equal(response.degraded, true);
+});
+
+test("未知实例直接报错，不发请求", async (t) => {
+	const server = await startMockServer((request, response) => sendJson(response, 200, OK_SEARCH));
+	t.after(() => server.close());
+
+	const search = service(config([tavily("i1", server.base)]));
+	const error = await rejection(search.search({ query: "node 26", instance: "nope" }));
+	assert.equal(error.code, "invalidRequest");
+	assert.match(error.message, /未知实例/);
+	assert.equal(server.requests.length, 0);
+});
+
+test("limit 越界直接拒绝", async (t) => {
+	const server = await startMockServer((request, response) => sendJson(response, 200, OK_SEARCH));
+	t.after(() => server.close());
+
+	const search = service(config([tavily("i1", server.base)]));
+	for (const limit of [0, 21, 2.5]) {
+		const error = await rejection(search.search({ query: "node 26", limit }));
+		assert.equal(error.code, "invalidRequest", String(limit));
+		assert.match(error.message, /limit/);
+	}
+	assert.equal(server.requests.length, 0);
+});
+
+test("没有可用实例时列出原因", async (t) => {
+	const server = await startMockServer((request, response) => sendJson(response, 200, OK_SEARCH));
+	t.after(() => server.close());
+
+	const loaded = config([{ ...tavily("i1", server.base), keys: ["${MISSING_KEY}"] }]);
+	const error = await rejection(service(loaded).search({ query: "node 26" }));
+	assert.equal(error.code, "invalidRequest");
+	assert.match(error.message, /没有可调用的实例/);
+	assert.match(error.message, /MISSING_KEY/);
+	assert.equal(server.requests.length, 0);
+});
+
+test("sdk / proxy / pool 走同一传输层，pool 只用一把凭证", async (t) => {
+	for (const mode of ["sdk", "proxy", "pool"] as const) {
+		const server = await startMockServer((request, response) => sendJson(response, 200, OK_SEARCH));
+		t.after(() => server.close());
+
+		const loaded = config([
+			{ id: "i1", preset: "tavily", mode, baseUrl: server.base, keys: ["${KEY_A}", "${KEY_B}"] },
+		]);
+		const response = await service(loaded).search({ query: "node 26" });
+
+		assert.equal(response.results.length, 1, mode);
+		assert.equal(server.requests.length, 1, mode);
+		assert.equal(server.requests[0]?.path, "/search", mode);
+		assert.equal(server.requests[0]?.headers.authorization, "Bearer key-a", mode);
+	}
+});
+
+test("按 URL 去重并按 limit 截断，重复项不占名额", async (t) => {
+	const server = await startMockServer((request, response) =>
+		sendJson(
+			response,
+			200,
+			{
+				query: "test",
+				answer: "answer-1",
+				results: [
+					{ title: "first A", url: "https://example.com/a", content: "A first", score: 0.9 },
+					{ title: "duplicate A", url: "https://example.com/a", content: "A again", score: 0.1 },
+					{ title: "first B", url: "https://example.com/b", content: "B body", score: 0.8 },
+					{ title: "first C", url: "https://example.com/c", content: "C body", score: 0.7 },
+				],
+				request_id: "req-dedup",
+			},
+			{
+				"x-ratelimit-limit": "10",
+				"x-ratelimit-remaining": "7",
+				"x-ratelimit-reset": "1767225600",
+			},
+		),
+	);
+	t.after(() => server.close());
+
+	const response = await service(config([tavily("i1", server.base)])).search({ query: "test", limit: 2 });
+
+	assert.deepEqual(
+		response.results.map((result) => result.url),
+		["https://example.com/a", "https://example.com/b"],
+	);
+	assert.equal(response.results.length, 2);
+
+	const first = response.results[0];
+	assert.ok(first);
+	assert.equal(first.title, "first A");
+	assert.equal(first.snippet, "A first");
+	assert.equal(first.content, "A first");
+	assert.equal(first.score, 0.9);
+	assert.equal(first.instance, "i1");
+	assert.equal(first.providerUsed, "tavily");
+	assert.equal(first.degraded, undefined);
+
+	assert.equal(response.instance, "i1");
+	assert.equal(response.providerUsed, "tavily");
+	assert.equal(response.degraded, false);
+	assert.equal(response.requestId, "req-dedup");
+	assert.equal(response.answer, "answer-1");
+	assert.deepEqual(response.notes, []);
+	assert.deepEqual(response.rateLimit, { limit: 10, remaining: 7, reset: 1767225600 });
+});
