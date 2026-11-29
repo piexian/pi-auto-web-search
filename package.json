@@ -1,0 +1,39 @@
+{
+  "name": "pi-auto-web-search",
+  "version": "0.1.0",
+  "description": "pi 编码代理的通用搜索扩展：多供应商、多实例、可直连或走代理",
+  "keywords": [
+    "pi-package",
+    "pi-extension",
+    "web-search",
+    "search"
+  ],
+  "type": "module",
+  "license": "MIT",
+  "author": "Earendil",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/piexian/pi-auto-web-search.git"
+  },
+  "pi": {
+    "extensions": [
+      "./extensions"
+    ]
+  },
+  "scripts": {
+    "check": "tsc --noEmit",
+    "test": "node --test tests/*.test.ts"
+  },
+  "dependencies": {
+    "comment-json": "^4.2.5"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*",
+    "@earendil-works/pi-tui": "*",
+    "typebox": "*"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "typescript": "^5.6.0"
+  }
+}
