@@ -6,6 +6,7 @@ import { callableInstance } from "./config.ts";
 import type { ErrorClass, LoadedConfig, ResolvedInstance } from "./config.ts";
 import { KeyPool, KeyPoolExhausted, maskKey, type KeyState } from "./key-pool.ts";
 import { resolveSecret } from "./secrets.ts";
+import { parseTencentCredential, tencentSignedHeaders } from "./tencent-sign.ts";
 
 /** 一次调用失败的原因分类，取值与配置里的 failover.on / stopOn 一致。 */
 export function classifyStatus(status: number): ErrorClass {
@@ -77,6 +78,8 @@ export interface RequestSpec {
 	method?: "GET" | "POST";
 	body?: Record<string, unknown>;
 	query?: Record<string, string | number | boolean | undefined>;
+	/** 腾讯云 TC3 签名需要的动作与接口版本，只有 tencent 鉴权使用。 */
+	tc?: { action: string; version: string };
 	/** crawl 用更长的超时。 */
 	kind?: "default" | "crawl";
 	/** 覆盖本次请求的超时毫秒数。 */
@@ -249,6 +252,10 @@ function requestIdOf(headers: Headers, data: unknown): string | undefined {
 		const value = data[name];
 		if (typeof value === "string" && value) return value;
 	}
+	// 腾讯云把 RequestId 放在 Response 信封里。
+	const envelope = isRecord(data.Response) ? data.Response : undefined;
+	const nested = envelope?.RequestId;
+	if (typeof nested === "string" && nested) return nested;
 	return headerRequestId(headers);
 }
 
@@ -491,7 +498,7 @@ export class HttpClient {
 		if (key !== undefined && auth.type !== "none") {
 			if (auth.type === "bearer") {
 				headers.Authorization = `Bearer ${key}`;
-			} else {
+			} else if (auth.type !== "tencent") {
 				const name = auth.name;
 				if (!name) throw invalidRequest(instance.id, `鉴权 ${auth.type} 缺少字段名`);
 				if (auth.type === "header") headers[name] = key;
@@ -504,7 +511,34 @@ export class HttpClient {
 
 		const payload = body === undefined ? undefined : JSON.stringify(body);
 		if (payload !== undefined) headers["Content-Type"] = "application/json";
+		if (key !== undefined && auth.type === "tencent") {
+			Object.assign(headers, this.tencentHeaders(spec, key, url, payload));
+		}
 		return { url: url.toString(), headers, body: payload };
+	}
+
+	/** 腾讯云 TC3 签名；凭证格式不对时报 invalidRequest，消息里不带凭证原文。 */
+	private tencentHeaders(
+		spec: RequestSpec,
+		key: string,
+		url: URL,
+		payload: string | undefined,
+	): Record<string, string> {
+		const instance = spec.instance;
+		const credential = parseTencentCredential(key);
+		if (!credential) throw invalidRequest(instance.id, "tencent 凭证需要 SecretId:SecretKey 格式");
+		if (!spec.tc) throw invalidRequest(instance.id, "tencent 请求缺少 action 与 version");
+		return tencentSignedHeaders({
+			method: spec.method ?? "POST",
+			url: url.toString(),
+			body: payload,
+			secretId: credential.secretId,
+			secretKey: credential.secretKey,
+			action: spec.tc.action,
+			version: spec.tc.version,
+			timestamp: Math.floor(this.clock() / 1000),
+			token: instance.token,
+		});
 	}
 
 	private async attempt(

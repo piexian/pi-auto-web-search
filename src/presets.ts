@@ -1,7 +1,7 @@
 /** 预制板：一家供应商的固定形状，实例只声明差异项。 */
-export type PresetId = "tavily" | "exa" | "firecrawl" | "deepseek" | "xai" | "cloudflare" | "anysearch";
+export type PresetId = "tavily" | "exa" | "firecrawl" | "deepseek" | "xai" | "cloudflare" | "anysearch" | "tencent";
 
-export type AuthType = "bearer" | "header" | "query" | "body" | "none";
+export type AuthType = "bearer" | "header" | "query" | "body" | "tencent" | "none";
 
 export type ChainKind = "search" | "fetch";
 
@@ -25,7 +25,7 @@ export interface Preset {
 
 const NO_ACCOUNT = { anonymous: false, requiresAccountId: false };
 
-/** 七个预制板的默认地址、鉴权、端点与默认链位置。 */
+/** 八个预制板的默认地址、鉴权、端点与默认链位置。 */
 export const PRESETS: Readonly<Record<PresetId, Preset>> = {
 	tavily: {
 		id: "tavily",
@@ -105,6 +105,15 @@ export const PRESETS: Readonly<Record<PresetId, Preset>> = {
 		defaultPriority: { search: 30, fetch: 30 },
 		anonymous: true,
 		requiresAccountId: false,
+	},
+	// 腾讯云元宝搜索只提供 SearchPro 搜索接口，凭证是 SecretId:SecretKey。
+	tencent: {
+		id: "tencent",
+		baseUrl: "https://wsa.tencentcloudapi.com",
+		auth: { type: "tencent" },
+		paths: { search: "/" },
+		defaultPriority: { search: 35 },
+		...NO_ACCOUNT,
 	},
 };
 

@@ -20,6 +20,8 @@ interface FakeUi {
 	ctx: ExtensionCommandContext;
 	calls: string[];
 	notices: { message: string; type?: string }[];
+	/** 输入框标题与默认值，用来确认占位符。 */
+	prompts: string[];
 	remaining(): number;
 }
 
@@ -34,6 +36,7 @@ function fakeContext(script: Step[], mode = "tui", hasUI = true): FakeUi {
 	const queue = [...script];
 	const calls: string[] = [];
 	const notices: { message: string; type?: string }[] = [];
+	const prompts: string[] = [];
 	const take = (kind: Step["kind"], title: string): Step => {
 		calls.push(`${kind}:${title}`);
 		const step = queue.shift();
@@ -46,12 +49,15 @@ function fakeContext(script: Step[], mode = "tui", hasUI = true): FakeUi {
 		hasUI,
 		ui: {
 			select: async (title: string) => (take("select", title) as { value: string | undefined }).value,
-			input: async (title: string) => (take("input", title) as { value: string | undefined }).value,
+			input: async (title: string, defaultValue?: string) => {
+				prompts.push(`${title}|${defaultValue ?? ""}`);
+				return (take("input", title) as { value: string | undefined }).value;
+			},
 			confirm: async (title: string) => (take("confirm", title) as { value: boolean }).value,
 			notify: (message: string, type?: string) => notices.push({ message, type }),
 		},
 	} as unknown as ExtensionCommandContext;
-	return { ctx, calls, notices, remaining: () => queue.length };
+	return { ctx, calls, notices, prompts, remaining: () => queue.length };
 }
 
 function harness(
@@ -114,6 +120,36 @@ test("面板三步新建：预制板、模式、凭据，写入保留 JSONC 注�
 	assert.equal(created?.status, "unconfigured");
 	assert.match(fake.notices.at(-1)?.message ?? "", /已创建 tavily-main/);
 	assert.match(fake.notices.at(-1)?.message ?? "", /TAVILY_API_KEY/);
+});
+
+test("面板新建 tencent 实例时给出 SecretId:SecretKey 占位符", async (t) => {
+	const dir = mkdtempSync(join(tmpdir(), "pi-search-settings-"));
+	const configPath = join(dir, "search.json");
+	writeFileSync(configPath, '{ "instances": [] }\n', "utf8");
+	const runtime = new SearchRuntime({ configPath, env: {} });
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+	const fake = fakeContext([
+		{ kind: "select", value: PANEL_CHOICES.create },
+		{ kind: "select", value: "tencent" },
+		{ kind: "select", value: "sdk" },
+		{ kind: "input", value: "tc" },
+		{ kind: "input", value: "${TENCENTCLOUD_SECRET_ID}:${TENCENTCLOUD_SECRET_KEY}" },
+		{ kind: "select", value: undefined },
+	]);
+	await openSearchPanel(fake.ctx, { source: runtime });
+
+	assert.equal(fake.remaining(), 0);
+	assert.ok(
+		fake.prompts.some((prompt) => prompt.endsWith("${TENCENTCLOUD_SECRET_ID}:${TENCENTCLOUD_SECRET_KEY}")),
+		`未提供 tencent 占位符：${fake.prompts.join(" | ")}`,
+	);
+
+	const created = runtime.snapshot().config.instances.find((instance) => instance.id === "tc");
+	assert.ok(created);
+	assert.equal(created.baseUrl, "https://wsa.tencentcloudapi.com");
+	assert.equal(created.status, "unconfigured");
+	assert.match(fake.notices.at(-1)?.message ?? "", /TENCENTCLOUD_SECRET_ID/);
 });
 
 test("面板编辑凭据后列表打码，提示里不出现真实值", async (t) => {

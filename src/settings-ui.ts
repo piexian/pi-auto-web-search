@@ -73,6 +73,7 @@ const KEY_PLACEHOLDER: Readonly<Record<PresetId, string>> = {
 	xai: "${XAI_API_KEY}",
 	cloudflare: "${CF_API_TOKEN}",
 	anysearch: "anysearch 可匿名，留空即可",
+	tencent: "${TENCENTCLOUD_SECRET_ID}:${TENCENTCLOUD_SECRET_KEY}",
 };
 
 /** 面板里显示的一行。 */

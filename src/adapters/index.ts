@@ -5,10 +5,11 @@ import { deepseekAdapter } from "./deepseek.ts";
 import { exaAdapter } from "./exa.ts";
 import { firecrawlAdapter } from "./firecrawl.ts";
 import { tavilyAdapter } from "./tavily.ts";
+import { tencentAdapter } from "./tencent.ts";
 import type { SearchAdapter } from "./types.ts";
 import { xaiAdapter } from "./xai.ts";
 
-/** 七个预制板的适配器；xai 没有抓取接口，由 capabilities 标记。 */
+/** 八个预制板的适配器；xai 与 tencent 没有抓取接口，由 capabilities 标记。 */
 export const ADAPTERS: Partial<Record<PresetId, SearchAdapter>> = {
 	tavily: tavilyAdapter,
 	exa: exaAdapter,
@@ -17,4 +18,5 @@ export const ADAPTERS: Partial<Record<PresetId, SearchAdapter>> = {
 	xai: xaiAdapter,
 	cloudflare: cloudflareAdapter,
 	anysearch: anysearchAdapter,
+	tencent: tencentAdapter,
 };

@@ -1,0 +1,142 @@
+import type { ErrorClass, ResolvedInstance } from "../config.ts";
+import { ProviderError, type ProviderResponse, type RequestSpec } from "../http.ts";
+import { TENCENT_ACTION, TENCENT_VERSION } from "../tencent-sign.ts";
+import type { ExtractOutput, SearchAdapter, SearchHit, SearchOutput, SearchParams } from "./types.ts";
+import { asArray, asNumber, asRecord, asString, businessFailure, rejectUnsupported } from "./util.ts";
+
+/** SearchPro 只按 10/20 条档位返回，超出 10 条的一律请求 20 条。 */
+const CNT_TIERS = [10, 20] as const;
+
+const MAX_EXCLUDE_DOMAINS = 5;
+
+const FRESHNESS_CODES = { day: "d1", week: "d7", month: "m1", year: "y1" } as const;
+
+const NO_FETCH = "tencent 只有 SearchPro 搜索接口";
+
+/** 搜索词之外的入参都有硬限制，越界的参数直接让实例被跳过。 */
+function unsupportedParams(params: SearchParams): string[] {
+	const names: string[] = [];
+	const domains = params.domains ?? [];
+	const excluded = params.excludeDomains ?? [];
+	if (domains.length > 1) names.push("多个 domains");
+	if (domains.length > 0 && excluded.length > 0) names.push("domains 与 excludeDomains 同时使用");
+	if (excluded.length > MAX_EXCLUDE_DOMAINS) names.push(`超过 ${MAX_EXCLUDE_DOMAINS} 个 excludeDomains`);
+	if (params.answer) names.push("answer");
+	if (params.contents === "markdown") names.push("contents=markdown");
+	return names;
+}
+
+function cntOf(limit: number): number {
+	return limit > CNT_TIERS[0] ? CNT_TIERS[1] : CNT_TIERS[0];
+}
+
+function siteOf(params: SearchParams): string | undefined {
+	if (params.domains?.length) return params.domains[0];
+	if (params.excludeDomains?.length) return `exclude:${params.excludeDomains.join("|")}`;
+	return undefined;
+}
+
+/** 腾讯云业务错误码到重试分类的映射。 */
+function errorClassOf(code: string): ErrorClass {
+	if (code === "RequestLimitExceeded") return "rateLimit";
+	if (code === "UnauthorizedOperation" || code.startsWith("AuthFailure")) return "auth";
+	if (code === "ResourceUnavailable" || code.startsWith("InternalError")) return "server";
+	return "invalidRequest";
+}
+
+/** 响应信封：Response.Error 与只有 Msg 的异常状态都在这里抛 ProviderError。 */
+function envelope(response: ProviderResponse): Record<string, unknown> {
+	const body = asRecord(response.data);
+	const data = body ? asRecord(body.Response) : undefined;
+	if (!data) throw businessFailure(response, "tencent 响应缺少 Response");
+
+	const error = asRecord(data.Error);
+	if (error) {
+		const code = asString(error.Code) ?? "未知错误码";
+		const message = asString(error.Message) ?? "未知错误";
+		throw businessFailure(response, `tencent 返回 ${code}：${message}`, errorClassOf(code));
+	}
+
+	if (!Array.isArray(data.Pages)) {
+		const message = asString(data.Msg);
+		throw businessFailure(response, message ? `tencent 返回：${message}` : "tencent 响应缺少 Pages");
+	}
+	return data;
+}
+
+/** Pages 的每一项是一段 JSON 字符串；解析不了的条目跳过，不算整体失败。 */
+function hitOf(value: unknown, params: SearchParams): SearchHit | undefined {
+	const text = asString(value);
+	if (!text) return undefined;
+	let parsed: unknown;
+	try {
+		parsed = JSON.parse(text);
+	} catch {
+		return undefined;
+	}
+
+	const item = asRecord(parsed);
+	if (!item) return undefined;
+	const url = asString(item.url);
+	if (!url) return undefined;
+
+	const hit: SearchHit = { title: asString(item.title) ?? url, url };
+	const passage = asString(item.passage);
+	if (passage) hit.snippet = passage;
+	const content = params.contents === "none" ? undefined : asString(item.content);
+	if (content) hit.content = content;
+	const date = asString(item.date);
+	if (date) hit.date = date;
+	const score = asNumber(item.score);
+	if (score !== undefined) hit.score = score;
+	return hit;
+}
+
+/** 腾讯云元宝搜索：SecretId:SecretKey 走 TC3 签名，只提供搜索。 */
+export const tencentAdapter: SearchAdapter = {
+	preset: "tencent",
+	capabilities: { search: true, fetch: false },
+
+	unsupported: unsupportedParams,
+
+	buildSearch(instance: ResolvedInstance, params: SearchParams): RequestSpec {
+		rejectUnsupported(instance, "tencent", unsupportedParams(params));
+
+		const body: Record<string, unknown> = { Query: params.query, Cnt: cntOf(params.limit) };
+		const site = siteOf(params);
+		if (site) body.Site = site;
+		if (params.freshness) body.Freshness = FRESHNESS_CODES[params.freshness];
+		if (params.contents === "summary") body.Switch = "open_summary";
+		return {
+			instance,
+			path: "search",
+			method: "POST",
+			body,
+			tc: { action: TENCENT_ACTION, version: TENCENT_VERSION },
+		};
+	},
+
+	checkSearch(response: ProviderResponse): void {
+		envelope(response);
+	},
+
+	mapSearch(response: ProviderResponse, params: SearchParams): SearchOutput {
+		const data = envelope(response);
+		const hits = asArray(data.Pages)
+			.map((item) => hitOf(item, params))
+			.filter((hit): hit is SearchHit => hit !== undefined);
+
+		const cnt = cntOf(params.limit);
+		const notes =
+			params.limit < cnt ? [`tencent 每次按 ${cnt} 条档位返回，已按 ${params.limit} 条裁剪`] : [];
+		return { hits, notes, rateLimit: response.rateLimit };
+	},
+
+	buildExtract(instance: ResolvedInstance): RequestSpec {
+		throw new ProviderError({ instance: instance.id, code: "invalidRequest", message: NO_FETCH });
+	},
+
+	mapExtract(): ExtractOutput {
+		throw new ProviderError({ instance: "tencent", code: "invalidRequest", message: NO_FETCH });
+	},
+};

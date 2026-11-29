@@ -36,6 +36,7 @@ AnySearch 免凭据，最小配置如下：
     { "id": "fc", "preset": "firecrawl", "mode": "sdk", "keys": ["${FIRECRAWL_API_KEY}"] },
     { "id": "ds", "preset": "deepseek", "mode": "sdk", "keys": ["${DEEPSEEK_API_KEY}"] },
     { "id": "grok", "preset": "xai", "mode": "sdk", "keys": ["${XAI_API_KEY}"], "model": "grok-4.7" },
+    { "id": "yuanbao", "preset": "tencent", "mode": "sdk", "keys": ["${TENCENTCLOUD_SECRET_ID}:${TENCENTCLOUD_SECRET_KEY}"] },
     {
       "id": "cf",
       "preset": "cloudflare",
@@ -54,9 +55,11 @@ AnySearch 免凭据，最小配置如下：
 }
 ```
 
-预制板共七个：`tavily`、`exa`、`firecrawl`、`deepseek`、`xai`、`cloudflare`、`anysearch`。`mode` 三选一：`sdk` 用官方地址，`pool` 与 `proxy` 走反向代理并必须写 `baseUrl`。`xai` 只提供搜索。
+预制板共八个：`tavily`、`exa`、`firecrawl`、`deepseek`、`xai`、`cloudflare`、`anysearch`、`tencent`。`mode` 三选一：`sdk` 用官方地址，`pool` 与 `proxy` 走反向代理并必须写 `baseUrl`。`xai` 与 `tencent` 只提供搜索。
 
-可选字段：顶层 `defaultChain` / `fetchChain` 显式指定实例顺序，`limits`（`maxResults`、`maxPages`、`timeoutMs`、`crawlTimeoutMs`），`failover`（`enabled`、`on`、`stopOn`、`maxAttempts`、`retrySameInstance`），`userAgent`；实例级 `priority`、`concurrency`、`cooldownSeconds`、`enabled`、`failover`、`auth`、`paths`。不写链时按优先级排：搜索 `exa` → `firecrawl` → `anysearch` → `tavily` → `deepseek` → `xai`，抓取 `exa` → `cloudflare` → `firecrawl` → `anysearch` → `tavily` → `deepseek`。
+`tencent` 用腾讯云 API 密钥，一条 `keys` 项写成 `SecretId:SecretKey`，通常引用两个环境变量：`"keys": ["${TENCENTCLOUD_SECRET_ID}:${TENCENTCLOUD_SECRET_KEY}"]`。临时凭证再加实例级 `token`，例如 `"token": "${TENCENTCLOUD_SESSION_TOKEN}"`；token 只放进 `X-TC-Token` 请求头，不写日志与错误。
+
+可选字段：顶层 `defaultChain` / `fetchChain` 显式指定实例顺序，`limits`（`maxResults`、`maxPages`、`timeoutMs`、`crawlTimeoutMs`），`failover`（`enabled`、`on`、`stopOn`、`maxAttempts`、`retrySameInstance`），`userAgent`；实例级 `priority`、`concurrency`、`cooldownSeconds`、`enabled`、`failover`、`auth`、`paths`。不写链时按优先级排：搜索 `exa` → `firecrawl` → `anysearch` → `tencent` → `tavily` → `deepseek` → `xai`，抓取 `exa` → `cloudflare` → `firecrawl` → `anysearch` → `tavily` → `deepseek`。
 
 文件位置：
 
@@ -95,6 +98,7 @@ AnySearch 免凭据，最小配置如下：
 
 - `web-fetch` 只提供 markdown 与 text；`schema` 的 JSON 抓取尚未实现。
 - `xai` 只有搜索接口，不进抓取链。
+- `tencent` 只有 SearchPro 搜索接口，按 10 条或 20 条档位返回，超出档位的部分由结果条数截断；`domains` 只能给一个，`excludeDomains` 最多 5 个且不能与 `domains` 同时给，不支持 `answer` 与 `contents=markdown`。
 - 本地校验覆盖 `npm run check`、`npm test`、`npm run pack:check`。CI 与发布工作流已提交但尚未在 GitHub 上跑过，npm 首次发布前需要在 npm 包设置里配置 Trusted Publisher。
 
 ## English
@@ -113,11 +117,11 @@ Configuration lives in `~/.pi/agent/search.json` (JSONC, comments survive writes
 }
 ```
 
-For the other providers add instances with `"keys": ["${TAVILY_API_KEY}"]` style references — presets are `tavily`, `exa`, `firecrawl`, `deepseek`, `xai`, `cloudflare`, `anysearch`, and `mode` is `sdk`, `pool`, or `proxy` (the last two require `baseUrl`). Cloudflare OAuth tokens are stored in `~/.pi/agent/search-oauth.json` with mode 0600.
+For the other providers add instances with `"keys": ["${TAVILY_API_KEY}"]` style references — presets are `tavily`, `exa`, `firecrawl`, `deepseek`, `xai`, `cloudflare`, `anysearch`, `tencent`, and `mode` is `sdk`, `pool`, or `proxy` (the last two require `baseUrl`). `tencent` takes one `keys` entry written as `SecretId:SecretKey`, usually `"${TENCENTCLOUD_SECRET_ID}:${TENCENTCLOUD_SECRET_KEY}"`, plus an optional `token` field such as `"${TENCENTCLOUD_SESSION_TOKEN}"` for temporary credentials. Cloudflare OAuth tokens are stored in `~/.pi/agent/search-oauth.json` with mode 0600.
 
 `web-search` takes `query` plus optional `instance`, `chain`, `limit`, `domains`, `excludeDomains`, `freshness`, `contents`, `answer`. `web-fetch` takes `url` plus optional `format` (`markdown` or `text`) and `instance`, and truncates bodies above 12000 characters. `/search` opens the settings panel, `/search status` prints instance state and both chains, `/search test [instance]` sends one real request.
 
-Bodies are markdown or text only and `schema` is not implemented yet; `xai` has no fetch endpoint. Local checks are `npm run check`, `npm test`, and `npm run pack:check`. The CI and publish workflows are committed but have not run on GitHub yet.
+Bodies are markdown or text only and `schema` is not implemented yet; `xai` and `tencent` have no fetch endpoint. Local checks are `npm run check`, `npm test`, and `npm run pack:check`. The CI and publish workflows are committed but have not run on GitHub yet.
 
 ## License
 

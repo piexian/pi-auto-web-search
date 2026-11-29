@@ -6,13 +6,22 @@ import { tmpdir } from "node:os";
 import { ConfigStore, resolveConfig } from "../src/config.ts";
 import { joinUrl } from "../src/base-url.ts";
 
-const PRESET_IDS = ["tavily", "exa", "firecrawl", "deepseek", "xai", "cloudflare", "anysearch"] as const;
+const PRESET_IDS = [
+	"tavily",
+	"exa",
+	"firecrawl",
+	"deepseek",
+	"xai",
+	"cloudflare",
+	"anysearch",
+	"tencent",
+] as const;
 
 function instance(preset: string, id = preset, extra: Record<string, unknown> = {}): Record<string, unknown> {
 	return {
 		id,
 		preset,
-		keys: preset === "anysearch" ? [] : ["test-key"],
+		keys: preset === "anysearch" ? [] : preset === "tencent" ? ["test-id:test-key"] : ["test-key"],
 		...extra,
 	};
 }
@@ -27,7 +36,7 @@ function tempPath(name = "search.json"): string {
 
 test("默认搜索链与抓取链按预制板位置排序", () => {
 	const loaded = resolveConfig({ instances: allPresetInstances() }, {});
-	assert.deepEqual(loaded.searchChain, ["exa", "firecrawl", "anysearch", "tavily", "deepseek", "xai"]);
+	assert.deepEqual(loaded.searchChain, ["exa", "firecrawl", "anysearch", "tencent", "tavily", "deepseek", "xai"]);
 	assert.deepEqual(loaded.fetchChain, ["exa", "cloudflare", "firecrawl", "anysearch", "tavily", "deepseek"]);
 });
 
@@ -35,6 +44,7 @@ test("预制板默认不参与的链被跳过", () => {
 	const loaded = resolveConfig({ instances: allPresetInstances() }, {});
 	assert.ok(!loaded.searchChain.includes("cloudflare"));
 	assert.ok(!loaded.fetchChain.includes("xai"));
+	assert.ok(!loaded.fetchChain.includes("tencent"));
 });
 
 test("显式 defaultChain / fetchChain 完全覆盖默认顺序", () => {
@@ -156,6 +166,45 @@ test("凭证变量缺失时标记未配置并列出变量名", () => {
 		{ TAVILY_API_KEY: "tvly-test" },
 	);
 	assert.equal(ready.instances[0]?.status, "ready");
+});
+
+test("tencent 凭证按 SecretId:SecretKey 解析，格式或 token 缺失时标记未配置", () => {
+	const loaded = resolveConfig(
+		{
+			instances: [
+				{
+					id: "tc",
+					preset: "tencent",
+					keys: ["${TENCENTCLOUD_SECRET_ID}:${TENCENTCLOUD_SECRET_KEY}"],
+					token: "${TENCENTCLOUD_SESSION_TOKEN}",
+				},
+			],
+		},
+		{
+			TENCENTCLOUD_SECRET_ID: "id-1",
+			TENCENTCLOUD_SECRET_KEY: "secret-1",
+			TENCENTCLOUD_SESSION_TOKEN: "token-1",
+		},
+	);
+	assert.equal(loaded.instances[0]?.status, "ready");
+	assert.equal(loaded.instances[0]?.token, "token-1");
+
+	const badFormat = resolveConfig({ instances: [{ id: "tc", preset: "tencent", keys: ["only-key"] }] }, {});
+	const badWarning = badFormat.instances[0]?.warnings.join(" ") ?? "";
+	assert.equal(badFormat.instances[0]?.status, "unconfigured");
+	assert.match(badWarning, /SecretId:SecretKey/);
+	assert.doesNotMatch(badWarning, /only-key/);
+
+	const missingToken = resolveConfig(
+		{
+			instances: [{ id: "tc", preset: "tencent", keys: ["id-1:secret-1"], token: "${TENCENTCLOUD_SESSION_TOKEN}" }],
+		},
+		{},
+	);
+	const tokenWarning = missingToken.instances[0]?.warnings.join(" ") ?? "";
+	assert.equal(missingToken.instances[0]?.status, "unconfigured");
+	assert.match(tokenWarning, /TENCENTCLOUD_SESSION_TOKEN/);
+	assert.doesNotMatch(tokenWarning, /secret-1/);
 });
 
 test("pool 多凭据给出警告并只取第一个", () => {
