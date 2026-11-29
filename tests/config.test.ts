@@ -53,6 +53,47 @@ test("显式链引用不存在的实例时报错", () => {
 	);
 });
 
+test("未配置实例不进默认链，禁用实例同样排除", () => {
+	const loaded = resolveConfig(
+		{
+			instances: [
+				{ id: "tavily-main", preset: "tavily", keys: [] },
+				{ id: "tavily-off", preset: "tavily", keys: ["test-key"], enabled: false },
+				{ id: "anysearch", preset: "anysearch", keys: [] },
+			],
+		},
+		{},
+	);
+	assert.equal(loaded.instances[0]?.status, "unconfigured");
+	assert.deepEqual(loaded.searchChain, ["anysearch"]);
+	assert.deepEqual(loaded.fetchChain, ["anysearch"]);
+
+	const onlyUnconfigured = resolveConfig(
+		{ instances: [{ id: "tavily-main", preset: "tavily", keys: [] }] },
+		{},
+	);
+	assert.deepEqual(onlyUnconfigured.searchChain, []);
+	assert.deepEqual(onlyUnconfigured.fetchChain, []);
+});
+
+test("显式链只保留已配置且已启用的实例", () => {
+	const loaded = resolveConfig(
+		{
+			instances: [
+				{ id: "exa", preset: "exa", keys: ["${EXA_KEY}"] },
+				{ id: "tavily-main", preset: "tavily", keys: ["${TAVILY_KEY}"] },
+				{ id: "firecrawl", preset: "firecrawl", keys: ["test-key"], enabled: false },
+			],
+			defaultChain: ["tavily-main", "exa", "firecrawl"],
+			fetchChain: ["firecrawl", "tavily-main"],
+		},
+		{ EXA_KEY: "exa-test" },
+	);
+	assert.equal(loaded.instances[1]?.status, "unconfigured");
+	assert.deepEqual(loaded.searchChain, ["exa"]);
+	assert.deepEqual(loaded.fetchChain, []);
+});
+
 test("实例 priority 覆盖预制板位置，同一预制板仍按配置顺序", () => {
 	const loaded = resolveConfig(
 		{

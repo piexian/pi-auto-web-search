@@ -134,7 +134,7 @@ function optionalRecord(value: unknown, label: string): Record<string, unknown> 
 	return record(value, label);
 }
 
-/** 允许空字符串，用于 userAgent 表示不发送该头。 */
+/** 允许空字符串：表示不带标识的 User-Agent；fetch 无法省略该头，实际发送空值。 */
 function stringValue(value: unknown, label: string): string {
 	if (typeof value !== "string") invalid(`${label} 必须是字符串`);
 	return value;
@@ -285,6 +285,11 @@ function chainPosition(instance: ResolvedInstance, kind: ChainKind): number | un
 	return instance.priority ?? instance.preset.defaultPriority[kind];
 }
 
+/** 实例可被调用：已启用且凭证已配置；链构建与传输层都用这一条判断。 */
+export function callableInstance(instance: ResolvedInstance): boolean {
+	return instance.enabled && instance.status === "ready";
+}
+
 function buildChain(value: unknown, kind: ChainKind, field: string, instances: ResolvedInstance[]): string[] {
 	if (value !== undefined) {
 		if (!Array.isArray(value)) invalid(`${field} 必须是数组`);
@@ -295,13 +300,13 @@ function buildChain(value: unknown, kind: ChainKind, field: string, instances: R
 				if (!instance) invalid(`${field} 引用了不存在的实例：${id}`);
 				return instance;
 			})
-			.filter((instance) => instance.enabled)
+			.filter(callableInstance)
 			.map((instance) => instance.id);
 	}
 
 	const order = new Map(instances.map((instance, index) => [instance.id, index]));
 	return instances
-		.filter((instance) => instance.enabled && chainPosition(instance, kind) !== undefined)
+		.filter((instance) => callableInstance(instance) && chainPosition(instance, kind) !== undefined)
 		.sort((left, right) => {
 			const position = (chainPosition(left, kind) ?? 0) - (chainPosition(right, kind) ?? 0);
 			if (position !== 0) return position;
