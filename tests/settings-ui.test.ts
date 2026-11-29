@@ -1,0 +1,383 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type {
+	ExtensionCommandContext,
+	ExtensionToolContext,
+} from "@earendil-works/pi-coding-agent";
+import { createSearchCommand, createSearchTool, SearchRuntime } from "../src/tools.ts";
+import { instanceRows, maskedKey, openSearchPanel, PANEL_CHOICES } from "../src/settings-ui.ts";
+import { sendJson, startMockServer } from "./mock-server.ts";
+
+type Step =
+	| { kind: "select"; value: string | undefined }
+	| { kind: "input"; value: string | undefined }
+	| { kind: "confirm"; value: boolean };
+
+interface FakeUi {
+	ctx: ExtensionCommandContext;
+	calls: string[];
+	notices: { message: string; type?: string }[];
+	remaining(): number;
+}
+
+interface Harness {
+	dir: string;
+	configPath: string;
+	runtime: SearchRuntime;
+}
+
+/** 假 UI：按脚本顺序返回，步骤类型不符直接让测试失败。 */
+function fakeContext(script: Step[], mode = "tui", hasUI = true): FakeUi {
+	const queue = [...script];
+	const calls: string[] = [];
+	const notices: { message: string; type?: string }[] = [];
+	const take = (kind: Step["kind"], title: string): Step => {
+		calls.push(`${kind}:${title}`);
+		const step = queue.shift();
+		assert.ok(step, `脚本已用完，收到 ${kind}：${title}`);
+		assert.equal(step.kind, kind, `期望 ${step.kind}，收到 ${kind}：${title}`);
+		return step;
+	};
+	const ctx = {
+		mode,
+		hasUI,
+		ui: {
+			select: async (title: string) => (take("select", title) as { value: string | undefined }).value,
+			input: async (title: string) => (take("input", title) as { value: string | undefined }).value,
+			confirm: async (title: string) => (take("confirm", title) as { value: boolean }).value,
+			notify: (message: string, type?: string) => notices.push({ message, type }),
+		},
+	} as unknown as ExtensionCommandContext;
+	return { ctx, calls, notices, remaining: () => queue.length };
+}
+
+function harness(
+	instances: unknown[],
+	extra: Record<string, unknown> = {},
+	env: NodeJS.ProcessEnv = {},
+): Harness {
+	const dir = mkdtempSync(join(tmpdir(), "pi-search-settings-"));
+	const configPath = join(dir, "search.json");
+	writeFileSync(configPath, `${JSON.stringify({ instances, ...extra }, null, 2)}\n`, "utf8");
+	return { dir, configPath, runtime: new SearchRuntime({ configPath, env }) };
+}
+
+function anysearch(id: string, base: string): Record<string, unknown> {
+	return { id, preset: "anysearch", mode: "sdk", baseUrl: base, keys: [] };
+}
+
+function rowsOf(harness: Harness): { id: string; label: string }[] {
+	const { config, service } = harness.runtime.snapshot();
+	return instanceRows(harness.runtime, config, service);
+}
+
+function labelOf(harness: Harness, id: string): string {
+	const row = rowsOf(harness).find((item) => item.id === id);
+	assert.ok(row, `缺少实例 ${id}`);
+	return row.label;
+}
+
+test("面板三步新建：预制板、模式、凭据，写入保留 JSONC 注释", async (t) => {
+	const dir = mkdtempSync(join(tmpdir(), "pi-search-settings-"));
+	const configPath = join(dir, "search.json");
+	const original =
+		'// 说明\n{\n  "instances": [\n    { "id": "anon", "preset": "anysearch", "mode": "sdk", "keys": [] }\n  ]\n}\n';
+	writeFileSync(configPath, original, "utf8");
+	const runtime = new SearchRuntime({ configPath, env: {} });
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+	const fake = fakeContext([
+		{ kind: "select", value: PANEL_CHOICES.create },
+		{ kind: "select", value: "tavily" },
+		{ kind: "select", value: "sdk" },
+		{ kind: "input", value: "tavily-main" },
+		{ kind: "input", value: "${TAVILY_API_KEY}" },
+		{ kind: "select", value: undefined },
+	]);
+	await openSearchPanel(fake.ctx, { source: runtime });
+
+	assert.equal(fake.remaining(), 0);
+	assert.match(fake.calls[1] ?? "", /^select:预制板$/);
+	assert.match(fake.calls[2] ?? "", /^select:模式/);
+
+	const written = readFileSync(configPath, "utf8");
+	assert.match(written, /\/\/ 说明/);
+	assert.doesNotMatch(written, /\r\n/);
+
+	const config = runtime.snapshot().config;
+	assert.deepEqual(config.instances.map((instance) => instance.id), ["anon", "tavily-main"]);
+	const created = config.instances[1];
+	assert.equal(created?.mode, "sdk");
+	assert.equal(created?.status, "unconfigured");
+	assert.match(fake.notices.at(-1)?.message ?? "", /已创建 tavily-main/);
+	assert.match(fake.notices.at(-1)?.message ?? "", /TAVILY_API_KEY/);
+});
+
+test("面板编辑凭据后列表打码，提示里不出现真实值", async (t) => {
+	const h = harness(
+		[{ id: "tavily-main", preset: "tavily", mode: "sdk", keys: ["${TAVILY_API_KEY}"] }],
+		{},
+		{ TAVILY_API_KEY: "sk-live-123456" },
+	);
+	t.after(() => rmSync(h.dir, { recursive: true, force: true }));
+	assert.match(labelOf(h, "tavily-main"), /已配置/);
+
+	const fake = fakeContext([
+		{ kind: "select", value: labelOf(h, "tavily-main") },
+		{ kind: "select", value: PANEL_CHOICES.edit },
+		{ kind: "select", value: PANEL_CHOICES.keys },
+		{ kind: "input", value: "sk-test-abcd1234" },
+		{ kind: "select", value: undefined },
+	]);
+	await openSearchPanel(fake.ctx, { source: h.runtime });
+
+	assert.equal(fake.remaining(), 0);
+	assert.match(readFileSync(h.configPath, "utf8"), /sk-test-abcd1234/);
+
+	const label = labelOf(h, "tavily-main");
+	assert.match(label, /sk-t\*\*\*/);
+	assert.doesNotMatch(label, /abcd1234/);
+	assert.doesNotMatch(fake.calls.join("\n"), /sk-test-abcd1234/);
+	assert.doesNotMatch(
+		fake.notices.map((notice) => notice.message).join("\n"),
+		/sk-test-abcd1234/,
+	);
+});
+
+test("删除先确认并清理链引用，删到空仍是合法配置", async (t) => {
+	const h = harness(
+		[anysearch("a", "http://127.0.0.1:9"), anysearch("b", "http://127.0.0.1:9")],
+		{ defaultChain: ["a", "b"], fetchChain: ["a", "b"] },
+	);
+	t.after(() => rmSync(h.dir, { recursive: true, force: true }));
+	const before = readFileSync(h.configPath, "utf8");
+
+	const cancelled = fakeContext([
+		{ kind: "select", value: labelOf(h, "a") },
+		{ kind: "select", value: PANEL_CHOICES.remove },
+		{ kind: "confirm", value: false },
+		{ kind: "select", value: undefined },
+	]);
+	await openSearchPanel(cancelled.ctx, { source: h.runtime });
+	assert.equal(readFileSync(h.configPath, "utf8"), before);
+	assert.deepEqual(h.runtime.snapshot().config.instances.map((instance) => instance.id), ["a", "b"]);
+
+	const confirmed = fakeContext([
+		{ kind: "select", value: labelOf(h, "a") },
+		{ kind: "select", value: PANEL_CHOICES.remove },
+		{ kind: "confirm", value: true },
+		{ kind: "select", value: undefined },
+	]);
+	await openSearchPanel(confirmed.ctx, { source: h.runtime });
+	const afterRemove = h.runtime.snapshot().config;
+	assert.deepEqual(afterRemove.instances.map((instance) => instance.id), ["b"]);
+	assert.deepEqual(afterRemove.searchChain, ["b"]);
+	assert.deepEqual(afterRemove.fetchChain, ["b"]);
+
+	const last = fakeContext([
+		{ kind: "select", value: labelOf(h, "b") },
+		{ kind: "select", value: PANEL_CHOICES.remove },
+		{ kind: "confirm", value: true },
+		{ kind: "select", value: undefined },
+	]);
+	await openSearchPanel(last.ctx, { source: h.runtime });
+	assert.match(last.notices.at(-1)?.message ?? "", /配置里没有实例了/);
+	assert.deepEqual(h.runtime.snapshot().config.instances, []);
+	const file = JSON.parse(readFileSync(h.configPath, "utf8")) as { instances: unknown[] };
+	assert.deepEqual(file.instances, []);
+});
+
+test("凭证展示与缺变量提示都只给变量名", async (t) => {
+	assert.equal(maskedKey("${TAVILY_API_KEY}"), "${TAVILY_API_KEY}");
+	assert.equal(maskedKey("sk-abcdefgh"), "sk-a***");
+	assert.equal(maskedKey("short"), "***");
+	assert.equal(maskedKey("!disabled"), "!dis***");
+
+	const h = harness(
+		[
+			{
+				id: "tavily-pool",
+				preset: "tavily",
+				mode: "pool",
+				baseUrl: "https://tavily.example.com",
+				keys: ["${UNSET_KEY}"],
+			},
+		],
+		{},
+		{},
+	);
+	t.after(() => rmSync(h.dir, { recursive: true, force: true }));
+
+	const label = labelOf(h, "tavily-pool");
+	assert.match(label, /未配置（凭证变量未设置：UNSET_KEY）/);
+
+	const fake = fakeContext([
+		{ kind: "select", value: label },
+		{ kind: "select", value: PANEL_CHOICES.test },
+		{ kind: "select", value: undefined },
+	]);
+	await openSearchPanel(fake.ctx, { source: h.runtime });
+	assert.equal(fake.notices[0]?.type, "warning");
+	assert.match(fake.notices[0]?.message ?? "", /无法测试 tavily-pool/);
+	assert.match(fake.notices[0]?.message ?? "", /UNSET_KEY/);
+});
+
+test("非法输入与解析失败都不改动原文件", async (t) => {
+	const dir = mkdtempSync(join(tmpdir(), "pi-search-settings-"));
+	const configPath = join(dir, "search.json");
+	const original =
+		'{\n  // 保留注释\n  "instances": [\n    { "id": "main", "preset": "anysearch", "mode": "sdk", "keys": [] }\n  ]\n}\n';
+	writeFileSync(configPath, original, "utf8");
+	const runtime = new SearchRuntime({ configPath, env: {} });
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+	const duplicate = fakeContext([
+		{ kind: "select", value: PANEL_CHOICES.create },
+		{ kind: "select", value: "tavily" },
+		{ kind: "select", value: "sdk" },
+		{ kind: "input", value: "main" },
+		{ kind: "input", value: "" },
+		{ kind: "select", value: undefined },
+	]);
+	await openSearchPanel(duplicate.ctx, { source: runtime });
+	assert.equal(readFileSync(configPath, "utf8"), original);
+	assert.match(duplicate.notices.at(-1)?.message ?? "", /未写入：.*id 重复.*原文件未改动/);
+
+	const badBaseUrl = fakeContext([
+		{ kind: "select", value: PANEL_CHOICES.create },
+		{ kind: "select", value: "tavily" },
+		{ kind: "select", value: "pool" },
+		{ kind: "input", value: "tavily-pool" },
+		{ kind: "input", value: "${TAVILY_KEY}" },
+		{ kind: "input", value: "ftp://bad.example.com" },
+		{ kind: "select", value: undefined },
+	]);
+	await openSearchPanel(badBaseUrl.ctx, { source: runtime });
+	assert.equal(readFileSync(configPath, "utf8"), original);
+	assert.match(badBaseUrl.notices.at(-1)?.message ?? "", /未写入/);
+	assert.match(badBaseUrl.notices.at(-1)?.message ?? "", /原文件未改动/);
+
+	writeFileSync(configPath, "{ not json", "utf8");
+	const broken = fakeContext([]);
+	await openSearchPanel(broken.ctx, { source: runtime });
+	assert.equal(readFileSync(configPath, "utf8"), "{ not json");
+	assert.match(broken.notices[0]?.message ?? "", /读取配置失败/);
+});
+
+test("非 TUI 模式只打印状态，不调用面板", async (t) => {
+	for (const [mode, hasUI] of [
+		["print", false],
+		["json", false],
+		["rpc", true],
+	] as const) {
+		const h = harness([anysearch("main", "http://127.0.0.1:9")]);
+		t.after(() => rmSync(h.dir, { recursive: true, force: true }));
+
+		const calls: string[] = [];
+		const notices: { message: string; type?: string }[] = [];
+		const refuse = (name: string): never => {
+			calls.push(name);
+			throw new Error(`${mode} 模式不应调用 ${name}`);
+		};
+		const ctx = {
+			mode,
+			hasUI,
+			ui: {
+				select: async () => refuse("select"),
+				input: async () => refuse("input"),
+				confirm: async () => refuse("confirm"),
+				notify: (message: string, type?: string) => notices.push({ message, type }),
+			},
+		} as unknown as ExtensionCommandContext;
+
+		await createSearchCommand(h.runtime).handler("", ctx);
+		assert.deepEqual(calls, []);
+		assert.equal(notices.at(-1)?.type, "info");
+		assert.match(notices.at(-1)?.message ?? "", /实例：/);
+		assert.match(notices.at(-1)?.message ?? "", /\/search status/);
+	}
+});
+
+test("/search status 与 test 行为保持不变", async (t) => {
+	const server = await startMockServer((_request, response) =>
+		sendJson(response, 200, {
+			code: 0,
+			message: "ok",
+			data: { results: [{ title: "ok", url: "https://example.com/ok" }] },
+		}),
+	);
+	t.after(() => server.close());
+	const h = harness([anysearch("main", server.base)]);
+	t.after(() => rmSync(h.dir, { recursive: true, force: true }));
+
+	const calls: string[] = [];
+	const notices: { message: string; type?: string }[] = [];
+	const ctx = {
+		mode: "tui",
+		hasUI: true,
+		ui: {
+			select: async () => {
+				calls.push("select");
+				return undefined;
+			},
+			input: async () => {
+				calls.push("input");
+				return undefined;
+			},
+			confirm: async () => {
+				calls.push("confirm");
+				return false;
+			},
+			notify: (message: string, type?: string) => notices.push({ message, type }),
+		},
+	} as unknown as ExtensionCommandContext;
+	const command = createSearchCommand(h.runtime);
+
+	await command.handler("status", ctx);
+	assert.equal(notices.at(-1)?.type, "info");
+	assert.match(notices.at(-1)?.message ?? "", /实例：/);
+	assert.match(notices.at(-1)?.message ?? "", /已配置/);
+	assert.deepEqual(calls, []);
+
+	await command.handler("test", ctx);
+	assert.match(notices.at(-1)?.message ?? "", /连接正常：main（anysearch）/);
+	assert.equal(server.requests.length, 1);
+
+	await command.handler("test missing", ctx);
+	assert.equal(notices.at(-1)?.type, "error");
+	assert.match(notices.at(-1)?.message ?? "", /未知实例/);
+
+	await command.handler("bogus", ctx);
+	assert.equal(notices.at(-1)?.type, "warning");
+	assert.match(notices.at(-1)?.message ?? "", /用法：\/search/);
+	assert.deepEqual(calls, []);
+});
+
+test("请求失败后列表显示冷却与上次错误", async (t) => {
+	const server = await startMockServer((_request, response) =>
+		sendJson(response, 429, { message: "slow down" }, { "Retry-After": "120" }),
+	);
+	t.after(() => server.close());
+	const h = harness([
+		{ id: "main", preset: "anysearch", mode: "sdk", baseUrl: server.base, keys: ["sk-cool-0001"] },
+	]);
+	t.after(() => rmSync(h.dir, { recursive: true, force: true }));
+
+	const tool = createSearchTool(h.runtime);
+	await tool.execute(
+		"call-1",
+		{ query: "q" },
+		undefined,
+		undefined,
+		{} as unknown as ExtensionToolContext,
+	);
+
+	const label = labelOf(h, "main");
+	assert.match(label, /冷却中 120s/);
+	assert.match(label, /上次错误 rateLimit 429/);
+	assert.match(label, /sk-c\*\*\*/);
+	assert.doesNotMatch(label, /0001/);
+});

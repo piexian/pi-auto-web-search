@@ -7,6 +7,7 @@ import { callableInstance, ConfigStore, type LoadedConfig } from "./config.ts";
 import { DEFAULT_CONFIG_PATH } from "./cloudflare-oauth.ts";
 import { HttpClient, ProviderError } from "./http.ts";
 import { SearchService, type ExtractResponse, type SearchResponse } from "./search-service.ts";
+import { openSearchPanel } from "./settings-ui.ts";
 import type { SearchResult } from "./adapters/types.ts";
 
 /** 单条摘要在工具输出里的上限，避免把长正文全部塞回模型上下文。 */
@@ -31,9 +32,10 @@ export function resolveConfigPath(env: NodeJS.ProcessEnv = process.env): string 
 /** 搜索与抓取工具的运行期状态：配置未变时复用同一个 HttpClient，冷却与并发闸门才能跨调用生效。 */
 export class SearchRuntime {
 	readonly configPath: string;
-	private readonly store: ConfigStore;
-	private readonly env: NodeJS.ProcessEnv;
+	readonly store: ConfigStore;
+	readonly env: NodeJS.ProcessEnv;
 	private loaded?: { signature: string; config: LoadedConfig; service: SearchService };
+	private readonly failures = new Map<string, string>();
 
 	constructor(options: { configPath: string; env?: NodeJS.ProcessEnv }) {
 		this.configPath = options.configPath;
@@ -50,6 +52,24 @@ export class SearchRuntime {
 			this.loaded = { signature, config, service };
 		}
 		return this.loaded;
+	}
+
+	/** 配置写入后丢弃缓存，让下一次 snapshot 重新解析。 */
+	reload(): void {
+		this.loaded = undefined;
+	}
+
+	/** 记下失败实例的原因，面板据此显示「上次错误」。 */
+	recordFailure(instance: string, message: string): void {
+		if (instance) this.failures.set(instance, message);
+	}
+
+	clearFailure(instance: string): void {
+		this.failures.delete(instance);
+	}
+
+	lastFailure(instance: string): string | undefined {
+		return this.failures.get(instance);
 	}
 
 	private signature(): string {
@@ -173,6 +193,22 @@ export function failureText(error: unknown, configPath: string): string {
 	return `读取配置或请求失败：${messageOf(error)}。运行 /search 查看实例状态（${configPath}）`;
 }
 
+/** 把链上每个失败实例的原因记到运行期状态，面板按实例显示。 */
+function rememberFailures(runtime: SearchRuntime, error: unknown): void {
+	if (!(error instanceof ProviderError)) return;
+	if (error.failures.length === 0) {
+		runtime.recordFailure(error.instance, failureLabel(error.code, error.status));
+		return;
+	}
+	for (const failure of error.failures) {
+		runtime.recordFailure(failure.instance, failureLabel(failure.code, failure.status));
+	}
+}
+
+function failureLabel(code: string, status: number | undefined): string {
+	return status === undefined ? code : `${code} ${status}`;
+}
+
 function clip(text: string, limit: number): string {
 	const value = text.trim();
 	return value.length > limit ? `${value.slice(0, limit)}…` : value;
@@ -294,6 +330,7 @@ export function createSearchTool(runtime: SearchRuntime): ToolDefinition<typeof 
 					signal,
 				});
 				const elapsedMs = Date.now() - started;
+				runtime.clearFailure(response.instance);
 				return {
 					content: [{ type: "text", text: searchText(response, elapsedMs) }],
 					details: {
@@ -316,6 +353,7 @@ export function createSearchTool(runtime: SearchRuntime): ToolDefinition<typeof 
 				};
 			} catch (error) {
 				const message = failureText(error, runtime.configPath);
+				rememberFailures(runtime, error);
 				return {
 					content: [{ type: "text", text: message }],
 					details: {
@@ -365,6 +403,7 @@ export function createFetchTool(runtime: SearchRuntime): ToolDefinition<typeof f
 				const truncated = body.length > FETCH_CHARS;
 				const content = truncated ? body.slice(0, FETCH_CHARS) : body;
 				const elapsedMs = Date.now() - started;
+				runtime.clearFailure(response.instance);
 				return {
 					content: [{ type: "text", text: fetchText(response, content, truncated) }],
 					details: {
@@ -390,6 +429,7 @@ export function createFetchTool(runtime: SearchRuntime): ToolDefinition<typeof f
 				};
 			} catch (error) {
 				const message = failureText(error, runtime.configPath);
+				rememberFailures(runtime, error);
 				return {
 					content: [{ type: "text", text: message }],
 					details: {
@@ -466,20 +506,29 @@ export function statusText(runtime: SearchRuntime): string {
 	return lines.join("\n");
 }
 
-/** /search 命令：列出实例状态或发一次真实请求验证连接；面板编辑留给后续阶段。 */
+/** /search 命令：无参数时在交互式终端打开面板，status 打印状态，test 发一次真实请求。 */
 export function createSearchCommand(runtime: SearchRuntime): {
 	description: string;
 	handler: (args: string, ctx: ExtensionCommandContext) => Promise<void>;
 } {
 	return {
-		description: "查看搜索实例状态或测试连接：/search [status|test [实例]]",
+		description: "查看实例状态、测试连接或打开设置面板：/search [status|test [实例]]",
 		async handler(args, ctx) {
 			const [action, target] = args.trim().split(/\s+/).filter(Boolean);
 			if (action === "test") {
 				await testConnection(runtime, target, ctx);
 				return;
 			}
-			if (action !== undefined && action !== "status") {
+			if (action === undefined) {
+				if (ctx.mode === "tui" && ctx.hasUI) {
+					await openSearchPanel(ctx, { source: runtime, failureText });
+					return;
+				}
+				const hint = "面板只在交互式终端可用：/search status 查看状态，/search test [实例] 测试连接";
+				ctx.ui.notify(`${statusText(runtime)}\n${hint}`, "info");
+				return;
+			}
+			if (action !== "status") {
 				ctx.ui.notify("用法：/search 列出实例；/search test [实例] 发一次真实请求", "warning");
 				return;
 			}

@@ -1,5 +1,6 @@
 import { callableInstance, type LoadedConfig, type ResolvedInstance } from "./config.ts";
 import { ProviderError, type HttpClient, type RateLimitInfo } from "./http.ts";
+import type { KeyState } from "./key-pool.ts";
 import type { PresetId } from "./presets.ts";
 import { ADAPTERS } from "./adapters/index.ts";
 import type { ContentsMode, Freshness, SearchAdapter, SearchHit, SearchParams, SearchResult } from "./adapters/types.ts";
@@ -196,6 +197,11 @@ export class SearchService {
 			requestId: response.requestId,
 			rateLimit: response.rateLimit,
 		};
+	}
+
+	/** 实例凭证冷却状态，供设置面板显示；pool 模式不在插件侧建池，返回空数组。 */
+	poolState(instanceId: string): KeyState[] {
+		return this.client.poolState(instanceId);
 	}
 
 	/** 显式实例不做裁剪，直接报出不能兑现的参数；默认链则跳过并记录原因。 */
