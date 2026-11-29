@@ -1,0 +1,514 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { mkdtempSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { ServerResponse } from "node:http";
+import {
+	CloudflareOAuth,
+	OAuthError,
+	STATE_TTL_MS,
+	backfillAccountId,
+	buildAuthorizeUrl,
+	codeChallenge,
+	createCodeVerifier,
+} from "../src/cloudflare-oauth.ts";
+import type { CloudflareOAuthConfig } from "../src/config.ts";
+import { sendJson, startMockServer, type MockServer, type RecordedRequest } from "./mock-server.ts";
+
+const SCOPES = "browser-rendering.write account-settings.read offline_access";
+const EPOCH = Date.parse("2026-01-01T00:00:00Z");
+
+const TOKEN_BODY = {
+	access_token: "at-1",
+	refresh_token: "rt-1",
+	token_type: "bearer",
+	expires_in: 3600,
+	scope: SCOPES,
+};
+
+const ACCOUNTS_BODY = {
+	result: [
+		{ id: "acct-42", name: "Main" },
+	],
+	success: true,
+	errors: [],
+};
+
+interface Fixture {
+	server: MockServer;
+	dir: string;
+	clock: { now: number };
+	oauth: CloudflareOAuth;
+	config: CloudflareOAuthConfig;
+	tokenPath: string;
+	configPath: string;
+}
+
+type Handler = (request: RecordedRequest, response: ServerResponse) => void;
+
+/** 起本地服务并把端点全部指向它，令牌与配置文件放进临时目录。 */
+async function setup(handler: Handler): Promise<Fixture> {
+	const server = await startMockServer((request, response) => handler(request, response));
+	const dir = mkdtempSync(join(tmpdir(), "pi-search-oauth-"));
+	const clock = { now: EPOCH };
+	const config: CloudflareOAuthConfig = {
+		clientId: "client-1",
+		redirectUri: `${server.base}/callback`,
+		authorizeUrl: `${server.base}/oauth2/auth`,
+		tokenUrl: `${server.base}/oauth2/token`,
+		scopes: SCOPES,
+	};
+	const tokenPath = join(dir, "search-oauth.json");
+	const configPath = join(dir, "search.json");
+	const oauth = new CloudflareOAuth({
+		config,
+		tokenPath,
+		configPath,
+		clock: () => clock.now,
+		accountsUrl: `${server.base}/client/v4/accounts`,
+		revokeUrl: `${server.base}/oauth2/revoke`,
+		env: {},
+	});
+	return { server, dir, clock, oauth, config, tokenPath, configPath };
+}
+
+/** 令牌端点的表单字段；只解析不校验。 */
+function formOf(request: RecordedRequest): URLSearchParams {
+	return new URLSearchParams(request.body);
+}
+
+function writeToken(path: string, token: Record<string, unknown>): void {
+	writeFileSync(path, JSON.stringify(token, null, 2), { mode: 0o600 });
+}
+
+async function oauthRejection(promise: Promise<unknown>): Promise<OAuthError> {
+	try {
+		await promise;
+	} catch (error) {
+		assert.ok(error instanceof OAuthError, `预期 OAuthError，实际 ${String(error)}`);
+		return error;
+	}
+	assert.fail("预期 OAuth 失败，但成功返回了");
+}
+
+test("code_verifier 为 32 字节 base64url，S256 挑战值与之对应", () => {
+	const verifier = createCodeVerifier();
+	assert.match(verifier, /^[A-Za-z0-9_-]{43}$/);
+	assert.equal(Buffer.from(verifier, "base64url").length, 32);
+	assert.match(codeChallenge(verifier), /^[A-Za-z0-9_-]{43}$/);
+	const second = createCodeVerifier();
+	assert.notEqual(second, verifier);
+	assert.equal(codeChallenge(verifier), createHash("sha256").update(verifier).digest("base64url"));
+});
+
+test("授权链接带上当前配置、state 与 PKCE，换发表单不带 client_secret", async (t) => {
+	const fixture = await setup((request, response) => {
+		if (request.path === "/oauth2/token") sendJson(response, 200, TOKEN_BODY);
+		else if (request.path === "/client/v4/accounts") sendJson(response, 200, ACCOUNTS_BODY);
+		else sendJson(response, 404, { error: "not_found" });
+	});
+	t.after(() => fixture.server.close());
+
+	const login = fixture.oauth.beginLogin();
+	const url = new URL(login.authorizeUrl);
+	assert.equal(url.searchParams.get("response_type"), "code");
+	assert.equal(url.searchParams.get("client_id"), "client-1");
+	assert.equal(url.searchParams.get("redirect_uri"), `${fixture.server.base}/callback`);
+	assert.equal(url.searchParams.get("scope"), SCOPES);
+	assert.equal(url.searchParams.get("state"), login.state);
+	assert.equal(url.searchParams.get("code_challenge_method"), "S256");
+	assert.equal(login.expiresAt, EPOCH + STATE_TTL_MS);
+	const challenge = url.searchParams.get("code_challenge") ?? "";
+	assert.match(challenge, /^[A-Za-z0-9_-]{43}$/);
+
+	const second = fixture.oauth.beginLogin();
+	assert.notEqual(second.state, login.state);
+
+	await fixture.oauth.completeLogin("code-abc", login.state);
+
+	const exchange = fixture.server.requests[0];
+	assert.ok(exchange);
+	assert.equal(exchange.method, "POST");
+	assert.equal(exchange.headers["content-type"], "application/x-www-form-urlencoded");
+	assert.equal(exchange.headers.authorization, undefined);
+	const form = formOf(exchange);
+	assert.equal(form.get("grant_type"), "authorization_code");
+	assert.equal(form.get("code"), "code-abc");
+	assert.equal(form.get("redirect_uri"), `${fixture.server.base}/callback`);
+	assert.equal(form.get("client_id"), "client-1");
+	assert.equal(form.has("client_secret"), false);
+	const verifier = form.get("code_verifier") ?? "";
+	assert.match(verifier, /^[A-Za-z0-9_-]{43}$/);
+	assert.equal(Buffer.from(verifier, "base64url").length, 32);
+	assert.equal(codeChallenge(verifier), challenge);
+});
+
+test("换发成功：账号回填 accountId、令牌文件 0600、无临时文件残留", async (t) => {
+	const fixture = await setup((request, response) => {
+		if (request.path === "/oauth2/token") sendJson(response, 200, TOKEN_BODY);
+		else if (request.path === "/client/v4/accounts") sendJson(response, 200, ACCOUNTS_BODY);
+		else sendJson(response, 404, { error: "not_found" });
+	});
+	t.after(() => fixture.server.close());
+	writeFileSync(
+		fixture.configPath,
+		`{
+  // 保留注释
+  "instances": [
+    { "id": "cloudflare", "preset": "cloudflare", "mode": "sdk", "keys": ["test-key"] },
+    { "id": "cloudflare-pinned", "preset": "cloudflare", "mode": "sdk", "keys": ["test-key"], "accountId": "acct-pinned" }
+  ]
+}
+`,
+	);
+
+	const login = fixture.oauth.beginLogin();
+	const result = await fixture.oauth.completeLogin("code-abc", login.state);
+
+	assert.equal(result.token.access_token, "at-1");
+	assert.equal(result.token.refresh_token, "rt-1");
+	assert.equal(result.token.account_id, "acct-42");
+	assert.equal(result.token.expires_at, Math.floor(EPOCH / 1000) + 3600);
+	assert.deepEqual(result.token.scopes, SCOPES.split(" "));
+	assert.equal(result.warning, undefined);
+	assert.deepEqual(result.updatedInstances, ["cloudflare"]);
+
+	const accounts = fixture.server.requests.find((item) => item.path === "/client/v4/accounts");
+	assert.ok(accounts);
+	assert.equal(accounts.url.searchParams.get("per_page"), "50");
+	assert.equal(accounts.headers.authorization, "Bearer at-1");
+
+	const stored = JSON.parse(readFileSync(fixture.tokenPath, "utf8")) as Record<string, unknown>;
+	assert.deepEqual(stored, {
+		access_token: "at-1",
+		refresh_token: "rt-1",
+		expires_at: Math.floor(EPOCH / 1000) + 3600,
+		scopes: ["browser-rendering.write", "account-settings.read", "offline_access"],
+		account_id: "acct-42",
+	});
+	assert.equal(statSync(fixture.tokenPath).mode & 0o777, 0o600);
+	assert.deepEqual(readdirSync(fixture.dir).sort(), ["search-oauth.json", "search.json"]);
+
+	const written = readFileSync(fixture.configPath, "utf8");
+	assert.match(written, /保留注释/);
+	assert.match(written, /acct-42/);
+	assert.match(written, /acct-pinned/);
+	assert.match(written, /"id": "cloudflare-pinned"[\s\S]*"accountId": "acct-pinned"/);
+});
+
+test("state 超过 10 分钟失效，且一次授权码只能换一次", async (t) => {
+	const fixture = await setup((request, response) => sendJson(response, 200, TOKEN_BODY));
+	t.after(() => fixture.server.close());
+
+	const login = fixture.oauth.beginLogin();
+	fixture.clock.now += STATE_TTL_MS;
+	const expired = await oauthRejection(fixture.oauth.completeLogin("code-late", login.state));
+	assert.equal(expired.code, "invalid_state");
+	assert.match(expired.message, /10 分钟/);
+	assert.equal(fixture.server.requests.length, 0);
+
+	const fresh = fixture.oauth.beginLogin();
+	await fixture.oauth.completeLogin("code-abc", fresh.state);
+	const reused = await oauthRejection(fixture.oauth.completeLogin("code-abc", fresh.state));
+	assert.equal(reused.code, "invalid_state");
+	assert.equal(fixture.server.requests.filter((item) => item.path === "/oauth2/token").length, 1);
+});
+
+test("临期 60 秒内用 refresh_token 刷新，响应缺字段时沿用旧值", async (t) => {
+	const fixture = await setup((request, response) => {
+		if (request.path === "/oauth2/token") {
+			sendJson(response, 200, { access_token: "at-2", token_type: "bearer", expires_in: 3600 });
+			return;
+		}
+		sendJson(response, 404, { error: "not_found" });
+	});
+	t.after(() => fixture.server.close());
+	writeToken(fixture.tokenPath, {
+		access_token: "at-1",
+		refresh_token: "rt-1",
+		expires_at: Math.floor(fixture.clock.now / 1000) + 30,
+		scopes: ["browser-rendering.write"],
+		account_id: "acct-42",
+	});
+
+	assert.equal(await fixture.oauth.accessToken(), "at-2");
+
+	assert.equal(fixture.server.requests.length, 1);
+	const refresh = fixture.server.requests[0];
+	assert.ok(refresh);
+	assert.equal(refresh.headers["content-type"], "application/x-www-form-urlencoded");
+	const form = formOf(refresh);
+	assert.equal(form.get("grant_type"), "refresh_token");
+	assert.equal(form.get("refresh_token"), "rt-1");
+	assert.equal(form.get("client_id"), "client-1");
+	assert.equal(form.has("client_secret"), false);
+
+	const stored = JSON.parse(readFileSync(fixture.tokenPath, "utf8")) as Record<string, unknown>;
+	assert.equal(stored.access_token, "at-2");
+	assert.equal(stored.refresh_token, "rt-1");
+	assert.equal(stored.account_id, "acct-42");
+	assert.deepEqual(stored.scopes, ["browser-rendering.write"]);
+	assert.equal(stored.expires_at, Math.floor(EPOCH / 1000) + 3600);
+	assert.equal(statSync(fixture.tokenPath).mode & 0o777, 0o600);
+});
+
+test("并发取令牌只发一次刷新请求", async (t) => {
+	const fixture = await setup((request, response) =>
+		sendJson(response, 200, { access_token: "at-2", token_type: "bearer", expires_in: 3600 }),
+	);
+	t.after(() => fixture.server.close());
+	writeToken(fixture.tokenPath, {
+		access_token: "at-1",
+		refresh_token: "rt-1",
+		expires_at: Math.floor(fixture.clock.now / 1000) + 30,
+		scopes: [],
+		account_id: "",
+	});
+
+	const tokens = await Promise.all([fixture.oauth.accessToken(), fixture.oauth.accessToken()]);
+	assert.deepEqual(tokens, ["at-2", "at-2"]);
+	assert.equal(fixture.server.requests.length, 1);
+});
+
+test("未临期不发请求，已过期且没有 refresh_token 时报未登录", async (t) => {
+	const fixture = await setup((request, response) => sendJson(response, 200, TOKEN_BODY));
+	t.after(() => fixture.server.close());
+	writeToken(fixture.tokenPath, {
+		access_token: "at-1",
+		refresh_token: "rt-1",
+		expires_at: Math.floor(fixture.clock.now / 1000) + 600,
+		scopes: [],
+		account_id: "",
+	});
+	assert.equal(await fixture.oauth.accessToken(), "at-1");
+	assert.equal(fixture.server.requests.length, 0);
+
+	writeToken(fixture.tokenPath, {
+		access_token: "at-1",
+		refresh_token: "",
+		expires_at: Math.floor(fixture.clock.now / 1000) - 10,
+		scopes: [],
+		account_id: "",
+	});
+	const error = await oauthRejection(fixture.oauth.accessToken());
+	assert.equal(error.code, "not_logged_in");
+	assert.match(error.message, /refresh_token/);
+	assert.equal(fixture.server.requests.length, 0);
+});
+
+test("令牌文件损坏按未登录处理且不改写原文件", async (t) => {
+	const fixture = await setup((request, response) => sendJson(response, 200, TOKEN_BODY));
+	t.after(() => fixture.server.close());
+	writeFileSync(fixture.tokenPath, "{ not json");
+
+	assert.equal(fixture.oauth.loadToken(), undefined);
+	const error = await oauthRejection(fixture.oauth.accessToken());
+	assert.equal(error.code, "not_logged_in");
+	assert.equal(readFileSync(fixture.tokenPath, "utf8"), "{ not json");
+	assert.equal(fixture.server.requests.length, 0);
+});
+
+test("logout 撤销 refresh_token 后删除本地文件", async (t) => {
+	const fixture = await setup((request, response) => {
+		if (request.path === "/oauth2/revoke") {
+			sendJson(response, 200, {});
+			return;
+		}
+		sendJson(response, 404, { error: "not_found" });
+	});
+	t.after(() => fixture.server.close());
+	writeToken(fixture.tokenPath, {
+		access_token: "at-1",
+		refresh_token: "rt-1",
+		expires_at: Math.floor(fixture.clock.now / 1000) + 3600,
+		scopes: [],
+		account_id: "acct-42",
+	});
+
+	const result = await fixture.oauth.logout();
+	assert.equal(result.token?.refresh_token, "rt-1");
+	assert.equal(result.warning, undefined);
+	const revoke = fixture.server.requests[0];
+	assert.ok(revoke);
+	const form = formOf(revoke);
+	assert.equal(form.get("token"), "rt-1");
+	assert.equal(form.get("token_type_hint"), "refresh_token");
+	assert.equal(form.get("client_id"), "client-1");
+	assert.equal(form.has("client_secret"), false);
+	assert.equal(fixture.oauth.loadToken(), undefined);
+	assert.deepEqual(readdirSync(fixture.dir), []);
+});
+
+test("撤销失败也清除本地令牌，错误里不带令牌", async (t) => {
+	const fixture = await setup((request, response) => {
+		if (request.path === "/oauth2/revoke") {
+			sendJson(response, 400, {
+				error: "invalid_token",
+				error_description: "token is not valid",
+				access_token: "leaked-at",
+				refresh_token: "leaked-rt",
+			});
+			return;
+		}
+		sendJson(response, 404, { error: "not_found" });
+	});
+	t.after(() => fixture.server.close());
+	writeToken(fixture.tokenPath, {
+		access_token: "at-1",
+		refresh_token: "rt-1",
+		expires_at: Math.floor(fixture.clock.now / 1000) + 3600,
+		scopes: [],
+		account_id: "",
+	});
+
+	const result = await fixture.oauth.logout();
+	assert.equal(result.warning, "撤销授权失败：OAuth 请求被拒绝（invalid_token HTTP 400）：token is not valid");
+	assert.doesNotMatch(result.warning ?? "", /leaked/);
+	assert.doesNotMatch(result.warning ?? "", /rt-1/);
+	assert.equal(fixture.oauth.loadToken(), undefined);
+});
+
+test("换发失败保留状态码与 request_id，不打印令牌", async (t) => {
+	const fixture = await setup((request, response) => {
+		sendJson(
+			response,
+			400,
+			{
+				error: "invalid_grant",
+				error_description: "authorization code expired",
+				access_token: "leaked-at",
+				refresh_token: "leaked-rt",
+			},
+			{ "cf-ray": "9f2b1c9d4e5f-SJC" },
+		);
+	});
+	t.after(() => fixture.server.close());
+
+	const login = fixture.oauth.beginLogin();
+	const error = await oauthRejection(fixture.oauth.completeLogin("code-abc", login.state));
+	assert.equal(error.code, "invalid_grant");
+	assert.equal(error.status, 400);
+	assert.equal(error.requestId, "9f2b1c9d4e5f-SJC");
+	assert.match(error.message, /invalid_grant HTTP 400/);
+	assert.match(error.message, /authorization code expired/);
+	assert.match(error.message, /request_id=9f2b1c9d4e5f-SJC/);
+	assert.doesNotMatch(error.message, /leaked/);
+	assert.equal(fixture.oauth.loadToken(), undefined);
+});
+
+test("账号接口失败时保留令牌并给出 warning，配置不被改写", async (t) => {
+	const fixture = await setup((request, response) => {
+		if (request.path === "/oauth2/token") {
+			sendJson(response, 200, TOKEN_BODY);
+			return;
+		}
+		sendJson(response, 403, {
+			errors: [{ code: 10000, message: "Authentication error" }],
+			success: false,
+			result: null,
+		});
+	});
+	t.after(() => fixture.server.close());
+	writeFileSync(
+		fixture.configPath,
+		`{ "instances": [{ "id": "cloudflare", "preset": "cloudflare", "mode": "sdk", "keys": ["test-key"] }] }\n`,
+	);
+	const before = readFileSync(fixture.configPath, "utf8");
+
+	const login = fixture.oauth.beginLogin();
+	const result = await fixture.oauth.completeLogin("code-abc", login.state);
+
+	assert.equal(result.token.access_token, "at-1");
+	assert.equal(result.token.account_id, "");
+	assert.deepEqual(result.updatedInstances, []);
+	assert.match(result.warning ?? "", /accountId 回填失败/);
+	assert.match(result.warning ?? "", /accounts_request_failed HTTP 403）：Authentication error/);
+	assert.doesNotMatch(result.warning ?? "", /at-1|rt-1/);
+	assert.equal(fixture.oauth.loadToken()?.access_token, "at-1");
+	assert.equal(readFileSync(fixture.configPath, "utf8"), before);
+});
+
+test("网络失败映射为 network_error，不泄露令牌", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "pi-search-oauth-"));
+	const oauth = new CloudflareOAuth({
+		config: {
+			clientId: "client-1",
+			redirectUri: "https://example.com/callback",
+			authorizeUrl: "https://example.com/oauth2/auth",
+			tokenUrl: "https://example.com/oauth2/token",
+			scopes: SCOPES,
+		},
+		tokenPath: join(dir, "search-oauth.json"),
+		configPath: join(dir, "search.json"),
+		env: {},
+		fetch: (() => Promise.reject(new Error("connect ECONNREFUSED 127.0.0.1:443"))) as typeof globalThis.fetch,
+	});
+
+	const login = oauth.beginLogin();
+	const error = await oauthRejection(oauth.completeLogin("code-abc", login.state));
+	assert.equal(error.code, "network_error");
+	assert.match(error.message, /ECONNREFUSED/);
+	assert.equal(oauth.loadToken(), undefined);
+});
+
+test("令牌端点响应缺 access_token 或 expires_in 时报协议错误", async (t) => {
+	const fixture = await setup((request, response) =>
+		sendJson(response, 200, { token_type: "bearer", expires_in: 3600 }),
+	);
+	t.after(() => fixture.server.close());
+
+	const login = fixture.oauth.beginLogin();
+	const error = await oauthRejection(fixture.oauth.completeLogin("code-abc", login.state));
+	assert.equal(error.code, "invalid_token_response");
+	assert.match(error.message, /access_token/);
+	assert.equal(fixture.oauth.loadToken(), undefined);
+});
+
+test("accountId 回填跳过不存在的配置、保留已有账号、只写 cloudflare 实例", () => {
+	const dir = mkdtempSync(join(tmpdir(), "pi-search-oauth-config-"));
+	const missing = join(dir, "missing.json");
+	assert.deepEqual(backfillAccountId(missing, "acct-42", {}), []);
+
+	const configPath = join(dir, "search.json");
+	writeFileSync(
+		configPath,
+		`{
+  "instances": [
+    { "id": "cloudflare", "preset": "cloudflare", "mode": "sdk", "keys": ["test-key"] },
+    { "id": "cloudflare-env", "preset": "cloudflare", "mode": "sdk", "keys": ["test-key"], "accountId": "\${CF_ACCOUNT_ID}" },
+    { "id": "tavily", "preset": "tavily", "mode": "sdk", "keys": ["test-key"] }
+  ]
+}
+`,
+	);
+
+	assert.deepEqual(backfillAccountId(configPath, "acct-42", {}), ["cloudflare", "cloudflare-env"]);
+	const written = readFileSync(configPath, "utf8");
+	assert.match(written, /"accountId": "acct-42"/);
+	assert.deepEqual(backfillAccountId(configPath, "acct-42", {}), []);
+	assert.deepEqual(backfillAccountId(configPath, "acct-99", {}), []);
+	assert.match(readFileSync(configPath, "utf8"), /acct-42/);
+});
+
+test("buildAuthorizeUrl 使用传入配置，不夹带 client_secret", () => {
+	const url = new URL(
+		buildAuthorizeUrl(
+			{
+				clientId: "custom-client",
+				redirectUri: "https://example.com/callback",
+				authorizeUrl: "https://dash.example.com/oauth2/auth?existing=1",
+				tokenUrl: "https://dash.example.com/oauth2/token",
+				scopes: "browser-rendering.write",
+			},
+			"state-1",
+			"challenge-1",
+		),
+	);
+	assert.equal(url.origin + url.pathname, "https://dash.example.com/oauth2/auth");
+	assert.equal(url.searchParams.get("existing"), "1");
+	assert.equal(url.searchParams.get("client_id"), "custom-client");
+	assert.equal(url.searchParams.get("scope"), "browser-rendering.write");
+	assert.equal(url.searchParams.has("client_secret"), false);
+});

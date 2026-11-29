@@ -1,0 +1,510 @@
+import { createHash, randomBytes, randomUUID } from "node:crypto";
+import {
+	closeSync,
+	existsSync,
+	mkdirSync,
+	openSync,
+	readFileSync,
+	renameSync,
+	unlinkSync,
+	writeFileSync,
+} from "node:fs";
+import { homedir } from "node:os";
+import { dirname, join } from "node:path";
+import { ConfigStore, type CloudflareOAuthConfig } from "./config.ts";
+import { resolveSecret } from "./secrets.ts";
+
+/** 默认令牌文件路径。 */
+export const DEFAULT_TOKEN_PATH = join(homedir(), ".pi", "agent", "search-oauth.json");
+
+/** 默认配置文件路径，登录后回填 accountId。 */
+export const DEFAULT_CONFIG_PATH = join(homedir(), ".pi", "agent", "search.json");
+
+/** 剩余寿命低于该秒数即刷新。 */
+export const REFRESH_MARGIN_SECONDS = 60;
+
+/** 授权链接与 code_verifier 的保留时长。 */
+export const STATE_TTL_MS = 10 * 60 * 1000;
+
+/** 账号列表端点，不在 cloudflareOAuth 配置里。 */
+const DEFAULT_ACCOUNTS_URL = "https://api.cloudflare.com/client/v4/accounts";
+
+/** 撤销端点，与授权端点同域。 */
+const DEFAULT_REVOKE_URL = "https://dash.cloudflare.com/oauth2/revoke";
+
+const DEFAULT_TIMEOUT_MS = 30_000;
+
+const REQUEST_ID_HEADERS = ["cf-ray", "x-request-id"];
+
+/** 令牌文件内容，字段名与文件一致。 */
+export interface OAuthToken {
+	access_token: string;
+	refresh_token: string;
+	/** 过期时间，epoch 秒。 */
+	expires_at: number;
+	scopes: string[];
+	account_id: string;
+}
+
+/** OAuth 协议或流程错误；code 对齐上游 error 字段，消息里不带令牌。 */
+export class OAuthError extends Error {
+	readonly code: string;
+	readonly status?: number;
+	readonly requestId?: string;
+
+	constructor(code: string, message: string, init: { status?: number; requestId?: string } = {}) {
+		super(message);
+		this.name = "OAuthError";
+		this.code = code;
+		this.status = init.status;
+		this.requestId = init.requestId;
+	}
+}
+
+/** 一次登录的结果：令牌已落盘，accountId 回填情况一并带出。 */
+export interface LoginResult {
+	token: OAuthToken;
+	/** 被写入 accountId 的实例 id。 */
+	updatedInstances: string[];
+	/** 账号查询或配置回填失败的原因，令牌仍然有效。 */
+	warning?: string;
+}
+
+/** 一次登出的结果：远端撤销失败时本地令牌照样清除。 */
+export interface LogoutResult {
+	token?: OAuthToken;
+	/** 远端撤销失败的原因。 */
+	warning?: string;
+}
+
+export interface CloudflareOAuthOptions {
+	/** 配置里的 cloudflareOAuth 段，授权链接与换发都用它。 */
+	config: CloudflareOAuthConfig;
+	tokenPath?: string;
+	configPath?: string;
+	fetch?: typeof globalThis.fetch;
+	/** 返回 epoch 毫秒。 */
+	clock?: () => number;
+	accountsUrl?: string;
+	revokeUrl?: string;
+	timeoutMs?: number;
+	env?: NodeJS.ProcessEnv;
+}
+
+interface PendingLogin {
+	verifier: string;
+	createdAt: number;
+}
+
+/** 32 字节随机数，base64url 无填充，共 43 个字符。 */
+export function createCodeVerifier(): string {
+	return randomBytes(32).toString("base64url");
+}
+
+/** PKCE S256 挑战值。 */
+export function codeChallenge(verifier: string): string {
+	return createHash("sha256").update(verifier).digest("base64url");
+}
+
+/** 授权链接；公共客户端只带 client_id 与 PKCE。 */
+export function buildAuthorizeUrl(config: CloudflareOAuthConfig, state: string, challenge: string): string {
+	const url = new URL(config.authorizeUrl);
+	url.searchParams.set("response_type", "code");
+	url.searchParams.set("client_id", config.clientId);
+	url.searchParams.set("redirect_uri", config.redirectUri);
+	url.searchParams.set("scope", config.scopes);
+	url.searchParams.set("state", state);
+	url.searchParams.set("code_challenge", challenge);
+	url.searchParams.set("code_challenge_method", "S256");
+	return url.toString();
+}
+
+/** 把 account_id 写进缺少 accountId 的 cloudflare 实例，返回被更新的实例 id；配置文件不存在时跳过。 */
+export function backfillAccountId(
+	configPath: string,
+	accountId: string,
+	env: NodeJS.ProcessEnv = process.env,
+): string[] {
+	if (!accountId || !configPath || !existsSync(configPath)) return [];
+	const updated: string[] = [];
+	new ConfigStore(configPath).update((file) => {
+		if (!Array.isArray(file.instances)) return;
+		for (const entry of file.instances) {
+			if (!isRecord(entry) || entry.preset !== "cloudflare") continue;
+			if (typeof entry.id !== "string") continue;
+			// 用户已经写了具体账号就不覆盖；未解析的变量按待回填处理。
+			const current = typeof entry.accountId === "string" ? resolveSecret(entry.accountId, env) : undefined;
+			if (current) continue;
+			entry.accountId = accountId;
+			updated.push(entry.id);
+		}
+	}, env);
+	return updated;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+	return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/** scope 可能是空格分隔的字符串或数组。 */
+function scopesOf(value: unknown): string[] {
+	if (typeof value === "string") return value.split(/\s+/).filter((item) => item !== "");
+	if (Array.isArray(value)) return value.filter((item): item is string => typeof item === "string");
+	return [];
+}
+
+/** 解析 token 端点响应；缺少 refresh_token 或 scope 时沿用旧值。 */
+function parseGrant(
+	body: Record<string, unknown>,
+	previous: { refreshToken: string; scopes: string[] },
+	nowMs: number,
+): OAuthToken {
+	const accessToken = typeof body.access_token === "string" ? body.access_token.trim() : "";
+	const tokenType = typeof body.token_type === "string" ? body.token_type.trim().toLowerCase() : "";
+	const expiresIn = Number(body.expires_in);
+	const missing: string[] = [];
+	if (!accessToken) missing.push("access_token");
+	if (tokenType !== "bearer") missing.push("token_type");
+	if (!Number.isFinite(expiresIn) || expiresIn <= 0) missing.push("expires_in");
+	if (missing.length > 0) {
+		throw new OAuthError("invalid_token_response", `OAuth 响应缺少必要字段：${missing.join("、")}`);
+	}
+
+	const refreshToken = typeof body.refresh_token === "string" ? body.refresh_token.trim() : "";
+	const scopes = scopesOf(body.scope);
+	return {
+		access_token: accessToken,
+		refresh_token: refreshToken || previous.refreshToken,
+		expires_at: Math.floor(nowMs / 1000) + expiresIn,
+		scopes: scopes.length > 0 ? scopes : previous.scopes,
+		account_id: "",
+	};
+}
+
+/** 读取令牌文件；文件缺失或内容不合法都按未登录处理。 */
+function readTokenFile(path: string): OAuthToken | undefined {
+	let text: string;
+	try {
+		text = readFileSync(path, "utf8");
+	} catch {
+		return undefined;
+	}
+	let parsed: unknown;
+	try {
+		parsed = JSON.parse(text);
+	} catch {
+		return undefined;
+	}
+	if (!isRecord(parsed)) return undefined;
+	const accessToken = parsed.access_token;
+	const expiresAt = parsed.expires_at;
+	if (typeof accessToken !== "string" || !accessToken) return undefined;
+	if (typeof expiresAt !== "number" || !Number.isFinite(expiresAt)) return undefined;
+	return {
+		access_token: accessToken,
+		refresh_token: typeof parsed.refresh_token === "string" ? parsed.refresh_token : "",
+		expires_at: expiresAt,
+		scopes: scopesOf(parsed.scopes),
+		account_id: typeof parsed.account_id === "string" ? parsed.account_id : "",
+	};
+}
+
+/** 原子写入令牌文件；临时文件以 0600 创建，rename 后权限随之保留。 */
+function writeTokenFile(path: string, token: OAuthToken): void {
+	mkdirSync(dirname(path), { recursive: true });
+	const temp = `${path}.${randomUUID()}.tmp`;
+	const payload = `${JSON.stringify(token, null, 2)}\n`;
+	const fd = openSync(temp, "wx", 0o600);
+	try {
+		try {
+			writeFileSync(fd, payload, "utf8");
+		} finally {
+			closeSync(fd);
+		}
+		renameSync(temp, path);
+	} finally {
+		if (existsSync(temp)) unlinkSync(temp);
+	}
+}
+
+function errorMessage(error: unknown): string {
+	return error instanceof Error ? error.message : String(error);
+}
+
+/** 上游错误描述：OAuth 端点用 error_description，Cloudflare v4 用 errors[0].message。 */
+function descriptionOf(body: Record<string, unknown>): string {
+	if (typeof body.error_description === "string" && body.error_description.trim()) {
+		return body.error_description.trim();
+	}
+	const errors = body.errors;
+	if (Array.isArray(errors)) {
+		const first = errors.find((item) => isRecord(item) && typeof item.message === "string");
+		if (isRecord(first) && typeof first.message === "string") return first.message;
+	}
+	return "";
+}
+
+function requestIdOf(headers: Headers, body: Record<string, unknown>): string | undefined {
+	for (const name of ["request_id", "requestId"]) {
+		const value = body[name];
+		if (typeof value === "string" && value) return value;
+	}
+	for (const name of REQUEST_ID_HEADERS) {
+		const value = headers.get(name);
+		if (value) return value;
+	}
+	return undefined;
+}
+
+/** Cloudflare 授权码 + 粘贴流程：PKCE、令牌换发与刷新、账号回填、撤销与本地令牌文件。 */
+export class CloudflareOAuth {
+	readonly tokenPath: string;
+	readonly configPath: string;
+
+	private readonly config: CloudflareOAuthConfig;
+	private readonly fetchImpl: typeof globalThis.fetch;
+	private readonly clock: () => number;
+	private readonly accountsUrl: string;
+	private readonly revokeUrl: string;
+	private readonly timeoutMs: number;
+	private readonly env: NodeJS.ProcessEnv;
+	private readonly pending = new Map<string, PendingLogin>();
+	private refreshing: Promise<OAuthToken> | undefined;
+
+	constructor(options: CloudflareOAuthOptions) {
+		this.config = options.config;
+		this.tokenPath = options.tokenPath ?? DEFAULT_TOKEN_PATH;
+		this.configPath = options.configPath ?? DEFAULT_CONFIG_PATH;
+		this.fetchImpl = options.fetch ?? globalThis.fetch;
+		this.clock = options.clock ?? Date.now;
+		this.accountsUrl = options.accountsUrl ?? DEFAULT_ACCOUNTS_URL;
+		this.revokeUrl = options.revokeUrl ?? DEFAULT_REVOKE_URL;
+		this.timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+		this.env = options.env ?? process.env;
+	}
+
+	/** 生成授权链接并把 state 与 code_verifier 留在内存，10 分钟过期。 */
+	beginLogin(): { authorizeUrl: string; state: string; expiresAt: number } {
+		const now = this.clock();
+		for (const [state, pending] of this.pending) {
+			if (now - pending.createdAt >= STATE_TTL_MS) this.pending.delete(state);
+		}
+		const state = randomBytes(16).toString("base64url");
+		const verifier = createCodeVerifier();
+		this.pending.set(state, { verifier, createdAt: now });
+		return {
+			authorizeUrl: buildAuthorizeUrl(this.config, state, codeChallenge(verifier)),
+			state,
+			expiresAt: now + STATE_TTL_MS,
+		};
+	}
+
+	/** 用粘贴回来的授权码换令牌，回填 accountId 后落盘。 */
+	async completeLogin(code: string, state: string): Promise<LoginResult> {
+		const verifier = this.takeVerifier(state);
+		const token = await this.exchangeCode(code, verifier);
+
+		let warning: string | undefined;
+		try {
+			token.account_id = await this.fetchAccountId(token.access_token);
+		} catch (error) {
+			warning = `accountId 回填失败：${errorMessage(error)}`;
+		}
+		this.saveToken(token);
+
+		let updatedInstances: string[] = [];
+		if (token.account_id) {
+			try {
+				updatedInstances = backfillAccountId(this.configPath, token.account_id, this.env);
+			} catch (error) {
+				const detail = `配置回填失败：${errorMessage(error)}`;
+				warning = warning ? `${warning}；${detail}` : detail;
+			}
+		}
+		return { token, updatedInstances, warning };
+	}
+
+	/** 取可用于请求的 access token；60 秒内到期先刷新。 */
+	async accessToken(): Promise<string> {
+		const token = this.loadToken();
+		if (!token) throw this.notLoggedIn();
+		if (!this.isExpiring(token)) return token.access_token;
+		const refreshed = await this.refreshToken();
+		return refreshed.access_token;
+	}
+
+	/** 刷新令牌；同一时刻只发一次请求，响应没有 refresh_token 时沿用旧值。 */
+	async refreshToken(): Promise<OAuthToken> {
+		const current = this.loadToken();
+		if (!current) throw this.notLoggedIn();
+		if (!current.refresh_token) {
+			throw new OAuthError("not_logged_in", `令牌没有 refresh_token，请重新授权：${this.tokenPath}`);
+		}
+		if (!this.refreshing) {
+			this.refreshing = this.refresh(current).finally(() => {
+				this.refreshing = undefined;
+			});
+		}
+		return this.refreshing;
+	}
+
+	/** 撤销远端授权并删除本地令牌；撤销失败也清除本地文件。 */
+	async logout(): Promise<LogoutResult> {
+		const token = this.loadToken();
+		let warning: string | undefined;
+		if (token?.refresh_token) {
+			try {
+				await this.postForm(this.revokeUrl, {
+					token: token.refresh_token,
+					token_type_hint: "refresh_token",
+					client_id: this.config.clientId,
+				});
+			} catch (error) {
+				warning = `撤销授权失败：${errorMessage(error)}`;
+			}
+		}
+		this.clearToken();
+		return { token, warning };
+	}
+
+	/** 读令牌文件；文件缺失或内容不合法时返回 undefined。 */
+	loadToken(): OAuthToken | undefined {
+		return readTokenFile(this.tokenPath);
+	}
+
+	/** 删除令牌文件。 */
+	clearToken(): void {
+		if (existsSync(this.tokenPath)) unlinkSync(this.tokenPath);
+	}
+
+	private async refresh(current: OAuthToken): Promise<OAuthToken> {
+		const body = await this.postForm(this.config.tokenUrl, {
+			grant_type: "refresh_token",
+			refresh_token: current.refresh_token,
+			client_id: this.config.clientId,
+		});
+		const granted = parseGrant(
+			body,
+			{ refreshToken: current.refresh_token, scopes: current.scopes },
+			this.clock(),
+		);
+		granted.account_id = current.account_id;
+		this.saveToken(granted);
+		return granted;
+	}
+
+	private async exchangeCode(code: string, verifier: string): Promise<OAuthToken> {
+		const body = await this.postForm(this.config.tokenUrl, {
+			grant_type: "authorization_code",
+			code,
+			redirect_uri: this.config.redirectUri,
+			client_id: this.config.clientId,
+			code_verifier: verifier,
+		});
+		return parseGrant(body, { refreshToken: "", scopes: [] }, this.clock());
+	}
+
+	/** 列出账号并取第一个的 id；没有账号时返回空字符串。 */
+	private async fetchAccountId(accessToken: string): Promise<string> {
+		const url = new URL(this.accountsUrl);
+		url.searchParams.set("per_page", "50");
+		const { status, body, requestId } = await this.send(url.toString(), {
+			headers: { Authorization: `Bearer ${accessToken}` },
+		});
+		const result = body.result;
+		if (status >= 400 || !Array.isArray(result)) {
+			throw this.rejected("accounts_request_failed", status, requestId, body);
+		}
+		const first = result.find((item) => isRecord(item) && typeof item.id === "string");
+		return isRecord(first) && typeof first.id === "string" ? first.id : "";
+	}
+
+	private saveToken(token: OAuthToken): void {
+		writeTokenFile(this.tokenPath, token);
+	}
+
+	private isExpiring(token: OAuthToken): boolean {
+		return token.expires_at * 1000 - this.clock() <= REFRESH_MARGIN_SECONDS * 1000;
+	}
+
+	private takeVerifier(state: string): string {
+		const pending = this.pending.get(state);
+		this.pending.delete(state);
+		if (!pending) {
+			throw new OAuthError("invalid_state", "授权流程状态不匹配，请重新发起授权");
+		}
+		if (this.clock() - pending.createdAt >= STATE_TTL_MS) {
+			throw new OAuthError("invalid_state", "授权流程已超过 10 分钟，请重新发起授权");
+		}
+		return pending.verifier;
+	}
+
+	private notLoggedIn(): OAuthError {
+		return new OAuthError("not_logged_in", `尚未登录 Cloudflare，令牌文件不存在：${this.tokenPath}`);
+	}
+
+	/** 非 2xx 或带 error 字段的统一错误；消息只保留状态码、错误码与 request_id。 */
+	private rejected(
+		code: string,
+		status: number,
+		requestId: string | undefined,
+		body: Record<string, unknown>,
+	): OAuthError {
+		const description = descriptionOf(body);
+		const detail = description ? `：${description}` : "";
+		const request = requestId ? `（request_id=${requestId}）` : "";
+		const label = code.startsWith("http_") ? code : `${code} HTTP ${status}`;
+		const message = `OAuth 请求被拒绝（${label}）${detail}${request}`;
+		return new OAuthError(code, message, { status, requestId });
+	}
+
+	/** 表单 POST：application/x-www-form-urlencoded，公共客户端不带 secret。 */
+	private async postForm(url: string, form: Record<string, string>): Promise<Record<string, unknown>> {
+		const { status, body, requestId } = await this.send(url, {
+			method: "POST",
+			headers: { "Content-Type": "application/x-www-form-urlencoded" },
+			body: new URLSearchParams(form).toString(),
+		});
+		const error = typeof body.error === "string" ? body.error.trim() : "";
+		if (status >= 400 || error) throw this.rejected(error || `http_${status}`, status, requestId, body);
+		return body;
+	}
+
+	private async send(
+		url: string,
+		init: { method?: string; headers?: Record<string, string>; body?: string },
+	): Promise<{ status: number; body: Record<string, unknown>; requestId?: string }> {
+		let response: Response;
+		let text: string;
+		try {
+			response = await this.fetchImpl(url, {
+				method: init.method ?? "GET",
+				headers: { Accept: "application/json", ...init.headers },
+				body: init.body,
+				signal: AbortSignal.timeout(this.timeoutMs),
+			});
+			text = await response.text();
+		} catch (error) {
+			throw new OAuthError("network_error", `OAuth 请求失败：${errorMessage(error)}`);
+		}
+
+		let body: Record<string, unknown> = {};
+		if (text.trim()) {
+			let parsed: unknown;
+			try {
+				parsed = JSON.parse(text);
+			} catch {
+				throw new OAuthError("invalid_response", `OAuth 响应不是 JSON（HTTP ${response.status}）`, {
+					status: response.status,
+				});
+			}
+			if (!isRecord(parsed)) {
+				throw new OAuthError("invalid_response", `OAuth 响应不是对象（HTTP ${response.status}）`, {
+					status: response.status,
+				});
+			}
+			body = parsed;
+		}
+		return { status: response.status, body, requestId: requestIdOf(response.headers, body) };
+	}
+}
