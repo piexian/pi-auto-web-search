@@ -31,17 +31,25 @@ function hitOf(value: unknown, params: SearchParams): SearchHit | undefined {
 	const url = asString(item.url);
 	if (!url) return undefined;
 
-	const description = asString(item.description);
+	// web 源的摘要字段是 description，news 源是 snippet，时间只在 news 源出现。
+	const summary = asString(item.snippet) ?? asString(item.description);
 	const hit: SearchHit = { title: asString(item.title) ?? url, url };
-	if (description) hit.snippet = description;
+	if (summary) hit.snippet = summary;
 
 	if (params.contents === "markdown") {
 		const markdown = asString(item.markdown);
 		if (markdown) hit.content = markdown;
-	} else if (params.contents !== "none" && description) {
-		hit.content = description;
+	} else if (params.contents !== "none" && summary) {
+		hit.content = summary;
 	}
+	const date = asString(item.date);
+	if (date) hit.date = date;
 	return hit;
+}
+
+/** 主题决定响应数组名：news 源把结果放在 data.news，其余放在 data.web。 */
+function sourceKey(params: SearchParams): "web" | "news" {
+	return params.topic === "news" ? "news" : "web";
 }
 
 /** Firecrawl：Bearer 鉴权，/v2/search 搜网页，/v2/scrape 取 markdown 正文。 */
@@ -64,7 +72,7 @@ export const firecrawlAdapter: SearchAdapter = {
 		const body: Record<string, unknown> = {
 			query: params.query,
 			limit: Math.min(params.limit, MAX_RESULTS),
-			sources: ["web"],
+			sources: [sourceKey(params)],
 		};
 		if (params.domains?.length) body.includeDomains = params.domains;
 		if (params.excludeDomains?.length) body.excludeDomains = params.excludeDomains;
@@ -74,16 +82,17 @@ export const firecrawlAdapter: SearchAdapter = {
 		return { instance, path: "search", method: "POST", body };
 	},
 
-	checkSearch(response: ProviderResponse): void {
+	checkSearch(response: ProviderResponse, params: SearchParams): void {
 		const data = envelope(response);
-		if (!Array.isArray(data.web)) {
-			throw businessFailure(response, "firecrawl 响应缺少 data.web");
+		const key = sourceKey(params);
+		if (!Array.isArray(data[key])) {
+			throw businessFailure(response, `firecrawl 响应缺少 data.${key}`);
 		}
 	},
 
 	mapSearch(response: ProviderResponse, params: SearchParams): SearchOutput {
 		const data = envelope(response);
-		const hits = asArray(data.web)
+		const hits = asArray(data[sourceKey(params)])
 			.map((item) => hitOf(item, params))
 			.filter((hit): hit is SearchHit => hit !== undefined);
 		const notes: string[] = [];

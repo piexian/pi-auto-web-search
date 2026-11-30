@@ -375,3 +375,19 @@ test("quality 只影响搜索深度，不改 Mode 并在 notes 说明降级", as
 	}
 });
 
+test("topic=news 映射官方 Industry，general 与不传都不带该字段", async (t) => {
+	const cases = [
+		{ topic: undefined, industry: undefined, label: "不传" },
+		{ topic: "general" as const, industry: undefined, label: "general" },
+		{ topic: "news" as const, industry: "news", label: "news" },
+	];
+	for (const item of cases) {
+		const server = await startMockServer((_request, response) => sendJson(response, 200, SEARCH_RESPONSE));
+		t.after(() => server.close());
+
+		await service(config([tencent(server.base)])).search({ query: "元宝搜索", limit: 3, topic: item.topic });
+		const body = server.requests[0]?.json as Record<string, unknown>;
+		assert.equal(body.Industry, item.industry, item.label);
+		assert.equal(body.Mode, 0, item.label);
+	}
+});

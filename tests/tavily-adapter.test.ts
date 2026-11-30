@@ -218,3 +218,20 @@ test("搜索固定按实时抓取，max_age_hours 恒为 0", async (t) => {
 		assert.equal((server.requests[0]?.json as Record<string, unknown>).max_age_hours, 0, item.label);
 	}
 });
+
+test("topic 只映射官方 topic 字段，general 与不传都不发送", async (t) => {
+	const cases = [
+		{ topic: undefined, expected: undefined, label: "不传" },
+		{ topic: "general" as const, expected: undefined, label: "general" },
+		{ topic: "news" as const, expected: "news", label: "news" },
+	];
+	for (const item of cases) {
+		const server = await startMockServer((_request, response) => sendJson(response, 200, SEARCH_RESPONSE));
+		t.after(() => server.close());
+
+		await service(config([tavily(server.base)])).search({ query: "node 26", limit: 3, topic: item.topic });
+		const body = server.requests[0]?.json as Record<string, unknown>;
+		assert.equal(body.topic, item.expected, item.label);
+		assert.equal(body.search_depth, "basic", item.label);
+	}
+});

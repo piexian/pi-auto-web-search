@@ -210,3 +210,19 @@ test("quality 映射 type，请求正文时 lite 换成 auto 并写 notes", asyn
 		assert.equal(response.results.length, 1, label);
 	}
 });
+
+test("topic=news 映射官方 category，general 与不传都不发送", async (t) => {
+	const cases = [
+		{ topic: undefined, expected: undefined, label: "不传" },
+		{ topic: "general" as const, expected: undefined, label: "general" },
+		{ topic: "news" as const, expected: "news", label: "news" },
+	];
+	for (const item of cases) {
+		const server = await startMockServer((_request, response) => sendJson(response, 200, SEARCH_RESPONSE));
+		t.after(() => server.close());
+
+		await service(config([exa(server.base)])).search({ query: "node 26", limit: 3, topic: item.topic });
+		const body = server.requests[0]?.json as Record<string, unknown>;
+		assert.equal(body.category, item.expected, item.label);
+	}
+});

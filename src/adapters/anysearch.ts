@@ -1,7 +1,7 @@
 import type { ResolvedInstance } from "../config.ts";
 import type { ProviderResponse, RequestSpec } from "../http.ts";
 import type { ExtractOutput, SearchAdapter, SearchHit, SearchOutput, SearchParams } from "./types.ts";
-import { asArray, asRecord, asString, businessFailure, qualityGapNote, rejectUnsupported, sourceModeGapNote } from "./util.ts";
+import { asArray, asRecord, asString, businessFailure, qualityGapNote, rejectUnsupported, sourceModeGapNote, topicGapNote } from "./util.ts";
 
 const MAX_RESULTS = 10;
 
@@ -72,6 +72,8 @@ export const anysearchAdapter: SearchAdapter = {
 		const gap = qualityGapNote("anysearch", params.quality);
 		if (gap) notes.push(gap);
 		if (params.sourceMode) notes.push(sourceModeGapNote("anysearch", params.sourceMode));
+		const topicGap = topicGapNote("anysearch", params.topic);
+		if (topicGap) notes.push(topicGap);
 		return { hits, notes, rateLimit: response.rateLimit };
 	},
 

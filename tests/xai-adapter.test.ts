@@ -261,3 +261,28 @@ test("sourceMode 只作为提示词软约束，不进请求字段也不写 notes
 	assert.equal("sourceMode" in (request.json as Record<string, unknown>), false);
 	assert.deepEqual(response.notes, []);
 });
+
+test("topic=news 只写进提示词，不进请求字段也不写 notes", async (t) => {
+	const server = await startMockServer((_request, response) => sendJson(response, 200, RESPONSE_BODY));
+	t.after(() => server.close());
+
+	const response = await service(config([xai(server.base)])).search({ query: "node 26", topic: "news" });
+
+	const request = server.requests[0];
+	assert.ok(request);
+	const body = request.json as { input: { content: string }[]; tools: unknown[] };
+	assert.match(body.input[0]?.content ?? "", /优先采用近期新闻报道/);
+	assert.equal("topic" in (request.json as Record<string, unknown>), false);
+	assert.deepEqual(body.tools, [{ type: "web_search" }]);
+	assert.deepEqual(response.notes, []);
+});
+
+test("topic=general 不追加提示词约束", async (t) => {
+	const server = await startMockServer((_request, response) => sendJson(response, 200, RESPONSE_BODY));
+	t.after(() => server.close());
+
+	await service(config([xai(server.base)])).search({ query: "node 26", topic: "general" });
+
+	const body = server.requests[0]?.json as { input: { content: string }[] };
+	assert.doesNotMatch(body.input[0]?.content ?? "", /新闻报道/);
+});

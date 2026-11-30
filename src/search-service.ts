@@ -3,7 +3,7 @@ import { ProviderError, type HttpClient, type RateLimitInfo } from "./http.ts";
 import type { KeyState } from "./key-pool.ts";
 import type { PresetId } from "./presets.ts";
 import { ADAPTERS } from "./adapters/index.ts";
-import { SEARCH_QUALITIES, SOURCE_MODES } from "./adapters/types.ts";
+import { SEARCH_QUALITIES, SOURCE_MODES, TOPICS } from "./adapters/types.ts";
 import type {
 	ContentsMode,
 	Freshness,
@@ -13,6 +13,7 @@ import type {
 	SearchQuality,
 	SearchResult,
 	SourceMode,
+	Topic,
 } from "./adapters/types.ts";
 
 export const MAX_LIMIT = 20;
@@ -26,6 +27,7 @@ export interface SearchRequest {
 	limit?: number;
 	quality?: SearchQuality;
 	sourceMode?: SourceMode;
+	topic?: Topic;
 	domains?: string[];
 	excludeDomains?: string[];
 	freshness?: Freshness;
@@ -121,8 +123,14 @@ function normalizeParams(
 		throw requestError(`sourceMode 必须是 ${SOURCE_MODES.join("、")}`);
 	}
 
+	const topic = request.topic;
+	if (topic !== undefined && !TOPICS.includes(topic)) {
+		throw requestError(`topic 必须是 ${TOPICS.join("、")}`);
+	}
+
 	const params: SearchParams = { query, limit: capped, quality };
 	if (sourceMode !== undefined) params.sourceMode = sourceMode;
+	if (topic !== undefined) params.topic = topic;
 	const domains = domainList(request.domains, "domains");
 	const excludeDomains = domainList(request.excludeDomains, "excludeDomains");
 	if (domains) params.domains = domains;
@@ -175,7 +183,7 @@ export class SearchService {
 			chain,
 			(instance) => this.adapterFor(instance).buildSearch(instance, params),
 			{ signal: request.signal },
-			(result) => this.adapterFor(this.instanceOf(result.instance)).checkSearch?.(result),
+			(result) => this.adapterFor(this.instanceOf(result.instance)).checkSearch?.(result, params),
 		);
 		const instance = this.instanceOf(response.instance);
 		const output = this.adapterFor(instance).mapSearch(response, params);

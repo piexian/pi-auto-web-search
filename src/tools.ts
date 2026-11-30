@@ -102,6 +102,9 @@ const searchParameters = Type.Object({
 			"信源范围，默认不传按供应商默认信源；腾讯映射官方 Mode 0/1/2",
 		),
 	),
+	topic: Type.Optional(
+		stringEnum(["general", "news"] as const, "搜索主题，默认不传；news 映射各供应商的新闻入口"),
+	),
 	domains: Type.Optional(Type.Array(Type.String(), { description: "只保留这些域名" })),
 	excludeDomains: Type.Optional(Type.Array(Type.String(), { description: "排除这些域名" })),
 	freshness: Type.Optional(stringEnum(["day", "week", "month", "year"] as const, "结果时间范围")),
@@ -331,6 +334,7 @@ export function createSearchTool(runtime: SearchRuntime): ToolDefinition<typeof 
 					limit: params.limit,
 					quality: params.quality,
 					sourceMode: params.sourceMode,
+					topic: params.topic,
 					domains: params.domains,
 					excludeDomains: params.excludeDomains,
 					freshness: params.freshness,

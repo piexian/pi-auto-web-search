@@ -100,6 +100,7 @@ Use `sdk`, `pool`, or `proxy` for `mode`. `pool` and `proxy` require `baseUrl`. 
 | `answer` | Request a provider-generated answer |
 | `quality` | `basic`, `advanced`, or `deep`, default `basic`; each provider maps it to its own field |
 | `sourceMode` | `public`, `authoritative`, or `mixed`, unset by default; Tencent maps it to the official `Mode`, other providers have no native field |
+| `topic` | `general` or `news`, unset by default; `news` maps to each provider's news entry |
 
 Quality mapping:
 
@@ -121,6 +122,16 @@ Source-mode mapping:
 | `mixed` | `2` |
 
 Tencent maps `Mode` with the official meaning: `0` public web, `1` authoritative vertical sources, `2` mixed; unset still requests `0`. Other providers have no source-mode field, so the parameter is omitted, results are returned as usual, and the downgrade is reported in `notes`; xAI only writes the source mode into the prompt as a soft constraint and adds no `notes` entry.
+
+Topic mapping:
+
+| `topic` | Tavily `topic` | Exa `category` | Firecrawl `sources` | Tencent `Industry` |
+| --- | --- | --- | --- | --- |
+| unset | omitted | omitted | `["web"]` | omitted |
+| `general` | omitted | omitted | `["web"]` | omitted |
+| `news` | `news` | `news` | `["news"]` | `news` |
+
+`general` is the same as unset: every provider keeps its own default topic and no extra field is sent. The Firecrawl `news` source returns results in `data.news`, with the summary in `snippet` and the publish date in `date`. DeepSeek, Cloudflare, and AnySearch have no topic field, so the parameter is omitted and `query` is left untouched, with `news` reported as a downgrade in `notes`; xAI only writes the news topic into the prompt as a soft constraint and adds no `notes` entry.
 
 ### Live content
 

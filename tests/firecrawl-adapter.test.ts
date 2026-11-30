@@ -168,3 +168,78 @@ test("quality 没有对应字段，advanced 与 deep 照常请求并在 notes �
 		assert.equal(response.results.length, 1, item.quality);
 	}
 });
+
+const NEWS_RESPONSE = {
+	success: true,
+	data: {
+		news: [
+			{
+				title: "Node 26 released",
+				url: "https://example.com/news/node-26",
+				snippet: "Node 26 ships today.",
+				date: "2026-06-01T00:00:00.000Z",
+				position: 1,
+				markdown: "# Node 26\n\nNews body.",
+			},
+		],
+	},
+};
+
+test("topic=news 请求官方 news 源并映射标题、摘要与时间", async (t) => {
+	const server = await startMockServer((_request, response) => sendJson(response, 200, NEWS_RESPONSE));
+	t.after(() => server.close());
+
+	const response = await service(config([firecrawl(server.base)])).search({
+		query: "node 26",
+		limit: 3,
+		topic: "news",
+		contents: "markdown",
+	});
+
+	assert.deepEqual(server.requests[0]?.json, {
+		query: "node 26",
+		limit: 3,
+		sources: ["news"],
+		scrapeOptions: { formats: ["markdown"], maxAge: 0 },
+	});
+	assert.deepEqual(response.results.map(({ instance, providerUsed, ...hit }) => hit), [
+		{
+			title: "Node 26 released",
+			url: "https://example.com/news/node-26",
+			snippet: "Node 26 ships today.",
+			content: "# Node 26\n\nNews body.",
+			date: "2026-06-01T00:00:00.000Z",
+		},
+	]);
+	assert.deepEqual(response.notes, []);
+});
+
+test("topic=general 与不传都请求 web 源", async (t) => {
+	const cases = [
+		{ topic: undefined, label: "不传" },
+		{ topic: "general" as const, label: "general" },
+	];
+	for (const item of cases) {
+		const server = await startMockServer((_request, response) => sendJson(response, 200, SEARCH_RESPONSE));
+		t.after(() => server.close());
+
+		const response = await service(config([firecrawl(server.base)])).search({
+			query: "node 26",
+			limit: 3,
+			topic: item.topic,
+		});
+		assert.deepEqual((server.requests[0]?.json as Record<string, unknown>).sources, ["web"], item.label);
+		assert.equal(response.results[0]?.url, "https://example.com/firecrawl", item.label);
+	}
+});
+
+test("news 请求拿到只有 data.web 的响应时按业务失败返回", async (t) => {
+	const server = await startMockServer((_request, response) => sendJson(response, 200, SEARCH_RESPONSE));
+	t.after(() => server.close());
+
+	const error = await rejection(
+		service(config([firecrawl(server.base)])).search({ query: "node 26", topic: "news" }),
+	);
+	assert.equal(error.code, "invalidRequest");
+	assert.match(error.message, /firecrawl 响应缺少 data\.news/);
+});

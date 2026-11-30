@@ -9,6 +9,7 @@ import type {
 	SearchParams,
 	SearchQuality,
 	SourceMode,
+	Topic,
 } from "./types.ts";
 import { asArray, asRecord, asString, businessFailure, rejectUnsupported } from "./util.ts";
 
@@ -47,11 +48,18 @@ const SOURCE_MODE_HINTS: Record<SourceMode, string> = {
 	mixed: "同时兼顾公开网页与权威垂直信源。",
 };
 
-/** 提示词固定要求优先当前来源，freshness 与 sourceMode 只追加约束。 */
+/** 主题官方没有对应字段，新闻主题只写进提示词。 */
+const TOPIC_HINTS: Record<Topic, string> = {
+	general: "",
+	news: "优先采用近期新闻报道。",
+};
+
+/** 提示词固定要求优先当前来源，freshness、sourceMode 与 topic 只追加约束。 */
 function inputOf(params: SearchParams): string {
 	const window = params.freshness ? `只采纳${FRESHNESS_WINDOW[params.freshness]}内发布的内容。` : "";
 	const source = params.sourceMode ? SOURCE_MODE_HINTS[params.sourceMode] : "";
-	return `${params.query}\n\n优先采用当前可访问的来源，并核对页面发布或更新日期。${source}${window}`;
+	const topic = params.topic ? TOPIC_HINTS[params.topic] : "";
+	return `${params.query}\n\n优先采用当前可访问的来源，并核对页面发布或更新日期。${source}${topic}${window}`;
 }
 
 function invalid(instance: ResolvedInstance, message: string): ProviderError {

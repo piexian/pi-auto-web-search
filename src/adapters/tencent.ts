@@ -120,6 +120,8 @@ export const tencentAdapter: SearchAdapter = {
 			Cnt: cntOf(params.limit),
 			Mode: params.sourceMode === undefined ? DEFAULT_MODE : SOURCE_MODE_VALUES[params.sourceMode],
 		};
+		// 官方 Industry 支持 gov/news/acad/finance，这里只映射 news。
+		if (params.topic === "news") body.Industry = "news";
 		const site = siteOf(params);
 		if (site) body.Site = site;
 		if (params.freshness) body.Freshness = FRESHNESS_CODES[params.freshness];

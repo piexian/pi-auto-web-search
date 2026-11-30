@@ -61,6 +61,8 @@ export const tavilyAdapter: SearchAdapter = {
 			max_age_hours: 0,
 		};
 		if (params.domains?.length) body.include_domains = params.domains;
+		// 官方 topic 默认 general，只有 news 需要显式发送。
+		if (params.topic === "news") body.topic = "news";
 		if (params.excludeDomains?.length) body.exclude_domains = params.excludeDomains;
 		if (params.freshness) body.time_range = params.freshness;
 		return { instance, path: "search", method: "POST", body };

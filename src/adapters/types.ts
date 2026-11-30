@@ -16,12 +16,18 @@ export type SourceMode = "public" | "authoritative" | "mixed";
 
 export const SOURCE_MODES: readonly SourceMode[] = ["public", "authoritative", "mixed"];
 
-/** 与供应商无关的搜索参数；limit、quality 与 sourceMode 已由 search-service 规范化。 */
+/** 统一主题；general 与不传等价，news 映射到各供应商的新闻入口。 */
+export type Topic = "general" | "news";
+
+export const TOPICS: readonly Topic[] = ["general", "news"];
+
+/** 与供应商无关的搜索参数；limit、quality、sourceMode 与 topic 已由 search-service 规范化。 */
 export interface SearchParams {
 	query: string;
 	limit: number;
 	quality: SearchQuality;
 	sourceMode?: SourceMode;
+	topic?: Topic;
 	domains?: string[];
 	excludeDomains?: string[];
 	freshness?: Freshness;
@@ -72,7 +78,7 @@ export interface SearchAdapter {
 	unsupported(params: SearchParams): string[];
 	buildSearch(instance: ResolvedInstance, params: SearchParams): RequestSpec;
 	/** HTTP 200 里的业务失败在这里抛 ProviderError。 */
-	checkSearch?(response: ProviderResponse): void;
+	checkSearch?(response: ProviderResponse, params: SearchParams): void;
 	mapSearch(response: ProviderResponse, params: SearchParams): SearchOutput;
 	buildExtract(instance: ResolvedInstance, url: string): RequestSpec;
 	checkExtract?(response: ProviderResponse): void;

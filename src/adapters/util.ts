@@ -1,7 +1,7 @@
 import type { ErrorClass, ResolvedInstance } from "../config.ts";
 import { ProviderError, type ProviderResponse } from "../http.ts";
 import type { PresetId } from "../presets.ts";
-import type { SearchQuality, SourceMode } from "./types.ts";
+import type { SearchQuality, SourceMode, Topic } from "./types.ts";
 
 export function asRecord(value: unknown): Record<string, unknown> | undefined {
 	return typeof value === "object" && value !== null && !Array.isArray(value)
@@ -64,4 +64,10 @@ export function qualityDowngradeNote(preset: PresetId, quality: SearchQuality, a
 /** 供应商没有信源范围字段时的降级说明；不阻断请求，也不伪造上游字段。 */
 export function sourceModeGapNote(preset: PresetId, sourceMode: SourceMode): string {
 	return `${preset} 没有信源范围参数，sourceMode=${sourceMode} 已按供应商默认信源请求`;
+}
+
+/** 供应商没有主题字段时的降级说明；general 与不传等价，不必说明。 */
+export function topicGapNote(preset: PresetId, topic: Topic | undefined): string | undefined {
+	if (topic === undefined || topic === "general") return undefined;
+	return `${preset} 没有主题参数，topic=${topic} 已按通用主题请求`;
 }

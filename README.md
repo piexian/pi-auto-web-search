@@ -100,6 +100,7 @@ pi -e .
 | `answer` | 请求供应商整理答案 |
 | `quality` | `basic`、`advanced`、`deep`，默认 `basic`；各供应商按自身字段映射 |
 | `sourceMode` | `public`、`authoritative`、`mixed`，默认不传；腾讯映射官方 `Mode`，其余供应商没有原生字段 |
+| `topic` | `general`、`news`，默认不传；`news` 映射各供应商的新闻入口 |
 
 质量档位映射：
 
@@ -121,6 +122,16 @@ Firecrawl、DeepSeek、Cloudflare、AnySearch、Tencent 没有质量字段，请
 | `mixed` | `2` |
 
 腾讯按官方语义映射 `Mode`：`0` 公开网页、`1` 优质权威垂直信源、`2` 混合，不传时仍请求 `0`。其余供应商没有信源范围字段，请求不带该参数，结果照常返回并在 `notes` 说明降级；xAI 把信源范围写进提示词作为软约束，不写 `notes`。
+
+主题映射：
+
+| `topic` | Tavily `topic` | Exa `category` | Firecrawl `sources` | Tencent `Industry` |
+| --- | --- | --- | --- | --- |
+| 不传 | 不带 | 不带 | `["web"]` | 不带 |
+| `general` | 不带 | 不带 | `["web"]` | 不带 |
+| `news` | `news` | `news` | `["news"]` | `news` |
+
+`general` 与不传等价，各供应商都按自己的默认主题请求，不额外发字段。Firecrawl 的 `news` 源把结果放在 `data.news`，摘要取 `snippet`，时间取 `date`。DeepSeek、Cloudflare、AnySearch 没有主题字段，请求不带该参数也不改 `query`，`news` 在 `notes` 说明降级；xAI 把新闻主题写进提示词作为软约束，不写 `notes`。
 
 ### 实时正文
 
