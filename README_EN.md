@@ -1,0 +1,139 @@
+# pi-auto-web-search
+
+[中文](./README.md) | English
+
+A search extension for the pi coding agent. It registers `web-search`, `web-fetch`, and `/search`.
+
+## Features
+
+| Feature | Support |
+| --- | --- |
+| Multi-provider search | Yes |
+| Search and fetch chains | Yes |
+| Credential pools, cooldowns, and failover | Yes |
+| Direct, pool, and proxy modes | Yes |
+| JSONC configuration and environment variables | Yes |
+| TUI settings panel | Yes |
+| Cloudflare OAuth PKCE | Yes |
+
+## Providers
+
+| Provider | Preset | `web-search` | `web-fetch` | Notes |
+| --- | --- | --- | --- | --- |
+| Exa | `exa` | Yes | Yes | `/search`, `/contents` |
+| Firecrawl | `firecrawl` | Yes | Yes | `/v2/search`, `/v2/scrape` |
+| AnySearch | `anysearch` | Yes | Yes | Anonymous access available |
+| Tencent Yuanbao | `tencent` | Yes | No | SearchPro; 10/20 result tiers |
+| Tavily | `tavily` | Yes | Yes | `/search`, `/extract` |
+| Cloudflare | `cloudflare` | Yes | Yes | Web Search, Browser Rendering |
+| DeepSeek | `deepseek` | Yes | Yes | Search, Fetch |
+| xAI | `xai` | Yes | No | Responses API `web_search` |
+
+`web-fetch` supports `markdown` and `text`. xAI currently enables `web_search` only; `x_search` is not enabled.
+
+## Installation
+
+```bash
+pi install ./pi-auto-web-search
+pi -e .
+```
+
+Requires Node.js `>=22.19.0` and the pi coding agent.
+
+## Configuration
+
+The default configuration file is `~/.pi/agent/search.json`. Set `PI_SEARCH_CONFIG` to use another path. The file uses JSONC; comments, BOM, and line endings are preserved when it is written.
+
+Minimal anonymous configuration:
+
+```json
+{
+  "instances": [
+    { "id": "anysearch", "preset": "anysearch", "mode": "sdk", "keys": [] }
+  ]
+}
+```
+
+Credential-based instances use environment variables:
+
+```json
+{
+  "instances": [
+    { "id": "tavily", "preset": "tavily", "mode": "sdk", "keys": ["${TAVILY_API_KEY}"] },
+    { "id": "xai", "preset": "xai", "mode": "sdk", "keys": ["${XAI_API_KEY}"], "model": "grok-4.7" },
+    {
+      "id": "tencent",
+      "preset": "tencent",
+      "mode": "sdk",
+      "keys": ["${TENCENTCLOUD_SECRET_ID}:${TENCENTCLOUD_SECRET_KEY}"],
+      "token": "${TENCENTCLOUD_SESSION_TOKEN}"
+    },
+    {
+      "id": "cloudflare",
+      "preset": "cloudflare",
+      "mode": "sdk",
+      "keys": ["${CF_API_TOKEN}"],
+      "accountId": "${CF_ACCOUNT_ID}"
+    }
+  ]
+}
+```
+
+Tencent credentials use one `SecretId:SecretKey` entry. Temporary credentials may add `token`. Missing credentials mark an instance as unconfigured.
+
+Use `sdk`, `pool`, or `proxy` for `mode`. `pool` and `proxy` require `baseUrl`. `defaultChain` and `fetchChain` set chain order. Other options include `limits`, `failover`, `priority`, `concurrency`, `cooldownSeconds`, and `enabled`.
+
+## Tool Parameters
+
+### `web-search`
+
+| Parameter | Description |
+| --- | --- |
+| `query` | Required search query |
+| `instance` | Select an instance |
+| `chain` | Override the instance order for one call |
+| `limit` | 1–20, default 10 |
+| `domains` | Allowed domains |
+| `excludeDomains` | Excluded domains |
+| `freshness` | `day`, `week`, `month`, `year` |
+| `contents` | `none`, `summary`, `markdown` |
+| `answer` | Request a provider-generated answer |
+
+### `web-fetch`
+
+| Parameter | Description |
+| --- | --- |
+| `url` | Required HTTP(S) URL |
+| `format` | `markdown` or `text`, default `markdown` |
+| `instance` | Select an instance |
+
+Bodies longer than 12,000 characters are truncated with a marker.
+
+## Commands
+
+```text
+/search               Open the settings panel
+/search status        Show instance status and both chains
+/search test [instance]  Send one real request
+```
+
+## Files
+
+| File | Purpose |
+| --- | --- |
+| `~/.pi/agent/search.json` | Search configuration |
+| `PI_SEARCH_CONFIG` | Overrides the configuration path |
+| `~/.pi/agent/search-oauth.json` | Cloudflare OAuth tokens, mode 0600 |
+
+## Checks
+
+```bash
+npm ci
+npm run check
+npm test
+npm run pack:check
+```
+
+## License
+
+MIT
