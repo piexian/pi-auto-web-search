@@ -58,6 +58,27 @@ test("链上 5xx 后换下一个实例并标记 degraded", async (t) => {
 	assert.equal(response.results[0]?.degraded, true);
 });
 
+test("换实例成功后 providerUsed 指向实际响应的供应商", async (t) => {
+	const first = await startMockServer((request, response) => sendJson(response, 500, { detail: "boom" }));
+	const second = await startMockServer((request, response) =>
+		sendJson(response, 200, {
+			code: 0,
+			message: "success",
+			data: { results: [{ title: "ok", url: "https://example.com/ok", snippet: "ok" }] },
+		}),
+	);
+	t.after(() => first.close());
+	t.after(() => second.close());
+
+	const loaded = config([tavily("i1", first.base), anysearch(second.base)], { defaultChain: ["i1", "anysearch"] });
+	const response = await service(loaded).search({ query: "node 26" });
+
+	assert.equal(response.instance, "anysearch");
+	assert.equal(response.providerUsed, "anysearch");
+	assert.equal(response.degraded, true);
+	assert.equal(response.results[0]?.providerUsed, "anysearch");
+});
+
 test("stopOn 的 invalidRequest 不换实例", async (t) => {
 	const first = await startMockServer((request, response) => sendJson(response, 400, { detail: "bad query" }));
 	const second = await startMockServer((request, response) => sendJson(response, 200, OK_SEARCH));
@@ -102,6 +123,7 @@ test("extract 在 failed_results 后换到下一个适配器", async (t) => {
 	assert.equal(first.requests.length, 1);
 	assert.equal(second.requests.length, 1);
 	assert.equal(response.instance, "anysearch");
+	assert.equal(response.providerUsed, "anysearch");
 	assert.equal(response.content, "AnySearch body.");
 	assert.equal(response.degraded, true);
 });

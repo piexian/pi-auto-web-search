@@ -5,7 +5,7 @@ import { Text } from "@earendil-works/pi-tui";
 import { Type, type Static } from "typebox";
 import { callableInstance, ConfigStore, type LoadedConfig } from "./config.ts";
 import { DEFAULT_CONFIG_PATH } from "./cloudflare-oauth.ts";
-import { HttpClient, ProviderError } from "./http.ts";
+import { HttpClient, ProviderError, type ProviderAttempt } from "./http.ts";
 import { SearchService, type ExtractResponse, type SearchResponse } from "./search-service.ts";
 import { openSearchPanel } from "./settings-ui.ts";
 import type { SearchResult } from "./adapters/types.ts";
@@ -171,6 +171,7 @@ type FetchParams = Static<typeof fetchParameters>;
 /** 搜索工具的结果详情，供 TUI 渲染与测试使用。 */
 export interface SearchDetails {
 	instance: string;
+	providerUsed: string;
 	count: number;
 	elapsedMs: number;
 	degraded: boolean;
@@ -181,6 +182,7 @@ export interface SearchDetails {
 /** 抓取工具的结果详情。 */
 export interface FetchDetails {
 	instance: string;
+	providerUsed: string;
 	chars: number;
 	elapsedMs: number;
 	degraded: boolean;
@@ -192,30 +194,59 @@ function messageOf(error: unknown): string {
 	return error instanceof Error ? error.message : String(error);
 }
 
-/** 把失败翻译成用户能读懂的一句话，不重复上游 body。 */
+/** 把失败翻译成用户能读懂的一句话，附带按顺序排列的尝试链，不重复上游 body。 */
 export function failureText(error: unknown, configPath: string): string {
-	if (error instanceof ProviderError) {
-		const parts = [error.message];
-		if (error.requestId) parts.push(`请求 ${error.requestId}`);
-		if (error.retryAfter !== undefined) parts.push(`建议 ${error.retryAfter}s 后重试`);
-		const text = parts.join("；");
-		if (error.code === "aborted") return "请求已取消";
-		if (error.message.includes("没有可调用的实例") || error.message.includes("实例不可用")) {
-			return `${text}。运行 /search 查看实例状态（${configPath}）`;
-		}
-		return text;
+	if (!(error instanceof ProviderError)) {
+		return `读取配置或请求失败：${messageOf(error)}。运行 /search 查看实例状态（${configPath}）`;
 	}
-	return `读取配置或请求失败：${messageOf(error)}。运行 /search 查看实例状态（${configPath}）`;
+	if (error.code === "aborted") return "请求已取消";
+	const parts = [error.message];
+	if (error.attempts.length > 0) {
+		parts.push(`尝试链：${error.attempts.map(attemptLabel).join(" → ")}`);
+	}
+	if (error.requestId) parts.push(`请求 ${error.requestId}`);
+	if (error.retryAfter !== undefined) parts.push(`建议 ${error.retryAfter}s 后重试`);
+	const text = parts.join("；");
+	if (error.message.includes("没有可调用的实例") || error.message.includes("实例不可用")) {
+		return `${text}。运行 /search 查看实例状态（${configPath}）`;
+	}
+	return text;
+}
+
+/** 尝试链的一环：实例、供应商与错误分类。 */
+function attemptLabel(attempt: ProviderAttempt): string {
+	return `${attempt.instance}（${attempt.provider}）${failureLabel(attempt.code, attempt.status)}`;
+}
+
+/** 失败结果的结构化内容；没有发出请求的配置或参数错误保持空尝试链，不编造供应商。 */
+function failureJson(error: unknown, message: string): Record<string, JsonValue> {
+	if (!(error instanceof ProviderError)) return { error: message, attempts: [], unattempted: [] };
+	return {
+		error: message,
+		attempts: error.attempts.map(attemptJson),
+		unattempted: error.unattempted.map((item) => ({ instance: item.instance, provider: item.provider })),
+	};
+}
+
+/** 单次尝试的 JSON 形态，作为 structuredContent 的一部分。 */
+function attemptJson(attempt: ProviderAttempt): JsonValue {
+	return {
+		instance: attempt.instance,
+		provider: attempt.provider,
+		code: attempt.code,
+		...(attempt.status === undefined ? {} : { status: attempt.status }),
+		message: attempt.message,
+	};
 }
 
 /** 把链上每个失败实例的原因记到运行期状态，面板按实例显示。 */
 function rememberFailures(runtime: SearchRuntime, error: unknown): void {
 	if (!(error instanceof ProviderError)) return;
-	if (error.failures.length === 0) {
+	if (error.attempts.length === 0) {
 		runtime.recordFailure(error.instance, failureLabel(error.code, error.status));
 		return;
 	}
-	for (const failure of error.failures) {
+	for (const failure of error.attempts) {
 		runtime.recordFailure(failure.instance, failureLabel(failure.code, failure.status));
 	}
 }
@@ -291,12 +322,12 @@ function fetchText(response: ExtractResponse, content: string, truncated: boolea
 	return lines.join("\n");
 }
 
-/** 搜索结果的 TUI 摘要：实例、结果数、耗时、是否降级。 */
+/** 搜索结果的 TUI 摘要：实例、供应商、结果数、耗时、是否降级。 */
 function searchSummary(details: SearchDetails, theme: Theme, expanded: boolean): string {
 	if (details.error) return theme.fg("error", `失败：${details.error}`);
 	let text =
 		theme.fg("accent", details.instance) +
-		theme.fg("dim", ` · ${details.count} 条 · ${formatDuration(details.elapsedMs)}`);
+		theme.fg("dim", `（${details.providerUsed}） · ${details.count} 条 · ${formatDuration(details.elapsedMs)}`);
 	if (details.degraded) text += theme.fg("warning", " · 降级");
 	if (expanded && details.items.length > 0) {
 		text += `\n${details.items.map((item) => theme.fg("muted", item)).join("\n")}`;
@@ -304,12 +335,12 @@ function searchSummary(details: SearchDetails, theme: Theme, expanded: boolean):
 	return text;
 }
 
-/** 抓取结果的 TUI 摘要。 */
+/** 抓取结果的 TUI 摘要：实例、供应商、字符数、耗时。 */
 function fetchSummary(details: FetchDetails, theme: Theme, expanded: boolean): string {
 	if (details.error) return theme.fg("error", `失败：${details.error}`);
 	let text =
 		theme.fg("accent", details.instance) +
-		theme.fg("dim", ` · ${details.chars} 字符 · ${formatDuration(details.elapsedMs)}`);
+		theme.fg("dim", `（${details.providerUsed}） · ${details.chars} 字符 · ${formatDuration(details.elapsedMs)}`);
 	if (details.degraded) text += theme.fg("warning", " · 降级");
 	if (expanded && details.title) text += `\n${theme.fg("muted", details.title)}`;
 	return text;
@@ -354,6 +385,7 @@ export function createSearchTool(runtime: SearchRuntime): ToolDefinition<typeof 
 					content: [{ type: "text", text: searchText(response, elapsedMs) }],
 					details: {
 						instance: response.instance,
+						providerUsed: response.providerUsed,
 						count: response.results.length,
 						elapsedMs,
 						degraded: response.degraded,
@@ -377,12 +409,14 @@ export function createSearchTool(runtime: SearchRuntime): ToolDefinition<typeof 
 					content: [{ type: "text", text: message }],
 					details: {
 						instance: "",
+						providerUsed: "",
 						count: 0,
 						elapsedMs: Date.now() - started,
 						degraded: false,
 						items: [],
 						error: message,
 					},
+					structuredContent: failureJson(error, message),
 					isError: true,
 				};
 			}
@@ -427,6 +461,7 @@ export function createFetchTool(runtime: SearchRuntime): ToolDefinition<typeof f
 					content: [{ type: "text", text: fetchText(response, content, truncated) }],
 					details: {
 						instance: response.instance,
+						providerUsed: response.providerUsed,
 						chars: content.length,
 						elapsedMs,
 						degraded: response.degraded,
@@ -453,11 +488,13 @@ export function createFetchTool(runtime: SearchRuntime): ToolDefinition<typeof f
 					content: [{ type: "text", text: message }],
 					details: {
 						instance: "",
+						providerUsed: "",
 						chars: 0,
 						elapsedMs: Date.now() - started,
 						degraded: false,
 						error: message,
 					},
+					structuredContent: failureJson(error, message),
 					isError: true,
 				};
 			}
@@ -480,7 +517,12 @@ function rejectedFormat(
 	format: FetchFormat,
 	schema: Record<string, unknown> | undefined,
 	started: number,
-): { content: { type: "text"; text: string }[]; details: FetchDetails; isError: true } | undefined {
+): {
+	content: { type: "text"; text: string }[];
+	details: FetchDetails;
+	structuredContent: Record<string, JsonValue>;
+	isError: true;
+} | undefined {
 	const message = schema !== undefined
 		? "schema 需要 JSON 抓取能力，当前适配器只提供 markdown 正文"
 		: format === "markdown" || format === "text"
@@ -489,7 +531,15 @@ function rejectedFormat(
 	if (message === undefined) return undefined;
 	return {
 		content: [{ type: "text", text: message }],
-		details: { instance: "", chars: 0, elapsedMs: Date.now() - started, degraded: false, error: message },
+		details: {
+			instance: "",
+			providerUsed: "",
+			chars: 0,
+			elapsedMs: Date.now() - started,
+			degraded: false,
+			error: message,
+		},
+		structuredContent: failureJson(undefined, message),
 		isError: true,
 	};
 }

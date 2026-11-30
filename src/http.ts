@@ -5,6 +5,7 @@ import { joinUrl } from "./base-url.ts";
 import { callableInstance } from "./config.ts";
 import type { ErrorClass, LoadedConfig, ResolvedInstance } from "./config.ts";
 import { KeyPool, KeyPoolExhausted, maskKey, type KeyState } from "./key-pool.ts";
+import type { PresetId } from "./presets.ts";
 import { resolveSecret } from "./secrets.ts";
 import { parseTencentCredential, tencentSignedHeaders } from "./tencent-sign.ts";
 
@@ -35,10 +36,10 @@ export class ProviderError extends Error {
 	readonly code: ErrorClass;
 	readonly retryAfter?: number;
 	readonly requestId?: string;
-	/** 链上还有哪些实例没试过，failover.enabled 为 false 时一并带出。 */
-	readonly unattempted: string[];
-	/** 链上逐次失败的原因，用于最终汇总报错。 */
-	readonly failures: ProviderFailure[];
+	/** 链上没有尝试的实例，failover 提前结束或取消时一并带出。 */
+	readonly unattempted: ProviderSkip[];
+	/** 链上逐次尝试的结果，按发生顺序排列，只保留定位信息与错误摘要。 */
+	readonly attempts: ProviderAttempt[];
 
 	constructor(init: {
 		instance: string;
@@ -47,8 +48,8 @@ export class ProviderError extends Error {
 		status?: number;
 		retryAfter?: number;
 		requestId?: string;
-		unattempted?: string[];
-		failures?: ProviderFailure[];
+		unattempted?: ProviderSkip[];
+		attempts?: ProviderAttempt[];
 	}) {
 		super(init.message);
 		this.name = "ProviderError";
@@ -58,16 +59,23 @@ export class ProviderError extends Error {
 		this.retryAfter = init.retryAfter;
 		this.requestId = init.requestId;
 		this.unattempted = init.unattempted ?? [];
-		this.failures = init.failures ?? [];
+		this.attempts = init.attempts ?? [];
 	}
 }
 
-/** 一次失败尝试的摘要。 */
-export interface ProviderFailure {
+/** 一次失败尝试：实例、供应商、错误分类与拦截后的消息。 */
+export interface ProviderAttempt {
 	instance: string;
+	provider: PresetId;
 	code: ErrorClass;
 	status?: number;
 	message: string;
+}
+
+/** 链上没有尝试的实例；带上 provider 让失败输出不必再查配置。 */
+export interface ProviderSkip {
+	instance: string;
+	provider: PresetId;
 }
 
 /** 一次请求的目标：实例、端点、方法、参数。 */
@@ -316,12 +324,11 @@ export class HttpClient {
 		options: RequestOptions = {},
 		check?: (response: ProviderResponse) => void,
 	): Promise<ProviderResponse> {
-		const ids = chain
+		const candidates = chain
 			.map((id) => this.instances.get(id))
 			.filter((instance): instance is ResolvedInstance => instance !== undefined)
-			.filter(callableInstance)
-			.map((instance) => instance.id);
-		if (ids.length === 0) {
+			.filter(callableInstance);
+		if (candidates.length === 0) {
 			const detail = chain.length === 0 ? "链为空" : `${chain.join(", ")} 未启用或未配置`;
 			throw new ProviderError({
 				instance: chain[0] ?? "",
@@ -331,16 +338,14 @@ export class HttpClient {
 		}
 
 		const failover = this.config.failover;
-		const limit = failover.enabled ? Math.min(failover.maxAttempts, ids.length) : 1;
-		const failures: ProviderFailure[] = [];
+		const limit = failover.enabled ? Math.min(failover.maxAttempts, candidates.length) : 1;
+		const attempts: ProviderAttempt[] = [];
 		let tried = 0;
 		let lastError: ProviderError | undefined;
 
-		for (const id of ids) {
+		for (const instance of candidates) {
 			if (tried >= limit) break;
-			if (options.signal?.aborted) throw abortedRequest(id, ids.slice(tried));
-			const instance = this.instances.get(id);
-			if (!instance) continue;
+			if (options.signal?.aborted) throw abortedRequest(instance.id, skipsOf(candidates.slice(tried)), attempts);
 
 			tried += 1;
 			try {
@@ -350,31 +355,46 @@ export class HttpClient {
 				return response;
 			} catch (error) {
 				const failure = toProviderError(instance.id, error);
-				failures.push({
+				// 取消不是供应商失败：已发生的尝试照常带出，取消本身只报一次。
+				if (failure.code === "aborted" || options.signal?.aborted) {
+					throw abortedRequest(instance.id, skipsOf(candidates.slice(tried)), attempts);
+				}
+				attempts.push({
 					instance: instance.id,
+					provider: instance.preset.id,
 					code: failure.code,
 					status: failure.status,
 					message: failure.message,
 				});
 				lastError = failure;
-				if (options.signal?.aborted) throw abortedRequest(instance.id, ids.slice(tried));
 				if (!this.shouldContinue(instance, failure)) break;
 			}
 		}
 
-		const remaining = ids.slice(tried);
-		if (lastError && failures.length === 1 && remaining.length === 0) throw lastError;
+		const remaining = skipsOf(candidates.slice(tried));
+		// 只失败一个实例时沿用它的原话，但仍把这条尝试链留在错误里。
+		if (lastError && attempts.length === 1 && remaining.length === 0) {
+			throw new ProviderError({
+				instance: lastError.instance,
+				code: lastError.code,
+				status: lastError.status,
+				retryAfter: lastError.retryAfter,
+				requestId: lastError.requestId,
+				message: lastError.message,
+				attempts,
+			});
+		}
 
-		const summary = failures.map((item) => `${item.instance}: ${item.code} ${item.message}`).join("；");
+		const summary = attempts.map((item) => `${item.instance}: ${item.code} ${item.message}`).join("；");
 		throw new ProviderError({
-			instance: lastError?.instance ?? ids[0] ?? "",
+			instance: lastError?.instance ?? candidates[0]?.id ?? "",
 			code: lastError?.code ?? "invalidRequest",
 			status: lastError?.status,
 			retryAfter: lastError?.retryAfter,
 			message: aggregateMessage(remaining, summary),
 			requestId: lastError?.requestId,
 			unattempted: remaining,
-			failures,
+			attempts,
 		});
 	}
 
@@ -632,9 +652,18 @@ function invalidRequest(instance: string, message: string): ProviderError {
 	return new ProviderError({ instance, code: "invalidRequest", message });
 }
 
-/** 调用方取消时的统一错误；未尝试的实例一并带出。 */
-function abortedRequest(instance: string, remaining: string[] = []): ProviderError {
-	return new ProviderError({ instance, code: "aborted", message: "请求已取消", unattempted: remaining });
+/** 调用方取消时的统一错误；已发生的尝试与未尝试的实例一并带出，取消本身不算供应商失败。 */
+function abortedRequest(
+	instance: string,
+	remaining: ProviderSkip[] = [],
+	attempts: ProviderAttempt[] = [],
+): ProviderError {
+	return new ProviderError({ instance, code: "aborted", message: "请求已取消", unattempted: remaining, attempts });
+}
+
+/** 把链上剩下的实例映射成实例与供应商，用于失败输出。 */
+function skipsOf(instances: ResolvedInstance[]): ProviderSkip[] {
+	return instances.map((instance) => ({ instance: instance.id, provider: instance.preset.id }));
 }
 
 /** 池内凭证都已尝试时，把池大小补进最后一次失败的信息里。 */
@@ -680,8 +709,8 @@ function toTransportError(
 	return new ProviderError({ instance: instanceId, code: "network", message: `连接失败：${errorMessage(error)}` });
 }
 
-function aggregateMessage(remaining: string[], summary: string): string {
+function aggregateMessage(remaining: ProviderSkip[], summary: string): string {
 	const detail = summary || "没有尝试任何实例";
 	if (remaining.length === 0) return `实例全部失败：${detail}`;
-	return `已尝试的实例都失败：${detail}；未尝试：${remaining.join(", ")}`;
+	return `已尝试的实例都失败：${detail}；未尝试：${remaining.map((item) => item.instance).join(", ")}`;
 }

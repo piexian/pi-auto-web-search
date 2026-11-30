@@ -122,15 +122,20 @@ test("真实本地服务上搜索返回统一结果与渲染摘要", async (t) =
 	assert.match(textOf(result.content), /实例 main（anysearch）/);
 	assert.match(textOf(result.content), /https:\/\/example\.com\/pi/);
 	assert.equal(result.details.instance, "main");
+	assert.equal(result.details.providerUsed, "anysearch");
 	assert.equal(result.details.count, 2);
 	assert.equal(result.details.degraded, false);
 	assert.ok(result.details.elapsedMs >= 0);
-	const structured = result.structuredContent as { results: { url: string; instance: string }[] };
+	const structured = result.structuredContent as {
+		results: { url: string; instance: string; providerUsed: string }[];
+	};
 	assert.equal(structured.results[0]?.url, "https://example.com/pi");
 	assert.equal(structured.results[0]?.instance, "main");
+	assert.equal(structured.results[0]?.providerUsed, "anysearch");
 
 	const summary = render(tool.renderResult!(result, renderOptions(false), theme, {} as never));
 	assert.match(summary, /main/);
+	assert.match(summary, /anysearch/);
 	assert.match(summary, /2 条/);
 	assert.match(summary, /ms|s/);
 
@@ -178,6 +183,7 @@ test("链上首实例失败后换下一个并标记降级", async (t) => {
 	const result = await tool.execute("call-1", { query: "q" }, undefined, undefined, TOOL_CONTEXT);
 
 	assert.equal(result.details.instance, "b");
+	assert.equal(result.details.providerUsed, "anysearch");
 	assert.equal(result.details.degraded, true);
 	assert.match(textOf(result.content), /已降级/);
 	assert.match(render(tool.renderResult!(result, renderOptions(false), theme, {} as never)), /降级/);
@@ -198,10 +204,22 @@ test("全部实例失败时返回错误与逐项原因，不返回空结果", as
 
 	assert.equal(result.isError, true);
 	assert.equal(result.details.count, 0);
-	assert.equal(result.structuredContent, undefined);
+	assert.equal(result.details.providerUsed, "");
+	const structured = result.structuredContent as {
+		error: string;
+		attempts: { instance: string; provider: string; code: string; status?: number }[];
+		unattempted: { instance: string; provider: string }[];
+	};
+	assert.deepEqual(
+		structured.attempts.map((attempt) => `${attempt.instance}:${attempt.provider}:${attempt.code}:${attempt.status}`),
+		["a:anysearch:server:500", "b:anysearch:server:500"],
+	);
+	assert.deepEqual(structured.unattempted, []);
+	assert.match(structured.error, /实例全部失败/);
 	const text = textOf(result.content);
 	assert.match(text, /a: server/);
 	assert.match(text, /b: server/);
+	assert.match(text, /尝试链：a（anysearch）server 500 → b（anysearch）server 500/);
 	assert.match(render(tool.renderResult!(result, renderOptions(false), theme, {} as never)), /失败/);
 });
 
@@ -214,6 +232,11 @@ test("没有可用实例时提示去 /search 配置", async (t) => {
 	assert.equal(result.isError, true);
 	const text = textOf(result.content);
 	assert.match(text, /没有可调用的实例/);
+	// 没有发出请求的配置错误不编造供应商尝试链。
+	const structured = result.structuredContent as { error: string; attempts: unknown[]; unattempted: unknown[] };
+	assert.deepEqual(structured.attempts, []);
+	assert.deepEqual(structured.unattempted, []);
+	assert.match(structured.error, /没有可调用的实例/);
 	assert.match(text, /\/search/);
 });
 
@@ -241,6 +264,8 @@ test("取消后请求停止并返回取消提示", async (t) => {
 
 	assert.equal(result.isError, true);
 	assert.equal(textOf(result.content), "请求已取消");
+	const cancelled = result.structuredContent as { attempts: unknown[] };
+	assert.deepEqual(cancelled.attempts, []);
 	assert.equal(server.requests.length, 1);
 	assert.equal(await waitFor(() => closed), true);
 });
@@ -264,12 +289,51 @@ test("抓取返回 markdown 与截断标记", async (t) => {
 
 	assert.equal(result.isError, undefined);
 	assert.equal(result.details.instance, "main");
+	assert.equal(result.details.providerUsed, "anysearch");
 	assert.match(textOf(result.content), /# 标题/);
 	assert.equal(result.details.chars, "# 标题\n\n正文内容".length);
-	const structured = result.structuredContent as { format: string; truncated: boolean };
+	const structured = result.structuredContent as { format: string; truncated: boolean; providerUsed: string };
 	assert.equal(structured.format, "markdown");
 	assert.equal(structured.truncated, false);
+	assert.equal(structured.providerUsed, "anysearch");
+	assert.match(render(tool.renderResult!(result, renderOptions(true), theme, {} as never)), /anysearch/);
 	assert.match(render(tool.renderResult!(result, renderOptions(true), theme, {} as never)), /示例站/);
+});
+
+test("抓取全部失败时返回带供应商的尝试链", async (t) => {
+	const first = await startMockServer((_request, response) => sendJson(response, 500, { detail: "boom" }));
+	const second = await startMockServer((_request, response) => sendJson(response, 502, { detail: "bad gateway" }));
+	t.after(() => first.close());
+	t.after(() => second.close());
+	const { dir, runtime } = harness([anysearchInstance("a", first.base), anysearchInstance("b", second.base)], {
+		fetchChain: ["a", "b"],
+	});
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+	const tool = createFetchTool(runtime);
+	const result = await tool.execute(
+		"call-1",
+		{ url: "https://example.com/page" },
+		undefined,
+		undefined,
+		TOOL_CONTEXT,
+	);
+
+	assert.equal(result.isError, true);
+	assert.equal(result.details.chars, 0);
+	assert.equal(result.details.providerUsed, "");
+	const structured = result.structuredContent as {
+		error: string;
+		attempts: { instance: string; provider: string; code: string; status?: number }[];
+		unattempted: unknown[];
+	};
+	assert.deepEqual(
+		structured.attempts.map((attempt) => `${attempt.instance}:${attempt.provider}:${attempt.code}:${attempt.status}`),
+		["a:anysearch:server:500", "b:anysearch:server:502"],
+	);
+	assert.deepEqual(structured.unattempted, []);
+	assert.match(textOf(result.content), /尝试链：a（anysearch）server 500 → b（anysearch）server 502/);
+	assert.match(render(tool.renderResult!(result, renderOptions(false), theme, {} as never)), /失败/);
 });
 
 test("抓取 text 格式去掉 markdown 标记，未支持的格式明确报错", async (t) => {
@@ -300,6 +364,9 @@ test("抓取 text 格式去掉 markdown 标记，未支持的格式明确报错"
 	);
 	assert.equal(html.isError, true);
 	assert.match(textOf(html.content), /format html 尚未支持/);
+	const rejected = html.structuredContent as { error: string; attempts: unknown[] };
+	assert.deepEqual(rejected.attempts, []);
+	assert.match(rejected.error, /format html 尚未支持/);
 
 	const schema = await tool.execute(
 		"call-3",

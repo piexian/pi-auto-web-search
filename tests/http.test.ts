@@ -493,7 +493,7 @@ test("stopOn 里的错误类立即返回，不试下一个实例", async (t) => 
 	assert.equal(error.code, "invalidRequest");
 	assert.equal(failing.requests.length, 1);
 	assert.equal(healthy.requests.length, 0);
-	assert.deepEqual(error.unattempted, ["b"]);
+	assert.deepEqual(error.unattempted, [{ instance: "b", provider: "tavily" }]);
 });
 
 test("超时默认换供应商：在 stopOn 里则不换", async (t) => {
@@ -540,8 +540,11 @@ test("maxAttempts 限制链上尝试的实例数，错误里列出未尝试的�
 	assert.equal(a.requests.length, 1);
 	assert.equal(b.requests.length, 1);
 	assert.equal(c.requests.length, 0);
-	assert.deepEqual(error.unattempted, ["c"]);
-	assert.equal(error.failures.length, 2);
+	assert.deepEqual(error.unattempted, [{ instance: "c", provider: "tavily" }]);
+	assert.deepEqual(
+		error.attempts.map((attempt) => `${attempt.instance}:${attempt.provider}:${attempt.code}`),
+		["a:tavily:auth", "b:tavily:auth"],
+	);
 	assert.match(error.message, /未尝试：c/);
 });
 
@@ -559,7 +562,7 @@ test("failover.enabled 为 false 时只打第一个实例并列出未尝试的�
 	);
 	const error = await rejection(client.execute(["a", "b"], (target) => spec(target)));
 	assert.equal(error.code, "auth");
-	assert.deepEqual(error.unattempted, ["b"]);
+	assert.deepEqual(error.unattempted, [{ instance: "b", provider: "tavily" }]);
 	assert.equal(b.requests.length, 0);
 	assert.match(error.message, /未尝试：b/);
 });
@@ -579,7 +582,53 @@ test("实例级 failover 为 false 时失败即终止", async (t) => {
 	const error = await rejection(client.execute(["a", "b"], (target) => spec(target)));
 	assert.equal(error.code, "server");
 	assert.equal(b.requests.length, 0);
-	assert.deepEqual(error.unattempted, ["b"]);
+	assert.deepEqual(error.unattempted, [{ instance: "b", provider: "tavily" }]);
+});
+
+test("单实例失败时仍保留带供应商的 attempts", async (t) => {
+	const server = await startServer((request, response) =>
+		sendJson(response, 400, { detail: "bad request" }, { "x-request-id": "req-400" }),
+	);
+	t.after(() => server.close());
+
+	const client = new HttpClient(config([instance(server.base, { id: "only" })]), { env: ENV });
+	const error = await rejection(client.execute(["only"], (target) => spec(target)));
+
+	assert.equal(error.code, "invalidRequest");
+	assert.equal(error.status, 400);
+	assert.equal(error.requestId, "req-400");
+	assert.deepEqual(error.unattempted, []);
+	assert.deepEqual(error.attempts, [
+		{ instance: "only", provider: "tavily", code: "invalidRequest", status: 400, message: "HTTP 400: bad request" },
+	]);
+	assert.equal(server.requests.length, 1);
+});
+
+test("全部实例失败时 attempts 按尝试顺序保留各自的供应商", async (t) => {
+	const first = await startServer((request, response) => sendJson(response, 500, { detail: "boom" }));
+	const second = await startServer((request, response) => sendJson(response, 502, { detail: "bad gateway" }));
+	t.after(async () => {
+		await first.close();
+		await second.close();
+	});
+
+	const client = new HttpClient(
+		config([
+			instance(first.base, { id: "a" }),
+			{ id: "b", preset: "anysearch", mode: "sdk", baseUrl: second.base, keys: [] },
+		]),
+		{ env: ENV },
+	);
+	const error = await rejection(client.execute(["a", "b"], (target) => spec(target)));
+
+	assert.deepEqual(
+		error.attempts.map((attempt) => `${attempt.instance}:${attempt.provider}:${attempt.code}:${attempt.status}`),
+		["a:tavily:server:500", "b:anysearch:server:502"],
+	);
+	assert.deepEqual(error.unattempted, []);
+	assert.match(error.message, /实例全部失败/);
+	// 尝试链只留下定位信息与错误摘要，凭证不进入错误输出。
+	assert.doesNotMatch(JSON.stringify(error.attempts), /key-a/);
 });
 
 test("pool 模式只在插件侧用一个凭证，不建池", async (t) => {
@@ -701,7 +750,10 @@ test("首个实例失败后、下一个实例开始前取消，结果为 aborted
 	);
 	assert.equal(error.code, "aborted");
 	assert.equal(error.instance, "b");
-	assert.deepEqual(error.failures, []);
+	assert.deepEqual(
+		error.attempts.map((attempt) => `${attempt.instance}:${attempt.provider}:${attempt.code}`),
+		["a:tavily:auth"],
+	);
 	assert.equal(failing.requests.length, 1);
 	assert.equal(healthy.requests.length, 0);
 });

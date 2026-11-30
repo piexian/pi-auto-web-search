@@ -157,6 +157,12 @@ Content is fetched live by default and the cache age is not exposed as a tool pa
 
 Bodies longer than 12,000 characters are truncated with a marker.
 
+## Output
+
+Both tools return `content`, `details`, and `structuredContent`. In `structuredContent`, `instance` and `providerUsed` name the instance and provider that actually answered, and every search result carries the same two fields; `details` drives the TUI summary and shows the instance and provider; `degraded` means the chain switched instances and `notes` records why a parameter was downgraded.
+
+A failure returns `isError`: the text lists each attempt as an attempt chain with instance, provider, and error class, and `structuredContent` carries `error`, the ordered `attempts` (`instance`, `provider`, `code`, `status`, `message`), and `unattempted` (`instance`, `provider`). Configuration or parameter errors send no request, so `attempts` stays empty and no provider is invented; a cancelled request reports only a cancellation message and never appears in the attempt chain.
+
 ## Commands
 
 ```text

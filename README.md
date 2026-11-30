@@ -157,6 +157,12 @@ Firecrawl、DeepSeek、Cloudflare、AnySearch、Tencent 没有质量字段，请
 
 正文超过 12000 个字符时会截断并附加说明。
 
+## 输出
+
+两个工具都返回 `content`、`details` 与 `structuredContent`。`structuredContent` 里的 `instance` 与 `providerUsed` 是实际响应的实例与供应商，搜索的每条结果同样带这两个字段；`details` 供 TUI 摘要使用，显示实例与供应商；`degraded` 表示链上换过实例，`notes` 记录参数降级的原因。
+
+失败时返回 `isError`：文本以“尝试链”列出每次尝试的实例、供应商与错误分类，`structuredContent` 给出 `error`、按顺序排列的 `attempts`（`instance`、`provider`、`code`、`status`、`message`）与未尝试的 `unattempted`（`instance`、`provider`）。配置或参数错误没有发出请求，`attempts` 为空且不编造供应商；请求取消只报“请求已取消”，不计入尝试链。
+
 ## 命令
 
 ```text
