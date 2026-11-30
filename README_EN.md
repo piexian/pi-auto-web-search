@@ -29,7 +29,7 @@ A search extension for the pi coding agent. It registers `web-search`, `web-fetc
 | DeepSeek | `deepseek` | Yes | Yes | Search, Fetch |
 | xAI | `xai` | Yes | No | Responses API `web_search` |
 
-`web-fetch` supports `markdown` and `text`. xAI currently enables `web_search` only; `x_search` is not enabled.
+`web-fetch` supports `markdown` and `text`. xAI uses Responses API `web_search`, and `deep` also enables `x_search`.
 
 ## Installation
 
@@ -98,6 +98,17 @@ Use `sdk`, `pool`, or `proxy` for `mode`. `pool` and `proxy` require `baseUrl`. 
 | `freshness` | `day`, `week`, `month`, `year` |
 | `contents` | `none`, `summary`, `markdown` |
 | `answer` | Request a provider-generated answer |
+| `quality` | `basic`, `advanced`, or `deep`, default `basic`; each provider maps it to its own field |
+
+Quality mapping:
+
+| `quality` | Exa `type` | Tavily `search_depth` | Tencent `Mode` | xAI `reasoning.effort` | xAI tools |
+| --- | --- | --- | --- | --- | --- |
+| `basic` | `lite` | `basic` | `0` | `low` | `web_search` |
+| `advanced` | `auto` | `advanced` | `2` | `medium` | `web_search` |
+| `deep` | `deep` | `advanced` | `1` | `high` | `web_search`, `x_search` |
+
+Firecrawl, DeepSeek, Cloudflare, and AnySearch have no quality field: the parameter is omitted from the request, and `advanced` or `deep` is reported as a downgrade in `notes`. Exa `lite` rejects `contents=summary`, so `type` is omitted and `auto` is used, with the downgrade noted as well.
 
 ### `web-fetch`
 

@@ -156,3 +156,26 @@ test("fetch 的 404 按请求错误带出上游结论", async (t) => {
 	assert.equal(error.status, 404);
 	assert.match(error.message, /Page could not be retrieved/);
 });
+
+test("quality 没有对应字段，advanced 与 deep 照常请求并在 notes 说明", async (t) => {
+	const cases = [
+		{ quality: "basic" as const, note: undefined },
+		{ quality: "advanced" as const, note: /deepseek 没有质量参数，quality=advanced 已按默认深度请求/ },
+		{ quality: "deep" as const, note: /deepseek 没有质量参数，quality=deep 已按默认深度请求/ },
+	];
+	for (const item of cases) {
+		const server = await startMockServer((_request, response) => sendJson(response, 200, SEARCH_RESPONSE));
+		t.after(() => server.close());
+
+		const response = await service(config([deepseek(server.base)])).search({
+			query: "node 26",
+			limit: 1,
+			quality: item.quality,
+		});
+		assert.equal(server.requests.length, 1, item.quality);
+		assert.equal((server.requests[0]?.json as Record<string, unknown>).query, "node 26", item.quality);
+		if (item.note) assert.match(response.notes.join("；"), item.note, item.quality);
+		else assert.deepEqual(response.notes, [], item.quality);
+		assert.equal(response.results.length, 1, item.quality);
+	}
+});

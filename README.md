@@ -29,7 +29,7 @@ pi 编码代理的搜索扩展，注册 `web-search`、`web-fetch` 和 `/search`
 | DeepSeek | `deepseek` | 支持 | 支持 | Search、Fetch |
 | xAI | `xai` | 支持 | 不支持 | Responses API 的 `web_search` |
 
-`web-fetch` 支持 `markdown` 和 `text`。xAI 当前只启用 `web_search`，没有启用 `x_search`。
+`web-fetch` 支持 `markdown` 和 `text`。xAI 使用 Responses API 的 `web_search`，`deep` 档位同时启用 `x_search`。
 
 ## 安装
 
@@ -98,6 +98,17 @@ pi -e .
 | `freshness` | `day`、`week`、`month`、`year` |
 | `contents` | `none`、`summary`、`markdown` |
 | `answer` | 请求供应商整理答案 |
+| `quality` | `basic`、`advanced`、`deep`，默认 `basic`；各供应商按自身字段映射 |
+
+质量档位映射：
+
+| `quality` | Exa `type` | Tavily `search_depth` | Tencent `Mode` | xAI `reasoning.effort` | xAI 工具 |
+| --- | --- | --- | --- | --- | --- |
+| `basic` | `lite` | `basic` | `0` | `low` | `web_search` |
+| `advanced` | `auto` | `advanced` | `2` | `medium` | `web_search` |
+| `deep` | `deep` | `advanced` | `1` | `high` | `web_search`、`x_search` |
+
+Firecrawl、DeepSeek、Cloudflare、AnySearch 没有质量字段，请求不带该参数；`advanced` 与 `deep` 会在 `notes` 里说明降级。Exa 的 `lite` 不接受 `contents=summary`，此时省掉 `type` 并按 `auto` 请求，同样写入 `notes`。
 
 ### `web-fetch`
 

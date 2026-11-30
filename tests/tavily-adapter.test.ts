@@ -68,6 +68,7 @@ test("搜索请求构造与结果映射", async (t) => {
 	assert.deepEqual(request.json, {
 		query: "node 26",
 		max_results: 5,
+		search_depth: "basic",
 		include_answer: true,
 		include_raw_content: false,
 		include_domains: ["example.com"],
@@ -178,4 +179,25 @@ test("401 保留状态码与 x-tavily-request-id", async (t) => {
 	assert.equal(error.code, "auth");
 	assert.equal(error.status, 401);
 	assert.equal(error.requestId, "tavily-req-9");
+});
+
+test("quality 映射 search_depth，deep 降级为 advanced 并写 notes", async (t) => {
+	const cases = [
+		{ quality: "basic" as const, depth: "basic", note: undefined },
+		{ quality: "advanced" as const, depth: "advanced", note: undefined },
+		{ quality: "deep" as const, depth: "advanced", note: /tavily 没有 deep 档位，已按 advanced 请求/ },
+	];
+	for (const item of cases) {
+		const server = await startMockServer((_request, response) => sendJson(response, 200, SEARCH_RESPONSE));
+		t.after(() => server.close());
+
+		const response = await service(config([tavily(server.base)])).search({
+			query: "node 26",
+			limit: 1,
+			quality: item.quality,
+		});
+		assert.equal((server.requests[0]?.json as Record<string, unknown>).search_depth, item.depth, item.quality);
+		if (item.note) assert.match(response.notes.join("；"), item.note, item.quality);
+		else assert.deepEqual(response.notes, [], item.quality);
+	}
 });

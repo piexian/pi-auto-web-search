@@ -1,9 +1,31 @@
 import type { ResolvedInstance } from "../config.ts";
 import type { ProviderResponse, RequestSpec } from "../http.ts";
-import type { ExtractOutput, SearchAdapter, SearchHit, SearchOutput, SearchParams } from "./types.ts";
+import type {
+	ExtractOutput,
+	SearchAdapter,
+	SearchHit,
+	SearchOutput,
+	SearchParams,
+	SearchQuality,
+} from "./types.ts";
 import { asArray, asNumber, asRecord, asString, businessFailure, rejectUnsupported } from "./util.ts";
 
 const MAX_RESULTS = 100;
+
+/** 质量档位映射到 Exa 的搜索类型。 */
+const QUALITY_TYPES: Record<SearchQuality, "lite" | "auto" | "deep"> = {
+	basic: "lite",
+	advanced: "auto",
+	deep: "deep",
+};
+
+/** lite 只接受官方列出的参数，contents=summary 与它冲突时省掉 type，按 auto 请求。 */
+function qualityType(params: SearchParams): { type?: "lite" | "auto" | "deep"; note?: string } {
+	if (params.quality === "basic" && params.contents === "summary") {
+		return { note: "exa 的 lite 不支持 contents=summary，quality=basic 已按 auto 请求" };
+	}
+	return { type: QUALITY_TYPES[params.quality] };
+}
 
 /** 官方 startPublishedDate 的精度是天，按 freshness 回溯固定天数。 */
 const FRESHNESS_DAYS = { day: 1, week: 7, month: 30, year: 365 } as const;
@@ -63,6 +85,8 @@ export const exaAdapter: SearchAdapter = {
 			query: params.query,
 			numResults: Math.min(params.limit, MAX_RESULTS),
 		};
+		const type = qualityType(params).type;
+		if (type) body.type = type;
 		if (params.domains?.length) body.includeDomains = params.domains;
 		if (params.excludeDomains?.length) body.excludeDomains = params.excludeDomains;
 		const after = publishedAfter(params, Date.now());
@@ -84,7 +108,8 @@ export const exaAdapter: SearchAdapter = {
 		const hits = asArray(data.results)
 			.map((item) => hitOf(item, params))
 			.filter((hit): hit is SearchHit => hit !== undefined);
-		return { hits, rateLimit: response.rateLimit };
+		const note = qualityType(params).note;
+		return { hits, notes: note === undefined ? [] : [note], rateLimit: response.rateLimit };
 	},
 
 	buildExtract(instance: ResolvedInstance, url: string): RequestSpec {

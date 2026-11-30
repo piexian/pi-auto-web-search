@@ -1,6 +1,7 @@
 import type { ErrorClass, ResolvedInstance } from "../config.ts";
 import { ProviderError, type ProviderResponse } from "../http.ts";
 import type { PresetId } from "../presets.ts";
+import type { SearchQuality } from "./types.ts";
 
 export function asRecord(value: unknown): Record<string, unknown> | undefined {
 	return typeof value === "object" && value !== null && !Array.isArray(value)
@@ -47,4 +48,15 @@ export function rejectUnsupported(
 		code: "invalidRequest",
 		message: `${preset} 不支持 ${unsupported.join("、")}`,
 	});
+}
+
+/** 供应商接口没有质量字段时的降级说明；basic 已是默认深度，不必说明。 */
+export function qualityGapNote(preset: PresetId, quality: SearchQuality): string | undefined {
+	if (quality === "basic") return undefined;
+	return `${preset} 没有质量参数，quality=${quality} 已按默认深度请求`;
+}
+
+/** 供应商有质量字段但兑现不了该档位时的降级说明。 */
+export function qualityDowngradeNote(preset: PresetId, quality: SearchQuality, actual: string): string {
+	return `${preset} 没有 ${quality} 档位，已按 ${actual} 请求`;
 }

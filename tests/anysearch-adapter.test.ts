@@ -187,3 +187,26 @@ test("默认链跳过不支持参数的实例并记录原因", async (t) => {
 	assert.match(response.notes[0] ?? "", /anysearch/);
 	assert.match(response.notes[0] ?? "", /domains/);
 });
+
+test("quality 没有对应字段，advanced 与 deep 照常请求并在 notes 说明", async (t) => {
+	const cases = [
+		{ quality: "basic" as const, note: undefined },
+		{ quality: "advanced" as const, note: /anysearch 没有质量参数，quality=advanced 已按默认深度请求/ },
+		{ quality: "deep" as const, note: /anysearch 没有质量参数，quality=deep 已按默认深度请求/ },
+	];
+	for (const item of cases) {
+		const server = await startMockServer((_request, response) => sendJson(response, 200, SEARCH_ENVELOPE));
+		t.after(() => server.close());
+
+		const response = await service(config([anysearch(server.base)])).search({
+			query: "node 26",
+			limit: 1,
+			quality: item.quality,
+		});
+		assert.equal(server.requests.length, 1, item.quality);
+		assert.equal((server.requests[0]?.json as Record<string, unknown>).query, "node 26", item.quality);
+		if (item.note) assert.match(response.notes.join("；"), item.note, item.quality);
+		else assert.deepEqual(response.notes, [], item.quality);
+		assert.equal(response.results.length, 1, item.quality);
+	}
+});

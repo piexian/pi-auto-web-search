@@ -6,10 +6,16 @@ export type Freshness = "day" | "week" | "month" | "year";
 
 export type ContentsMode = "none" | "summary" | "markdown";
 
-/** 与供应商无关的搜索参数；limit 已由 search-service 规范化。 */
+/** 统一质量档位；各适配器映射到供应商自己的深度字段。 */
+export type SearchQuality = "basic" | "advanced" | "deep";
+
+export const SEARCH_QUALITIES: readonly SearchQuality[] = ["basic", "advanced", "deep"];
+
+/** 与供应商无关的搜索参数；limit 与 quality 已由 search-service 规范化。 */
 export interface SearchParams {
 	query: string;
 	limit: number;
+	quality: SearchQuality;
 	domains?: string[];
 	excludeDomains?: string[];
 	freshness?: Freshness;

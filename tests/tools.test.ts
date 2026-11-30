@@ -389,3 +389,26 @@ test("/search 命令列状态、测试连接与用法提示", async (t) => {
 	assert.equal(notices.at(-1)?.type, "warning");
 	assert.match(notices.at(-1)?.message ?? "", /用法：\/search/);
 });
+
+test("quality 进入请求，降级说明出现在文本与 structuredContent.notes", async (t) => {
+	const server = await startMockServer((_request, response) =>
+		sendJson(response, 200, searchBody([{ title: "Pi 文档", url: "https://example.com/pi" }])),
+	);
+	t.after(() => server.close());
+	const { dir, runtime } = harness([anysearchInstance("main", server.base)]);
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+	const tool = createSearchTool(runtime);
+	const result = await tool.execute(
+		"call-1",
+		{ query: "pi 扩展", quality: "deep" },
+		undefined,
+		undefined,
+		TOOL_CONTEXT,
+	);
+
+	assert.equal(result.isError, undefined);
+	assert.match(textOf(result.content), /备注：anysearch 没有质量参数，quality=deep/);
+	const structured = result.structuredContent as { notes: string[] };
+	assert.match(structured.notes.join("；"), /anysearch 没有质量参数，quality=deep/);
+});

@@ -3,15 +3,27 @@ import { ProviderError, type HttpClient, type RateLimitInfo } from "./http.ts";
 import type { KeyState } from "./key-pool.ts";
 import type { PresetId } from "./presets.ts";
 import { ADAPTERS } from "./adapters/index.ts";
-import type { ContentsMode, Freshness, SearchAdapter, SearchHit, SearchParams, SearchResult } from "./adapters/types.ts";
+import { SEARCH_QUALITIES } from "./adapters/types.ts";
+import type {
+	ContentsMode,
+	Freshness,
+	SearchAdapter,
+	SearchHit,
+	SearchParams,
+	SearchQuality,
+	SearchResult,
+} from "./adapters/types.ts";
 
 export const MAX_LIMIT = 20;
 
 const DEFAULT_LIMIT = 10;
 
+const DEFAULT_QUALITY: SearchQuality = "basic";
+
 export interface SearchRequest {
 	query: string;
 	limit?: number;
+	quality?: SearchQuality;
 	domains?: string[];
 	excludeDomains?: string[];
 	freshness?: Freshness;
@@ -97,7 +109,12 @@ function normalizeParams(
 	const capped = Math.min(limit, config.limits.maxResults);
 	const notes = capped < limit ? [`limit 已按 limits.maxResults 从 ${limit} 裁剪到 ${capped}`] : [];
 
-	const params: SearchParams = { query, limit: capped };
+	const quality = request.quality ?? DEFAULT_QUALITY;
+	if (!SEARCH_QUALITIES.includes(quality)) {
+		throw requestError(`quality 必须是 ${SEARCH_QUALITIES.join("、")}`);
+	}
+
+	const params: SearchParams = { query, limit: capped, quality };
 	const domains = domainList(request.domains, "domains");
 	const excludeDomains = domainList(request.excludeDomains, "excludeDomains");
 	if (domains) params.domains = domains;

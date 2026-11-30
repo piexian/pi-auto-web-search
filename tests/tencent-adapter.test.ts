@@ -127,7 +127,7 @@ test("搜索请求带 TC3 签名与 X-TC 头，Pages 映射并带回嵌套 Reque
 	assert.equal(request.headers["x-tc-token"], "token-env");
 	assert.equal(request.headers["content-type"], "application/json");
 	assert.equal(request.headers.host, new URL(server.base).host);
-	assert.deepEqual(request.json, { Query: "元宝搜索", Cnt: 10 });
+	assert.deepEqual(request.json, { Query: "元宝搜索", Cnt: 10, Mode: 0 });
 
 	const authorization = request.headers.authorization ?? "";
 	assert.equal(
@@ -165,6 +165,7 @@ test("limit 越过 10 条按 20 条档位请求，域名、时效与摘要开关
 	assert.deepEqual(server.requests[0]?.json, {
 		Query: "第一",
 		Cnt: 20,
+		Mode: 0,
 		Site: "example.com",
 		Freshness: "m1",
 		Switch: "open_summary",
@@ -174,14 +175,15 @@ test("limit 越过 10 条按 20 条档位请求，域名、时效与摘要开关
 	assert.deepEqual(server.requests[1]?.json, {
 		Query: "第二",
 		Cnt: 20,
+		Mode: 0,
 		Site: "exclude:a.com|b.com",
 		Freshness: "d1",
 	});
 
 	await search.search({ query: "第三", limit: 10, freshness: "year", contents: "none" });
-	assert.deepEqual(server.requests[2]?.json, { Query: "第三", Cnt: 10, Freshness: "y1" });
+	assert.deepEqual(server.requests[2]?.json, { Query: "第三", Cnt: 10, Freshness: "y1", Mode: 0 });
 	await search.search({ query: "第四", limit: 10, freshness: "week" });
-	assert.deepEqual(server.requests[3]?.json, { Query: "第四", Cnt: 10, Freshness: "d7" });
+	assert.deepEqual(server.requests[3]?.json, { Query: "第四", Cnt: 10, Freshness: "d7", Mode: 0 });
 });
 
 test("业务错误按码分类并保留 RequestId", async (t) => {
@@ -329,5 +331,20 @@ test("签名头固定时间下可复现，token 不参与签名", async () => {
 			secretKey: input.secretKey,
 		}),
 	);
+});
+
+test("quality 映射 Mode，Cnt 档位不受影响", async (t) => {
+	const cases = [
+		{ quality: "basic" as const, mode: 0 },
+		{ quality: "advanced" as const, mode: 2 },
+		{ quality: "deep" as const, mode: 1 },
+	];
+	for (const item of cases) {
+		const server = await startMockServer((_request, response) => sendJson(response, 200, SEARCH_RESPONSE));
+		t.after(() => server.close());
+
+		await service(config([tencent(server.base)])).search({ query: "元宝搜索", limit: 3, quality: item.quality });
+		assert.deepEqual(server.requests[0]?.json, { Query: "元宝搜索", Cnt: 10, Mode: item.mode }, item.quality);
+	}
 });
 

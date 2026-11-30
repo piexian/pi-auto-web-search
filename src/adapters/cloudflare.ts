@@ -1,7 +1,7 @@
 import type { ResolvedInstance } from "../config.ts";
 import type { ProviderResponse, RequestSpec } from "../http.ts";
 import type { ExtractOutput, SearchAdapter, SearchHit, SearchOutput, SearchParams } from "./types.ts";
-import { asArray, asRecord, asString, businessFailure, rejectUnsupported } from "./util.ts";
+import { asArray, asRecord, asString, businessFailure, qualityGapNote, rejectUnsupported } from "./util.ts";
 
 const MAX_RESULTS = 10;
 
@@ -69,12 +69,13 @@ export const cloudflareAdapter: SearchAdapter = {
 		}
 	},
 
-	mapSearch(response: ProviderResponse): SearchOutput {
+	mapSearch(response: ProviderResponse, params: SearchParams): SearchOutput {
 		const result = asRecord(resultOf(response)) ?? {};
 		const hits = asArray(result.items)
 			.map((item) => hitOf(item))
 			.filter((hit): hit is SearchHit => hit !== undefined);
-		return { hits, rateLimit: response.rateLimit };
+		const gap = qualityGapNote("cloudflare", params.quality);
+		return { hits, notes: gap === undefined ? [] : [gap], rateLimit: response.rateLimit };
 	},
 
 	buildExtract(instance: ResolvedInstance, url: string): RequestSpec {

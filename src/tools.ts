@@ -93,6 +93,9 @@ const searchParameters = Type.Object({
 	instance: Type.Optional(Type.String({ description: "指定实例 id，跳过默认链" })),
 	chain: Type.Optional(Type.Array(Type.String(), { description: "临时覆盖实例顺序" })),
 	limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 20, description: "结果条数，默认 10，上限 20" })),
+	quality: Type.Optional(
+		stringEnum(["basic", "advanced", "deep"] as const, "搜索质量档位，默认 basic，各供应商按自身能力映射"),
+	),
 	domains: Type.Optional(Type.Array(Type.String(), { description: "只保留这些域名" })),
 	excludeDomains: Type.Optional(Type.Array(Type.String(), { description: "排除这些域名" })),
 	freshness: Type.Optional(stringEnum(["day", "week", "month", "year"] as const, "结果时间范围")),
@@ -320,6 +323,7 @@ export function createSearchTool(runtime: SearchRuntime): ToolDefinition<typeof 
 				const response = await service.search({
 					query: params.query,
 					limit: params.limit,
+					quality: params.quality,
 					domains: params.domains,
 					excludeDomains: params.excludeDomains,
 					freshness: params.freshness,

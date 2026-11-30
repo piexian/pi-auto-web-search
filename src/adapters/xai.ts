@@ -1,6 +1,13 @@
 import type { ResolvedInstance } from "../config.ts";
 import { ProviderError, type ProviderResponse, type RequestSpec } from "../http.ts";
-import type { ExtractOutput, SearchAdapter, SearchHit, SearchOutput, SearchParams } from "./types.ts";
+import type {
+	ExtractOutput,
+	SearchAdapter,
+	SearchHit,
+	SearchOutput,
+	SearchParams,
+	SearchQuality,
+} from "./types.ts";
 import { asArray, asRecord, asString, businessFailure, rejectUnsupported } from "./util.ts";
 
 /** Responses API 必须带模型名；官方示例用 grok-4.7，实例可用 model 覆盖。 */
@@ -8,6 +15,13 @@ const DEFAULT_MODEL = "grok-4.7";
 
 /** web_search 工具单次最多接受 5 个域名。 */
 const MAX_DOMAINS = 5;
+
+/** 质量档位决定思考强度，deep 同时搜索 X。 */
+const QUALITY_ROUTING: Record<SearchQuality, { effort: string; xSearch: boolean }> = {
+	basic: { effort: "low", xSearch: false },
+	advanced: { effort: "medium", xSearch: false },
+	deep: { effort: "high", xSearch: true },
+};
 
 const NO_FETCH = "xai 没有独立抓取接口";
 
@@ -34,6 +48,13 @@ function toolOf(instance: ResolvedInstance, params: SearchParams): Record<string
 	if (domains?.length) tool.filters = { allowed_domains: domains };
 	else if (excluded?.length) tool.filters = { excluded_domains: excluded };
 	return tool;
+}
+
+/** deep 档位在 web_search 之外再加 x_search；域名过滤只作用于 web_search。 */
+function toolsOf(instance: ResolvedInstance, params: SearchParams): Record<string, unknown>[] {
+	const tools: Record<string, unknown>[] = [toolOf(instance, params)];
+	if (QUALITY_ROUTING[params.quality].xSearch) tools.push({ type: "x_search" });
+	return tools;
 }
 
 /** 正文在 output 的 output_text 里，来源在 annotations 与 citations 里。 */
@@ -88,7 +109,8 @@ export const xaiAdapter: SearchAdapter = {
 		const body: Record<string, unknown> = {
 			model: instance.model ?? DEFAULT_MODEL,
 			input: [{ role: "user", content: params.query }],
-			tools: [toolOf(instance, params)],
+			tools: toolsOf(instance, params),
+			reasoning: { effort: QUALITY_ROUTING[params.quality].effort },
 		};
 		return { instance, path: "responses", method: "POST", body };
 	},

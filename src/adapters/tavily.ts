@@ -1,9 +1,21 @@
 import type { ResolvedInstance } from "../config.ts";
 import type { ProviderResponse, RequestSpec } from "../http.ts";
-import type { ExtractOutput, SearchAdapter, SearchHit, SearchOutput, SearchParams } from "./types.ts";
-import { asArray, asNumber, asRecord, asString, businessFailure } from "./util.ts";
+import type {
+	ExtractOutput,
+	SearchAdapter,
+	SearchHit,
+	SearchOutput,
+	SearchParams,
+	SearchQuality,
+} from "./types.ts";
+import { asArray, asNumber, asRecord, asString, businessFailure, qualityDowngradeNote } from "./util.ts";
 
 const MAX_RESULTS = 20;
+
+/** Tavily 只有 basic 与 advanced 两档，deep 按 advanced 请求并在 notes 说明。 */
+function depthOf(quality: SearchQuality): "basic" | "advanced" {
+	return quality === "basic" ? "basic" : "advanced";
+}
 
 function hitOf(value: unknown, params: SearchParams): SearchHit | undefined {
 	const item = asRecord(value);
@@ -44,6 +56,7 @@ export const tavilyAdapter: SearchAdapter = {
 			max_results: Math.min(params.limit, MAX_RESULTS),
 			include_answer: params.answer === true,
 			include_raw_content: params.contents === "markdown",
+			search_depth: depthOf(params.quality),
 		};
 		if (params.domains?.length) body.include_domains = params.domains;
 		if (params.excludeDomains?.length) body.exclude_domains = params.excludeDomains;
@@ -64,7 +77,8 @@ export const tavilyAdapter: SearchAdapter = {
 			.map((item) => hitOf(item, params))
 			.filter((hit): hit is SearchHit => hit !== undefined);
 		const answer = asString(data.answer);
-		return { hits, answer, rateLimit: response.rateLimit };
+		const notes = params.quality === "deep" ? [qualityDowngradeNote("tavily", "deep", "advanced")] : [];
+		return { hits, answer, notes, rateLimit: response.rateLimit };
 	},
 
 	buildExtract(instance: ResolvedInstance, url: string): RequestSpec {

@@ -68,6 +68,7 @@ test("搜索请求构造与结果映射", async (t) => {
 	assert.deepEqual(rest, {
 		query: "node 26",
 		numResults: 5,
+		type: "lite",
 		includeDomains: ["example.com"],
 		excludeDomains: ["spam.example"],
 		contents: { text: true },
@@ -172,4 +173,32 @@ test("contents 的 statuses 报错按抓取失败处理", async (t) => {
 	assert.equal(error.code, "network");
 	assert.equal(error.status, 200);
 	assert.match(error.message, /CRAWL_NOT_FOUND/);
+});
+
+test("quality 映射 type，与 contents=summary 冲突时按 auto 请求并写 notes", async (t) => {
+	const cases = [
+		{ quality: "basic" as const, contents: "none" as const, type: "lite" },
+		{ quality: "advanced" as const, contents: "none" as const, type: "auto" },
+		{ quality: "deep" as const, contents: "none" as const, type: "deep" },
+		{ quality: "basic" as const, contents: "summary" as const, type: undefined },
+	];
+	for (const item of cases) {
+		const server = await startMockServer((_request, response) => sendJson(response, 200, SEARCH_RESPONSE));
+		t.after(() => server.close());
+
+		const response = await service(config([exa(server.base)])).search({
+			query: "node 26",
+			limit: 1,
+			quality: item.quality,
+			contents: item.contents,
+		});
+		const label = `${item.quality}/${item.contents}`;
+		assert.equal((server.requests[0]?.json as Record<string, unknown>).type, item.type, label);
+		if (item.type === undefined) {
+			assert.match(response.notes.join("；"), /lite 不支持 contents=summary，quality=basic 已按 auto 请求/, label);
+		} else {
+			assert.deepEqual(response.notes, [], label);
+		}
+		assert.equal(response.results.length, 1, label);
+	}
 });

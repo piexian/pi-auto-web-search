@@ -1,7 +1,7 @@
 import type { ResolvedInstance } from "../config.ts";
 import type { ProviderResponse, RequestSpec } from "../http.ts";
 import type { ExtractOutput, SearchAdapter, SearchHit, SearchOutput, SearchParams } from "./types.ts";
-import { asArray, asNumber, asRecord, asString, businessFailure, rejectUnsupported } from "./util.ts";
+import { asArray, asNumber, asRecord, asString, businessFailure, qualityGapNote, rejectUnsupported } from "./util.ts";
 
 const MAX_RESULTS = 50;
 
@@ -69,7 +69,8 @@ export const deepseekAdapter: SearchAdapter = {
 		const hits = asArray(data.results)
 			.map((item) => hitOf(item, params))
 			.filter((hit): hit is SearchHit => hit !== undefined);
-		return { hits, rateLimit: response.rateLimit };
+		const gap = qualityGapNote("deepseek", params.quality);
+		return { hits, notes: gap === undefined ? [] : [gap], rateLimit: response.rateLimit };
 	},
 
 	buildExtract(instance: ResolvedInstance, url: string): RequestSpec {

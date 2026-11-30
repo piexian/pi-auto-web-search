@@ -66,6 +66,7 @@ test("搜索请求构造与答案、来源映射", async (t) => {
 		model: "grok-4.7",
 		input: [{ role: "user", content: "What is xAI?" }],
 		tools: [{ type: "web_search" }],
+		reasoning: { effort: "low" },
 	});
 
 	assert.equal(response.answer, "xAI is an AI company.[[1]](https://x.ai/company)");
@@ -94,6 +95,7 @@ test("域名过滤放进 web_search 工具，模型可用实例配置覆盖", as
 		model: "grok-4-fast",
 		input: [{ role: "user", content: "node 26" }],
 		tools: [{ type: "web_search", filters: { allowed_domains: ["example.com", "example.org"] } }],
+		reasoning: { effort: "low" },
 	});
 });
 
@@ -154,4 +156,45 @@ test("抓取链上跳过 xai，显式指定时报不支持抓取", async (t) => 
 	assert.match(skipped.message, /已跳过 xai/);
 	assert.match(skipped.message, /抓取/);
 	assert.equal(server.requests.length, 0);
+});
+
+test("quality 三档决定 tools 与 reasoning", async (t) => {
+	const cases = [
+		{ quality: "basic" as const, tools: [{ type: "web_search" }], effort: "low" },
+		{ quality: "advanced" as const, tools: [{ type: "web_search" }], effort: "medium" },
+		{ quality: "deep" as const, tools: [{ type: "web_search" }, { type: "x_search" }], effort: "high" },
+	];
+	for (const item of cases) {
+		const server = await startMockServer((_request, response) => sendJson(response, 200, RESPONSE_BODY));
+		t.after(() => server.close());
+
+		await service(config([xai(server.base)])).search({ query: "node 26", limit: 1, quality: item.quality });
+		const body = server.requests[0]?.json as Record<string, unknown>;
+		assert.deepEqual(body.tools, item.tools, item.quality);
+		assert.deepEqual(body.reasoning, { effort: item.effort }, item.quality);
+	}
+});
+
+test("reasoning、web_search_call 与 custom_tool_call 不进入答案，引用按 URL 去重", async (t) => {
+	const server = await startMockServer((_request, response) => sendJson(response, 200, {
+		output: [
+			{ type: "reasoning", summary: [{ type: "summary_text", text: "内部推理" }] },
+			{ type: "web_search_call", id: "call-1", status: "completed", action: { type: "search", query: "内部查询" } },
+			{ type: "custom_tool_call", id: "call-2", name: "x_search", input: "内部工具入参" },
+			{
+				type: "message",
+				role: "assistant",
+				content: [
+					{ type: "output_text", text: "最终答案。", annotations: [{ type: "url_citation", url: "https://x.ai/post" }] },
+				],
+			},
+		],
+		citations: ["https://x.ai/post", "https://example.com/report", "https://x.ai/post"],
+	}));
+	t.after(() => server.close());
+
+	const response = await service(config([xai(server.base)])).search({ query: "node 26", quality: "deep" });
+	assert.equal(response.answer, "最终答案。");
+	assert.doesNotMatch(response.answer ?? "", /内部推理|内部工具入参|内部查询/);
+	assert.deepEqual(response.results.map((item) => item.url), ["https://x.ai/post", "https://example.com/report"]);
 });
