@@ -29,7 +29,7 @@ pi 编码代理的搜索扩展，注册 `web-search`、`web-fetch` 和 `/search`
 | DeepSeek | `deepseek` | 支持 | 支持 | Search、Fetch |
 | xAI | `xai` | 支持 | 不支持 | Responses API 的 `web_search` |
 
-`web-fetch` 支持 `markdown` 和 `text`。xAI 使用 Responses API 的 `web_search`，`deep` 档位同时启用 `x_search`。
+`web-fetch` 支持 `markdown` 和 `text`。xAI 使用 Responses API 的 `web_search`，实例设置 `xSearch: true` 时固定追加 `x_search`，与 `quality` 无关。
 
 ## 安装
 
@@ -81,7 +81,7 @@ pi -e .
 
 腾讯云的 `keys` 必须是 `SecretId:SecretKey`；临时凭证可使用 `token`。凭证缺失时实例会标记为未配置。
 
-`mode` 可选 `sdk`、`pool`、`proxy`。`pool` 和 `proxy` 需要配置 `baseUrl`。可以用 `defaultChain` 和 `fetchChain` 指定链顺序，也可以设置 `limits`、`failover`、`priority`、`concurrency`、`cooldownSeconds` 和 `enabled`。
+`mode` 可选 `sdk`、`pool`、`proxy`。`pool` 和 `proxy` 需要配置 `baseUrl`。可以用 `defaultChain` 和 `fetchChain` 指定链顺序，也可以设置 `limits`、`failover`、`priority`、`concurrency`、`cooldownSeconds` 和 `enabled`。xAI 实例可用 `xSearch: true` 固定启用 `x_search`，默认 `false`。
 
 ## 工具参数
 
@@ -102,11 +102,11 @@ pi -e .
 
 质量档位映射：
 
-| `quality` | Exa `type` | Tavily `search_depth` | Tencent `Mode` | xAI `reasoning.effort` | xAI 工具 |
-| --- | --- | --- | --- | --- | --- |
-| `basic` | `lite` | `basic` | `0` | `low` | `web_search` |
-| `advanced` | `auto` | `advanced` | `2` | `medium` | `web_search` |
-| `deep` | `deep` | `advanced` | `1` | `high` | `web_search`、`x_search` |
+| `quality` | Exa `type` | Tavily `search_depth` | Tencent `Mode` | xAI `reasoning.effort` |
+| --- | --- | --- | --- | --- |
+| `basic` | `lite` | `basic` | `0` | `low` |
+| `advanced` | `auto` | `advanced` | `2` | `medium` |
+| `deep` | `deep` | `advanced` | `1` | `high` |
 
 Firecrawl、DeepSeek、Cloudflare、AnySearch 没有质量字段，请求不带该参数；`advanced` 与 `deep` 会在 `notes` 里说明降级。Exa 的 `lite` 不接受 `contents=summary`，此时省掉 `type` 并按 `auto` 请求，同样写入 `notes`。
 

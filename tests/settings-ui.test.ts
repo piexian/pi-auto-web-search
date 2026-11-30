@@ -22,6 +22,8 @@ interface FakeUi {
 	notices: { message: string; type?: string }[];
 	/** 输入框标题与默认值，用来确认占位符。 */
 	prompts: string[];
+	/** 每次 select 提供的候选，用来确认字段是否出现。 */
+	menus: string[][];
 	remaining(): number;
 }
 
@@ -37,6 +39,7 @@ function fakeContext(script: Step[], mode = "tui", hasUI = true): FakeUi {
 	const calls: string[] = [];
 	const notices: { message: string; type?: string }[] = [];
 	const prompts: string[] = [];
+	const menus: string[][] = [];
 	const take = (kind: Step["kind"], title: string): Step => {
 		calls.push(`${kind}:${title}`);
 		const step = queue.shift();
@@ -48,7 +51,10 @@ function fakeContext(script: Step[], mode = "tui", hasUI = true): FakeUi {
 		mode,
 		hasUI,
 		ui: {
-			select: async (title: string) => (take("select", title) as { value: string | undefined }).value,
+			select: async (title: string, choices?: readonly string[]) => {
+				menus.push([...(choices ?? [])]);
+				return (take("select", title) as { value: string | undefined }).value;
+			},
 			input: async (title: string, defaultValue?: string) => {
 				prompts.push(`${title}|${defaultValue ?? ""}`);
 				return (take("input", title) as { value: string | undefined }).value;
@@ -57,7 +63,7 @@ function fakeContext(script: Step[], mode = "tui", hasUI = true): FakeUi {
 			notify: (message: string, type?: string) => notices.push({ message, type }),
 		},
 	} as unknown as ExtensionCommandContext;
-	return { ctx, calls, notices, prompts, remaining: () => queue.length };
+	return { ctx, calls, notices, prompts, menus, remaining: () => queue.length };
 }
 
 function harness(
@@ -181,6 +187,45 @@ test("面板编辑凭据后列表打码，提示里不出现真实值", async (t
 		fake.notices.map((notice) => notice.message).join("\n"),
 		/sk-test-abcd1234/,
 	);
+});
+
+test("x_search 开关只在 xai 实例出现，写回顶层 xSearch", async (t) => {
+	const h = harness([
+		{ id: "xai", preset: "xai", mode: "sdk", keys: ["test-key"] },
+		{ id: "a", preset: "anysearch", mode: "sdk", keys: [] },
+	]);
+	t.after(() => rmSync(h.dir, { recursive: true, force: true }));
+
+	const on = fakeContext([
+		{ kind: "select", value: labelOf(h, "xai") },
+		{ kind: "select", value: PANEL_CHOICES.edit },
+		{ kind: "select", value: PANEL_CHOICES.xSearch },
+		{ kind: "select", value: PANEL_CHOICES.xSearchOn },
+		{ kind: "select", value: undefined },
+	]);
+	await openSearchPanel(on.ctx, { source: h.runtime });
+	assert.ok(on.menus.some((items) => items.includes(PANEL_CHOICES.xSearch)));
+	assert.equal(h.runtime.snapshot().config.instances.find((instance) => instance.id === "xai")?.xSearch, true);
+	assert.match(readFileSync(h.configPath, "utf8"), /"xSearch": true/);
+
+	const off = fakeContext([
+		{ kind: "select", value: labelOf(h, "xai") },
+		{ kind: "select", value: PANEL_CHOICES.edit },
+		{ kind: "select", value: PANEL_CHOICES.xSearch },
+		{ kind: "select", value: PANEL_CHOICES.xSearchOff },
+		{ kind: "select", value: undefined },
+	]);
+	await openSearchPanel(off.ctx, { source: h.runtime });
+	assert.equal(h.runtime.snapshot().config.instances.find((instance) => instance.id === "xai")?.xSearch, false);
+
+	const other = fakeContext([
+		{ kind: "select", value: labelOf(h, "a") },
+		{ kind: "select", value: PANEL_CHOICES.edit },
+		{ kind: "select", value: undefined },
+		{ kind: "select", value: undefined },
+	]);
+	await openSearchPanel(other.ctx, { source: h.runtime });
+	assert.ok(other.menus.every((items) => !items.includes(PANEL_CHOICES.xSearch)));
 });
 
 test("删除先确认并清理链引用，删到空仍是合法配置", async (t) => {

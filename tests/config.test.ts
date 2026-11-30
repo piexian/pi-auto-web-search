@@ -310,6 +310,19 @@ test("userAgent 空字符串保留，表示不发送该头", () => {
 	assert.equal(loaded.userAgent, "");
 });
 
+test("xSearch 默认关闭，布尔值进入实例，非法类型报错", () => {
+	const off = resolveConfig({ instances: [instance("xai")] }, {});
+	assert.equal(off.instances[0]?.xSearch, false);
+
+	const on = resolveConfig({ instances: [instance("xai", "xai", { xSearch: true })] }, {});
+	assert.equal(on.instances[0]?.xSearch, true);
+
+	assert.throws(
+		() => resolveConfig({ instances: [instance("xai", "xai", { xSearch: "yes" })] }, {}),
+		/xSearch 必须是布尔值/,
+	);
+});
+
 test("JSONC 注释在写入后保留", () => {
 	const path = tempPath();
 	writeFileSync(

@@ -53,6 +53,9 @@ export const PANEL_CHOICES = {
 	keys: "替换凭据",
 	baseUrl: "修改 baseUrl",
 	accountId: "修改 accountId",
+	xSearch: "x_search 开关",
+	xSearchOn: "开启",
+	xSearchOff: "关闭",
 	enabled: "启用或禁用",
 	enable: "启用",
 	disable: "禁用",
@@ -245,6 +248,7 @@ async function editInstance(ctx: ExtensionCommandContext, deps: Deps, id: string
 		PANEL_CHOICES.keys,
 		PANEL_CHOICES.baseUrl,
 		...(instance.preset.requiresAccountId ? [PANEL_CHOICES.accountId] : []),
+		...(instance.preset.id === "xai" ? [PANEL_CHOICES.xSearch] : []),
 		PANEL_CHOICES.enabled,
 		PANEL_CHOICES.back,
 	];
@@ -285,6 +289,18 @@ async function editInstance(ctx: ExtensionCommandContext, deps: Deps, id: string
 			else delete raw.accountId;
 		});
 		return;
+	}
+
+	if (field === PANEL_CHOICES.xSearch) {
+		const current = instance.xSearch ? "开启" : "关闭";
+		const choice = await ctx.ui.select(`实例 ${id} x_search 当前${current}`, [
+			PANEL_CHOICES.xSearchOn,
+			PANEL_CHOICES.xSearchOff,
+		]);
+		if (choice === undefined) return;
+		commit(ctx, deps, `已更新 ${id} 的 x_search 开关`, (file) => {
+			rawInstance(file, id).xSearch = choice === PANEL_CHOICES.xSearchOn;
+		});
 	}
 
 	if (field === PANEL_CHOICES.enabled) {

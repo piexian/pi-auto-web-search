@@ -89,6 +89,7 @@ test("工具参数按计划暴露必填项与 limit 范围", () => {
 	assert.deepEqual(fetchSchema.required, ["url"]);
 	assert.equal(searchSchema.properties.limit?.minimum, 1);
 	assert.equal(searchSchema.properties.limit?.maximum, 20);
+	assert.equal("xSearch" in searchSchema.properties, false);
 	assert.ok(search.outputSchema, "web-search 应声明 outputSchema");
 	assert.ok(fetch.outputSchema, "web-fetch 应声明 outputSchema");
 });

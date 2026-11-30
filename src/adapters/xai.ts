@@ -16,11 +16,11 @@ const DEFAULT_MODEL = "grok-4.7";
 /** web_search 工具单次最多接受 5 个域名。 */
 const MAX_DOMAINS = 5;
 
-/** 质量档位决定思考强度，deep 同时搜索 X。 */
-const QUALITY_ROUTING: Record<SearchQuality, { effort: string; xSearch: boolean }> = {
-	basic: { effort: "low", xSearch: false },
-	advanced: { effort: "medium", xSearch: false },
-	deep: { effort: "high", xSearch: true },
+/** 质量档位只决定思考强度；是否搜索 X 由实例的 xSearch 开关决定。 */
+const QUALITY_EFFORT: Record<SearchQuality, string> = {
+	basic: "low",
+	advanced: "medium",
+	deep: "high",
 };
 
 const NO_FETCH = "xai 没有独立抓取接口";
@@ -50,10 +50,10 @@ function toolOf(instance: ResolvedInstance, params: SearchParams): Record<string
 	return tool;
 }
 
-/** deep 档位在 web_search 之外再加 x_search；域名过滤只作用于 web_search。 */
+/** x_search 由实例固定开关决定；域名过滤只作用于 web_search。 */
 function toolsOf(instance: ResolvedInstance, params: SearchParams): Record<string, unknown>[] {
 	const tools: Record<string, unknown>[] = [toolOf(instance, params)];
-	if (QUALITY_ROUTING[params.quality].xSearch) tools.push({ type: "x_search" });
+	if (instance.xSearch) tools.push({ type: "x_search" });
 	return tools;
 }
 
@@ -110,7 +110,7 @@ export const xaiAdapter: SearchAdapter = {
 			model: instance.model ?? DEFAULT_MODEL,
 			input: [{ role: "user", content: params.query }],
 			tools: toolsOf(instance, params),
-			reasoning: { effort: QUALITY_ROUTING[params.quality].effort },
+			reasoning: { effort: QUALITY_EFFORT[params.quality] },
 		};
 		return { instance, path: "responses", method: "POST", body };
 	},

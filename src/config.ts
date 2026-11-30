@@ -60,6 +60,8 @@ export interface ResolvedInstance {
 	token?: string;
 	/** 模型名，仅 xai 这类按模型调用的预制板使用。 */
 	model?: string;
+	/** 仅 xai 实例使用：固定是否把 x_search 加入工具列表，与 quality 无关。 */
+	xSearch: boolean;
 	paths: Record<string, string>;
 	concurrency: number;
 	cooldownSeconds: number;
@@ -294,6 +296,7 @@ function resolveInstance(value: unknown, index: number, env: NodeJS.ProcessEnv):
 		accountId,
 		token,
 		model: raw.model === undefined ? undefined : requiredString(raw.model, `${label}.model`),
+		xSearch: booleanValue(raw.xSearch, `${label}.xSearch`, false),
 		paths: resolvePaths(raw.paths, preset, label),
 		concurrency: integerInRange(raw.concurrency, `${label}.concurrency`, 1, 64, 4),
 		cooldownSeconds: integerInRange(raw.cooldownSeconds, `${label}.cooldownSeconds`, 0, 86_400, 600),

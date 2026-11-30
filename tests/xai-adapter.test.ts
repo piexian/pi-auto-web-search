@@ -158,11 +158,11 @@ test("抓取链上跳过 xai，显式指定时报不支持抓取", async (t) => 
 	assert.equal(server.requests.length, 0);
 });
 
-test("quality 三档决定 tools 与 reasoning", async (t) => {
+test("quality 三档只决定 reasoning", async (t) => {
 	const cases = [
-		{ quality: "basic" as const, tools: [{ type: "web_search" }], effort: "low" },
-		{ quality: "advanced" as const, tools: [{ type: "web_search" }], effort: "medium" },
-		{ quality: "deep" as const, tools: [{ type: "web_search" }, { type: "x_search" }], effort: "high" },
+		{ quality: "basic" as const, effort: "low" },
+		{ quality: "advanced" as const, effort: "medium" },
+		{ quality: "deep" as const, effort: "high" },
 	];
 	for (const item of cases) {
 		const server = await startMockServer((_request, response) => sendJson(response, 200, RESPONSE_BODY));
@@ -170,8 +170,28 @@ test("quality 三档决定 tools 与 reasoning", async (t) => {
 
 		await service(config([xai(server.base)])).search({ query: "node 26", limit: 1, quality: item.quality });
 		const body = server.requests[0]?.json as Record<string, unknown>;
-		assert.deepEqual(body.tools, item.tools, item.quality);
+		assert.deepEqual(body.tools, [{ type: "web_search" }], item.quality);
 		assert.deepEqual(body.reasoning, { effort: item.effort }, item.quality);
+	}
+});
+
+test("xSearch 是实例固定开关，quality 不改变工具列表", async (t) => {
+	const cases = [
+		{ xSearch: true, quality: "basic" as const, tools: [{ type: "web_search" }, { type: "x_search" }] },
+		{ xSearch: true, quality: "deep" as const, tools: [{ type: "web_search" }, { type: "x_search" }] },
+		{ xSearch: false, quality: "deep" as const, tools: [{ type: "web_search" }] },
+	];
+	for (const item of cases) {
+		const server = await startMockServer((_request, response) => sendJson(response, 200, RESPONSE_BODY));
+		t.after(() => server.close());
+
+		await service(config([xai(server.base, { xSearch: item.xSearch })])).search({
+			query: "node 26",
+			limit: 1,
+			quality: item.quality,
+		});
+		const body = server.requests[0]?.json as Record<string, unknown>;
+		assert.deepEqual(body.tools, item.tools, `${item.xSearch}/${item.quality}`);
 	}
 });
 
