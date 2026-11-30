@@ -84,7 +84,7 @@ test("工具参数按计划暴露必填项与 limit 范围", () => {
 	const fetch = createFetchTool(runtime);
 	const searchSchema = search.parameters as {
 		required: string[];
-		properties: Record<string, { minimum?: number; maximum?: number; enum?: readonly string[] }>;
+		properties: Record<string, { type?: string; minimum?: number; maximum?: number; enum?: readonly string[] }>;
 	};
 	const fetchSchema = fetch.parameters as { required: string[]; properties: Record<string, unknown> };
 
@@ -95,6 +95,7 @@ test("工具参数按计划暴露必填项与 limit 范围", () => {
 	assert.equal("xSearch" in searchSchema.properties, false);
 	assert.deepEqual(searchSchema.properties.sourceMode?.enum, ["public", "authoritative", "mixed"]);
 	assert.deepEqual(searchSchema.properties.topic?.enum, ["general", "news"]);
+	assert.equal(searchSchema.properties.country?.type, "string");
 	// 缓存年龄由插件固定，agent 不能通过工具参数调整。
 	for (const name of ["maxAgeHours", "max_age_hours", "maxAge", "live", "livecrawl"]) {
 		assert.equal(name in searchSchema.properties, false, `web-search 不应暴露 ${name}`);

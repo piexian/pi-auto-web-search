@@ -59,7 +59,9 @@ function inputOf(params: SearchParams): string {
 	const window = params.freshness ? `只采纳${FRESHNESS_WINDOW[params.freshness]}内发布的内容。` : "";
 	const source = params.sourceMode ? SOURCE_MODE_HINTS[params.sourceMode] : "";
 	const topic = params.topic ? TOPIC_HINTS[params.topic] : "";
-	return `${params.query}\n\n优先采用当前可访问的来源，并核对页面发布或更新日期。${source}${topic}${window}`;
+	// 地区偏好官方没有对应字段，只写进提示词。
+	const country = params.country ? `结果优先考虑 ${params.country} 地区。` : "";
+	return `${params.query}\n\n优先采用当前可访问的来源，并核对页面发布或更新日期。${source}${topic}${country}${window}`;
 }
 
 function invalid(instance: ResolvedInstance, message: string): ProviderError {

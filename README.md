@@ -101,6 +101,7 @@ pi -e .
 | `quality` | `basic`、`advanced`、`deep`，默认 `basic`；各供应商按自身字段映射 |
 | `sourceMode` | `public`、`authoritative`、`mixed`，默认不传；腾讯映射官方 `Mode`，其余供应商没有原生字段 |
 | `topic` | `general`、`news`，默认不传；`news` 映射各供应商的新闻入口 |
+| `country` | ISO 3166-1 alpha-2 两字母代码，默认不传；只做结果地区偏好，不做硬地域过滤 |
 
 质量档位映射：
 
@@ -132,6 +133,15 @@ Firecrawl、DeepSeek、Cloudflare、AnySearch、Tencent 没有质量字段，请
 | `news` | `news` | `news` | `["news"]` | `news` |
 
 `general` 与不传等价，各供应商都按自己的默认主题请求，不额外发字段。Firecrawl 的 `news` 源把结果放在 `data.news`，摘要取 `snippet`，时间取 `date`。DeepSeek、Cloudflare、AnySearch 没有主题字段，请求不带该参数也不改 `query`，`news` 在 `notes` 说明降级；xAI 把新闻主题写进提示词作为软约束，不写 `notes`。
+
+地区映射：
+
+| `country` | Exa `userLocation` | Firecrawl `country` | Tavily `country` |
+| --- | --- | --- | --- |
+| 不传 | 不带 | 不带 | 不带 |
+| `JP` | `{ "country": "JP" }` | `JP` | 不带，只接受国家全名 |
+
+`country` 统一按 ISO 3166-1 alpha-2 校验并规范为大写，非法值直接拒绝、不发请求。它只表达结果地区偏好：Exa 的 `userLocation.country` 本地化结果，Firecrawl 的 `country` 做地域加权，都不构成硬地域过滤；Exa 的 `lite` 也接受 `userLocation`。Tavily 的 `country` 只接受国家全名枚举（如 `united states`）且仅在 `topic=general` 生效，因此不发该字段，在 `notes` 说明降级。DeepSeek、Cloudflare、AnySearch、腾讯没有地区字段，请求不带该参数也不改 `query`，在 `notes` 说明降级；xAI 把地区写进提示词作为软约束，不写 `notes`。
 
 ### 实时正文
 

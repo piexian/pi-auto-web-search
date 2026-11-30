@@ -71,3 +71,9 @@ export function topicGapNote(preset: PresetId, topic: Topic | undefined): string
 	if (topic === undefined || topic === "general") return undefined;
 	return `${preset} 没有主题参数，topic=${topic} 已按通用主题请求`;
 }
+
+/** 供应商没有地区偏好字段时的降级说明；不阻断请求，也不伪造上游字段。 */
+export function countryGapNote(preset: PresetId, country: string | undefined): string | undefined {
+	if (country === undefined) return undefined;
+	return `${preset} 没有地区参数，country=${country} 已按供应商默认地区请求`;
+}

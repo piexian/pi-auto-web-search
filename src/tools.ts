@@ -105,6 +105,9 @@ const searchParameters = Type.Object({
 	topic: Type.Optional(
 		stringEnum(["general", "news"] as const, "搜索主题，默认不传；news 映射各供应商的新闻入口"),
 	),
+	country: Type.Optional(
+		Type.String({ description: "结果地区偏好，ISO 3166-1 alpha-2 两字母代码，如 US、JP；只影响排序偏置" }),
+	),
 	domains: Type.Optional(Type.Array(Type.String(), { description: "只保留这些域名" })),
 	excludeDomains: Type.Optional(Type.Array(Type.String(), { description: "排除这些域名" })),
 	freshness: Type.Optional(stringEnum(["day", "week", "month", "year"] as const, "结果时间范围")),
@@ -335,6 +338,7 @@ export function createSearchTool(runtime: SearchRuntime): ToolDefinition<typeof 
 					quality: params.quality,
 					sourceMode: params.sourceMode,
 					topic: params.topic,
+					country: params.country,
 					domains: params.domains,
 					excludeDomains: params.excludeDomains,
 					freshness: params.freshness,

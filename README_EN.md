@@ -101,6 +101,7 @@ Use `sdk`, `pool`, or `proxy` for `mode`. `pool` and `proxy` require `baseUrl`. 
 | `quality` | `basic`, `advanced`, or `deep`, default `basic`; each provider maps it to its own field |
 | `sourceMode` | `public`, `authoritative`, or `mixed`, unset by default; Tencent maps it to the official `Mode`, other providers have no native field |
 | `topic` | `general` or `news`, unset by default; `news` maps to each provider's news entry |
+| `country` | ISO 3166-1 alpha-2 code, unset by default; a regional preference for results, not a hard filter |
 
 Quality mapping:
 
@@ -132,6 +133,15 @@ Topic mapping:
 | `news` | `news` | `news` | `["news"]` | `news` |
 
 `general` is the same as unset: every provider keeps its own default topic and no extra field is sent. The Firecrawl `news` source returns results in `data.news`, with the summary in `snippet` and the publish date in `date`. DeepSeek, Cloudflare, and AnySearch have no topic field, so the parameter is omitted and `query` is left untouched, with `news` reported as a downgrade in `notes`; xAI only writes the news topic into the prompt as a soft constraint and adds no `notes` entry.
+
+Country mapping:
+
+| `country` | Exa `userLocation` | Firecrawl `country` | Tavily `country` |
+| --- | --- | --- | --- |
+| unset | omitted | omitted | omitted |
+| `JP` | `{ "country": "JP" }` | `JP` | omitted, full country names only |
+
+`country` is validated as an ISO 3166-1 alpha-2 code and normalized to upper case; an invalid value is rejected without sending a request. It only expresses a regional preference: Exa `userLocation.country` localizes results and Firecrawl `country` geo-weights them, neither is a hard regional filter, and Exa `lite` accepts `userLocation` as well. Tavily `country` only accepts an enum of full country names (for example `united states`) and only applies when `topic=general`, so the field is omitted and the downgrade is reported in `notes`. DeepSeek, Cloudflare, AnySearch, and Tencent have no country field: the parameter is omitted, `query` is left untouched, and the downgrade is reported in `notes`; xAI only writes the country into the prompt as a soft constraint and adds no `notes` entry.
 
 ### Live content
 

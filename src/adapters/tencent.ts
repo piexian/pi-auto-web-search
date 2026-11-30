@@ -9,7 +9,7 @@ import type {
 	SearchParams,
 	SourceMode,
 } from "./types.ts";
-import { asArray, asNumber, asRecord, asString, businessFailure, qualityGapNote, rejectUnsupported } from "./util.ts";
+import { asArray, asNumber, asRecord, asString, businessFailure, countryGapNote, qualityGapNote, rejectUnsupported } from "./util.ts";
 
 /** SearchPro 只按 10/20 条档位返回，超出 10 条的一律请求 20 条。 */
 const CNT_TIERS = [10, 20] as const;
@@ -150,6 +150,8 @@ export const tencentAdapter: SearchAdapter = {
 		if (params.limit < cnt) notes.push(`tencent 每次按 ${cnt} 条档位返回，已按 ${params.limit} 条裁剪`);
 		const gap = qualityGapNote("tencent", params.quality);
 		if (gap) notes.push(gap);
+		const countryGap = countryGapNote("tencent", params.country);
+		if (countryGap) notes.push(countryGap);
 		return { hits, notes, rateLimit: response.rateLimit };
 	},
 

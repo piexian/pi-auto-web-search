@@ -77,6 +77,8 @@ export const firecrawlAdapter: SearchAdapter = {
 		if (params.domains?.length) body.includeDomains = params.domains;
 		if (params.excludeDomains?.length) body.excludeDomains = params.excludeDomains;
 		if (params.freshness) body.tbs = FRESHNESS_TBS[params.freshness];
+		// 官方 country 只做结果地域加权，不传时保持供应商默认。
+		if (params.country) body.country = params.country;
 		// maxAge: 0 表示正文始终实时抓取，不走官方默认的 2 天缓存。
 		if (params.contents === "markdown") body.scrapeOptions = { formats: ["markdown"], maxAge: 0 };
 		return { instance, path: "search", method: "POST", body };

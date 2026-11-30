@@ -1,7 +1,7 @@
 import type { ResolvedInstance } from "../config.ts";
 import type { ProviderResponse, RequestSpec } from "../http.ts";
 import type { ExtractOutput, SearchAdapter, SearchHit, SearchOutput, SearchParams } from "./types.ts";
-import { asArray, asRecord, asString, businessFailure, qualityGapNote, rejectUnsupported, sourceModeGapNote, topicGapNote } from "./util.ts";
+import { asArray, asRecord, asString, businessFailure, countryGapNote, qualityGapNote, rejectUnsupported, sourceModeGapNote, topicGapNote } from "./util.ts";
 
 const MAX_RESULTS = 10;
 
@@ -80,6 +80,8 @@ export const cloudflareAdapter: SearchAdapter = {
 		if (params.sourceMode) notes.push(sourceModeGapNote("cloudflare", params.sourceMode));
 		const topicGap = topicGapNote("cloudflare", params.topic);
 		if (topicGap) notes.push(topicGap);
+		const countryGap = countryGapNote("cloudflare", params.country);
+		if (countryGap) notes.push(countryGap);
 		return { hits, notes, rateLimit: response.rateLimit };
 	},
 

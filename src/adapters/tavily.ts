@@ -83,6 +83,10 @@ export const tavilyAdapter: SearchAdapter = {
 		const answer = asString(data.answer);
 		const notes = params.quality === "deep" ? [qualityDowngradeNote("tavily", "deep", "advanced")] : [];
 		if (params.sourceMode) notes.push(sourceModeGapNote("tavily", params.sourceMode));
+		// 官方 country 只接受国家全名枚举，alpha-2 无法直接映射，不发字段只说明降级。
+		if (params.country) {
+			notes.push(`tavily 的 country 只接受国家全名，country=${params.country} 已按供应商默认地区请求`);
+		}
 		return { hits, answer, notes, rateLimit: response.rateLimit };
 	},
 

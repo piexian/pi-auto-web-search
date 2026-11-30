@@ -28,6 +28,8 @@ export interface SearchRequest {
 	quality?: SearchQuality;
 	sourceMode?: SourceMode;
 	topic?: Topic;
+	/** 结果地区偏好，ISO 3166-1 alpha-2；统一规范为大写两字母。 */
+	country?: string;
 	domains?: string[];
 	excludeDomains?: string[];
 	freshness?: Freshness;
@@ -98,6 +100,18 @@ function domainList(value: string[] | undefined, label: string): string[] | unde
 	return list.length > 0 ? list : undefined;
 }
 
+const COUNTRY_PATTERN = /^[A-Za-z]{2}$/;
+
+/** 地区偏好只接受 ISO 3166-1 alpha-2 两字母，统一规范为大写，其余值按请求错误拒绝。 */
+function normalizeCountry(value: string | undefined): string | undefined {
+	if (value === undefined) return undefined;
+	const code = value.trim().toUpperCase();
+	if (!COUNTRY_PATTERN.test(code)) {
+		throw requestError(`country 必须是 ISO 3166-1 alpha-2 两字母代码，例如 US、JP`);
+	}
+	return code;
+}
+
 /** 校验并补齐搜索参数；limit 上限取工具契约与配置里更小的一个。 */
 function normalizeParams(
 	config: LoadedConfig,
@@ -127,10 +141,12 @@ function normalizeParams(
 	if (topic !== undefined && !TOPICS.includes(topic)) {
 		throw requestError(`topic 必须是 ${TOPICS.join("、")}`);
 	}
+	const country = normalizeCountry(request.country);
 
 	const params: SearchParams = { query, limit: capped, quality };
 	if (sourceMode !== undefined) params.sourceMode = sourceMode;
 	if (topic !== undefined) params.topic = topic;
+	if (country !== undefined) params.country = country;
 	const domains = domainList(request.domains, "domains");
 	const excludeDomains = domainList(request.excludeDomains, "excludeDomains");
 	if (domains) params.domains = domains;

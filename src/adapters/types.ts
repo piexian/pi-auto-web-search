@@ -21,13 +21,15 @@ export type Topic = "general" | "news";
 
 export const TOPICS: readonly Topic[] = ["general", "news"];
 
-/** 与供应商无关的搜索参数；limit、quality、sourceMode 与 topic 已由 search-service 规范化。 */
+/** 与供应商无关的搜索参数；limit、quality、sourceMode、topic 与 country 已由 search-service 规范化。 */
 export interface SearchParams {
 	query: string;
 	limit: number;
 	quality: SearchQuality;
 	sourceMode?: SourceMode;
 	topic?: Topic;
+	/** 结果地区偏好，ISO 3166-1 alpha-2 两字母大写；只影响排序偏置，不做硬地域过滤。 */
+	country?: string;
 	domains?: string[];
 	excludeDomains?: string[];
 	freshness?: Freshness;

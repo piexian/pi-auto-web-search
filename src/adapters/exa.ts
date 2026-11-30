@@ -90,6 +90,8 @@ export const exaAdapter: SearchAdapter = {
 		if (type) body.type = type;
 		// 官方 category 没有默认值，只有 news 需要显式分类。
 		if (params.topic === "news") body.category = "news";
+		// userLocation.country 只做结果本地化，不做硬地域过滤；lite 也接受该字段。
+		if (params.country) body.userLocation = { country: params.country };
 		if (params.domains?.length) body.includeDomains = params.domains;
 		if (params.excludeDomains?.length) body.excludeDomains = params.excludeDomains;
 		const after = publishedAfter(params, Date.now());
