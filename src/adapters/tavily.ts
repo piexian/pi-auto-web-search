@@ -57,6 +57,8 @@ export const tavilyAdapter: SearchAdapter = {
 			include_answer: params.answer === true,
 			include_raw_content: params.contents === "markdown",
 			search_depth: depthOf(params.quality),
+			// 0 表示始终实时抓取；缓存年龄由插件固定，不开放给 agent。
+			max_age_hours: 0,
 		};
 		if (params.domains?.length) body.include_domains = params.domains;
 		if (params.excludeDomains?.length) body.exclude_domains = params.excludeDomains;

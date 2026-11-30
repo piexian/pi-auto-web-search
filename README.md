@@ -108,7 +108,11 @@ pi -e .
 | `advanced` | `auto` | `advanced` | `2` | `medium` |
 | `deep` | `deep` | `advanced` | `1` | `high` |
 
-Firecrawl、DeepSeek、Cloudflare、AnySearch 没有质量字段，请求不带该参数；`advanced` 与 `deep` 会在 `notes` 里说明降级。Exa 的 `lite` 不接受 `contents=summary`，此时省掉 `type` 并按 `auto` 请求，同样写入 `notes`。
+Firecrawl、DeepSeek、Cloudflare、AnySearch 没有质量字段，请求不带该参数；`advanced` 与 `deep` 会在 `notes` 里说明降级。Exa 的 `lite` 不接受 `contents.maxAgeHours`，请求正文时省掉 `type` 并按 `auto` 请求，同样写入 `notes`。
+
+### 实时正文
+
+正文默认按实时抓取，缓存年龄不开放成工具参数。Tavily 固定发送 `max_age_hours: 0`；Exa 请求正文时固定发送 `contents.maxAgeHours: 0`，`/contents` 抓取同样如此；Firecrawl 的搜索 `scrapeOptions` 与单页 `scrape` 都固定发送 `maxAge: 0`（毫秒，官方默认缓存 2 天）。xAI 没有发布时间字段，`freshness` 和优先当前来源的要求都写进提示词，不跳过实例也不写 `notes`。
 
 ### `web-fetch`
 

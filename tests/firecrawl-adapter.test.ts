@@ -69,7 +69,7 @@ test("搜索请求构造与结果映射", async (t) => {
 		sources: ["web"],
 		includeDomains: ["example.com"],
 		tbs: "qdr:d",
-		scrapeOptions: { formats: ["markdown"] },
+		scrapeOptions: { formats: ["markdown"], maxAge: 0 },
 	});
 
 	const result = response.results[0];
@@ -110,7 +110,7 @@ test("版本接口 401 保留状态码与 x-request-id", async (t) => {
 	assert.doesNotMatch(error.message, /key-a/);
 });
 
-test("scrape 请求只发 url 与 markdown 格式", async (t) => {
+test("scrape 请求固定 url、markdown 格式与实时 maxAge", async (t) => {
 	const server = await startMockServer((request, response) =>
 		sendJson(response, 200, {
 			success: true,
@@ -123,7 +123,7 @@ test("scrape 请求只发 url 与 markdown 格式", async (t) => {
 	const request = server.requests[0];
 	assert.ok(request);
 	assert.equal(request.path, "/v2/scrape");
-	assert.deepEqual(request.json, { url: "https://example.com/a", formats: ["markdown"] });
+	assert.deepEqual(request.json, { url: "https://example.com/a", formats: ["markdown"], maxAge: 0 });
 	assert.equal(response.title, "Example page");
 	assert.equal(response.content, "Extracted markdown.");
 	assert.equal(response.instance, "firecrawl");

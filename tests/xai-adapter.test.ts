@@ -51,6 +51,12 @@ async function rejection(promise: Promise<unknown>): Promise<ProviderError> {
 	assert.fail("预期请求失败，但成功返回了");
 }
 
+/** 适配器固定追加的实时提示词，freshness 再追加发布窗口。 */
+function realTimePrompt(query: string, window?: string): string {
+	const windowText = window === undefined ? "" : `只采纳最近${window}内发布的内容。`;
+	return `${query}\n\n优先采用当前可访问的来源，并核对页面发布或更新日期。${windowText}`;
+}
+
 test("搜索请求构造与答案、来源映射", async (t) => {
 	const server = await startMockServer((request, response) => sendJson(response, 200, RESPONSE_BODY));
 	t.after(() => server.close());
@@ -64,7 +70,7 @@ test("搜索请求构造与答案、来源映射", async (t) => {
 	assert.equal(request.headers.authorization, "Bearer key-a");
 	assert.deepEqual(request.json, {
 		model: "grok-4.7",
-		input: [{ role: "user", content: "What is xAI?" }],
+		input: [{ role: "user", content: realTimePrompt("What is xAI?") }],
 		tools: [{ type: "web_search" }],
 		reasoning: { effort: "low" },
 	});
@@ -93,7 +99,7 @@ test("域名过滤放进 web_search 工具，模型可用实例配置覆盖", as
 	assert.ok(request);
 	assert.deepEqual(request.json, {
 		model: "grok-4-fast",
-		input: [{ role: "user", content: "node 26" }],
+		input: [{ role: "user", content: realTimePrompt("node 26") }],
 		tools: [{ type: "web_search", filters: { allowed_domains: ["example.com", "example.org"] } }],
 		reasoning: { effort: "low" },
 	});
@@ -128,17 +134,40 @@ test("400 模型错误按请求错误返回", async (t) => {
 	assert.match(error.message, /Model not found/);
 });
 
-test("显式实例拒绝 contents 与 freshness，不发请求", async (t) => {
+test("显式实例拒绝 contents，不发请求", async (t) => {
 	const server = await startMockServer((request, response) => sendJson(response, 200, RESPONSE_BODY));
 	t.after(() => server.close());
 
 	const search = service(config([xai(server.base)]));
-	for (const params of [{ contents: "markdown" as const }, { freshness: "week" as const }]) {
+	for (const params of [{ contents: "markdown" as const }, { contents: "summary" as const }]) {
 		const error = await rejection(search.search({ query: "node 26", instance: "xai", ...params }));
 		assert.equal(error.code, "invalidRequest");
 		assert.match(error.message, /不支持/);
 	}
 	assert.equal(server.requests.length, 0);
+});
+
+test("freshness 走提示词软约束：不跳过实例、不产生 notes", async (t) => {
+	const cases = [
+		{ freshness: "day" as const, window: "一天" },
+		{ freshness: "week" as const, window: "一周" },
+		{ freshness: "month" as const, window: "一个月" },
+		{ freshness: "year" as const, window: "一年" },
+	];
+	for (const item of cases) {
+		const server = await startMockServer((_request, response) => sendJson(response, 200, RESPONSE_BODY));
+		t.after(() => server.close());
+
+		const response = await service(config([xai(server.base)])).search({
+			query: "node 26",
+			instance: "xai",
+			freshness: item.freshness,
+		});
+		const body = server.requests[0]?.json as Record<string, unknown>;
+		assert.deepEqual(body.input, [{ role: "user", content: realTimePrompt("node 26", item.window) }], item.freshness);
+		assert.deepEqual(response.notes, [], item.freshness);
+		assert.equal(response.results.length, 3, item.freshness);
+	}
 });
 
 test("抓取链上跳过 xai，显式指定时报不支持抓取", async (t) => {

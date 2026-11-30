@@ -74,6 +74,7 @@ test("搜索请求构造与结果映射", async (t) => {
 		include_domains: ["example.com"],
 		exclude_domains: ["spam.example"],
 		time_range: "week",
+		max_age_hours: 0,
 	});
 
 	const result = response.results[0];
@@ -199,5 +200,21 @@ test("quality 映射 search_depth，deep 降级为 advanced 并写 notes", async
 		assert.equal((server.requests[0]?.json as Record<string, unknown>).search_depth, item.depth, item.quality);
 		if (item.note) assert.match(response.notes.join("；"), item.note, item.quality);
 		else assert.deepEqual(response.notes, [], item.quality);
+	}
+});
+
+test("搜索固定按实时抓取，max_age_hours 恒为 0", async (t) => {
+	const cases = [
+		{ label: "仅 query", params: {} },
+		{ label: "带 freshness", params: { freshness: "day" as const } },
+		{ label: "带 markdown 正文", params: { contents: "markdown" as const } },
+		{ label: "deep 档位", params: { quality: "deep" as const } },
+	];
+	for (const item of cases) {
+		const server = await startMockServer((_request, response) => sendJson(response, 200, SEARCH_RESPONSE));
+		t.after(() => server.close());
+
+		await service(config([tavily(server.base)])).search({ query: "node 26", limit: 1, ...item.params });
+		assert.equal((server.requests[0]?.json as Record<string, unknown>).max_age_hours, 0, item.label);
 	}
 });

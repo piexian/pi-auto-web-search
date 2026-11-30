@@ -2,6 +2,7 @@ import type { ResolvedInstance } from "../config.ts";
 import { ProviderError, type ProviderResponse, type RequestSpec } from "../http.ts";
 import type {
 	ExtractOutput,
+	Freshness,
 	SearchAdapter,
 	SearchHit,
 	SearchOutput,
@@ -25,12 +26,23 @@ const QUALITY_EFFORT: Record<SearchQuality, string> = {
 
 const NO_FETCH = "xai 没有独立抓取接口";
 
-/** 没有正文返回，contents 只能取 none；freshness 没有对应参数。 */
+/** 没有正文返回，contents 只能取 none；官方没有发布时间字段，freshness 走提示词软约束。 */
 function unsupportedParams(params: SearchParams): string[] {
-	const names: string[] = [];
-	if (params.contents !== undefined && params.contents !== "none") names.push("contents");
-	if (params.freshness) names.push("freshness");
-	return names;
+	return params.contents !== undefined && params.contents !== "none" ? ["contents"] : [];
+}
+
+/** freshness 在官方参数里没有对应字段，只能写进提示词。 */
+const FRESHNESS_WINDOW: Record<Freshness, string> = {
+	day: "最近一天",
+	week: "最近一周",
+	month: "最近一个月",
+	year: "最近一年",
+};
+
+/** 提示词固定要求优先当前来源，freshness 只追加发布窗口。 */
+function inputOf(params: SearchParams): string {
+	const window = params.freshness ? `只采纳${FRESHNESS_WINDOW[params.freshness]}内发布的内容。` : "";
+	return `${params.query}\n\n优先采用当前可访问的来源，并核对页面发布或更新日期。${window}`;
 }
 
 function invalid(instance: ResolvedInstance, message: string): ProviderError {
@@ -108,7 +120,7 @@ export const xaiAdapter: SearchAdapter = {
 
 		const body: Record<string, unknown> = {
 			model: instance.model ?? DEFAULT_MODEL,
-			input: [{ role: "user", content: params.query }],
+			input: [{ role: "user", content: inputOf(params) }],
 			tools: toolsOf(instance, params),
 			reasoning: { effort: QUALITY_EFFORT[params.quality] },
 		};

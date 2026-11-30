@@ -90,6 +90,10 @@ test("工具参数按计划暴露必填项与 limit 范围", () => {
 	assert.equal(searchSchema.properties.limit?.minimum, 1);
 	assert.equal(searchSchema.properties.limit?.maximum, 20);
 	assert.equal("xSearch" in searchSchema.properties, false);
+	// 缓存年龄由插件固定，agent 不能通过工具参数调整。
+	for (const name of ["maxAgeHours", "max_age_hours", "maxAge", "live", "livecrawl"]) {
+		assert.equal(name in searchSchema.properties, false, `web-search 不应暴露 ${name}`);
+	}
 	assert.ok(search.outputSchema, "web-search 应声明 outputSchema");
 	assert.ok(fetch.outputSchema, "web-fetch 应声明 outputSchema");
 });

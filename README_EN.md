@@ -108,7 +108,11 @@ Quality mapping:
 | `advanced` | `auto` | `advanced` | `2` | `medium` |
 | `deep` | `deep` | `advanced` | `1` | `high` |
 
-Firecrawl, DeepSeek, Cloudflare, and AnySearch have no quality field: the parameter is omitted from the request, and `advanced` or `deep` is reported as a downgrade in `notes`. Exa `lite` rejects `contents=summary`, so `type` is omitted and `auto` is used, with the downgrade noted as well.
+Firecrawl, DeepSeek, Cloudflare, and AnySearch have no quality field: the parameter is omitted from the request, and `advanced` or `deep` is reported as a downgrade in `notes`. Exa `lite` rejects `contents.maxAgeHours`, so requesting content omits `type` and uses `auto`, with the downgrade noted as well.
+
+### Live content
+
+Content is fetched live by default and the cache age is not exposed as a tool parameter. Tavily always sends `max_age_hours: 0`; Exa sends `contents.maxAgeHours: 0` whenever content is requested, including `/contents` fetches; Firecrawl sends `maxAge: 0` (milliseconds) in search `scrapeOptions` and in single-page `scrape`, overriding the 2-day default cache. xAI has no publish-date field, so `freshness` and the preference for current sources go into the prompt; the instance is not skipped and no `notes` entry is added.
 
 ### `web-fetch`
 

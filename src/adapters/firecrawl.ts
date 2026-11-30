@@ -69,7 +69,8 @@ export const firecrawlAdapter: SearchAdapter = {
 		if (params.domains?.length) body.includeDomains = params.domains;
 		if (params.excludeDomains?.length) body.excludeDomains = params.excludeDomains;
 		if (params.freshness) body.tbs = FRESHNESS_TBS[params.freshness];
-		if (params.contents === "markdown") body.scrapeOptions = { formats: ["markdown"] };
+		// maxAge: 0 表示正文始终实时抓取，不走官方默认的 2 天缓存。
+		if (params.contents === "markdown") body.scrapeOptions = { formats: ["markdown"], maxAge: 0 };
 		return { instance, path: "search", method: "POST", body };
 	},
 
@@ -90,7 +91,8 @@ export const firecrawlAdapter: SearchAdapter = {
 	},
 
 	buildExtract(instance: ResolvedInstance, url: string): RequestSpec {
-		return { instance, path: "scrape", method: "POST", body: { url, formats: ["markdown"] } };
+		// maxAge: 0 同样让单页抓取始终实时，不用缓存正文。
+		return { instance, path: "scrape", method: "POST", body: { url, formats: ["markdown"], maxAge: 0 } };
 	},
 
 	checkExtract(response: ProviderResponse): void {

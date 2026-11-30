@@ -68,11 +68,12 @@ test("搜索请求构造与结果映射", async (t) => {
 	assert.deepEqual(rest, {
 		query: "node 26",
 		numResults: 5,
-		type: "lite",
 		includeDomains: ["example.com"],
 		excludeDomains: ["spam.example"],
-		contents: { text: true },
+		contents: { text: true, maxAgeHours: 0 },
 	});
+	// lite 不接受 contents.maxAgeHours，带正文时省掉 type 按 auto 请求。
+	assert.equal("type" in body, false);
 	const expected = Date.now() - 7 * 24 * 60 * 60 * 1000;
 	assert.ok(Math.abs(Date.parse(String(startPublishedDate)) - expected) < 60_000, String(startPublishedDate));
 
@@ -88,7 +89,7 @@ test("搜索请求构造与结果映射", async (t) => {
 	assert.equal(result.providerUsed, "exa");
 	assert.equal(response.requestId, "exa-req-1");
 	assert.equal(response.degraded, false);
-	assert.deepEqual(response.notes, []);
+	assert.match(response.notes.join("；"), /exa 的 lite 不支持 contents\.maxAgeHours，quality=basic 已按 auto 请求/);
 });
 
 test("contents 模式决定请求参数与正文来源", async (t) => {
@@ -102,7 +103,7 @@ test("contents 模式决定请求参数与正文来源", async (t) => {
 		const body = request.json as Record<string, unknown>;
 
 		if (contents === "summary") {
-			assert.deepEqual(body.contents, { summary: { query: "node 26" } });
+			assert.deepEqual(body.contents, { summary: { query: "node 26" }, maxAgeHours: 0 });
 		} else {
 			assert.equal("contents" in body, false, contents);
 		}
@@ -153,7 +154,7 @@ test("contents 抓取映射正文与标题", async (t) => {
 	const request = server.requests[0];
 	assert.ok(request);
 	assert.equal(request.path, "/contents");
-	assert.deepEqual(request.json, { ids: ["https://example.com/a"], text: true });
+	assert.deepEqual(request.json, { ids: ["https://example.com/a"], text: true, maxAgeHours: 0 });
 	assert.equal(response.title, "Example page");
 	assert.equal(response.content, "Extracted markdown.");
 	assert.equal(response.requestId, "exa-req-contents");
@@ -175,12 +176,14 @@ test("contents 的 statuses 报错按抓取失败处理", async (t) => {
 	assert.match(error.message, /CRAWL_NOT_FOUND/);
 });
 
-test("quality 映射 type，与 contents=summary 冲突时按 auto 请求并写 notes", async (t) => {
+test("quality 映射 type，请求正文时 lite 换成 auto 并写 notes", async (t) => {
 	const cases = [
-		{ quality: "basic" as const, contents: "none" as const, type: "lite" },
-		{ quality: "advanced" as const, contents: "none" as const, type: "auto" },
-		{ quality: "deep" as const, contents: "none" as const, type: "deep" },
-		{ quality: "basic" as const, contents: "summary" as const, type: undefined },
+		{ quality: "basic" as const, contents: "none" as const, type: "lite", live: false },
+		{ quality: "advanced" as const, contents: "none" as const, type: "auto", live: false },
+		{ quality: "deep" as const, contents: "none" as const, type: "deep", live: false },
+		{ quality: "basic" as const, contents: "summary" as const, type: undefined, live: true },
+		{ quality: "basic" as const, contents: "markdown" as const, type: undefined, live: true },
+		{ quality: "advanced" as const, contents: "markdown" as const, type: "auto", live: true },
 	];
 	for (const item of cases) {
 		const server = await startMockServer((_request, response) => sendJson(response, 200, SEARCH_RESPONSE));
@@ -193,9 +196,14 @@ test("quality 映射 type，与 contents=summary 冲突时按 auto 请求并写 
 			contents: item.contents,
 		});
 		const label = `${item.quality}/${item.contents}`;
-		assert.equal((server.requests[0]?.json as Record<string, unknown>).type, item.type, label);
+		const body = server.requests[0]?.json as Record<string, unknown>;
+		assert.equal(body.type, item.type, label);
+
+		const contents = body.contents as Record<string, unknown> | undefined;
+		assert.equal(contents?.maxAgeHours, item.live ? 0 : undefined, label);
+
 		if (item.type === undefined) {
-			assert.match(response.notes.join("；"), /lite 不支持 contents=summary，quality=basic 已按 auto 请求/, label);
+			assert.match(response.notes.join("；"), /lite 不支持 contents\.maxAgeHours，quality=basic 已按 auto 请求/, label);
 		} else {
 			assert.deepEqual(response.notes, [], label);
 		}

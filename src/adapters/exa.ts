@@ -19,10 +19,17 @@ const QUALITY_TYPES: Record<SearchQuality, "lite" | "auto" | "deep"> = {
 	deep: "deep",
 };
 
-/** lite 只接受官方列出的参数，contents=summary 与它冲突时省掉 type，按 auto 请求。 */
+/** 请求正文时按官方 schema 固定 maxAgeHours: 0，正文始终实时抓取。 */
+function contentsOf(params: SearchParams): Record<string, unknown> | undefined {
+	if (params.contents === "markdown") return { text: true, maxAgeHours: 0 };
+	if (params.contents === "summary") return { summary: { query: params.query }, maxAgeHours: 0 };
+	return undefined;
+}
+
+/** lite 只接受官方列出的参数，contents.maxAgeHours 不在其中，请求正文时省掉 type 按 auto 请求。 */
 function qualityType(params: SearchParams): { type?: "lite" | "auto" | "deep"; note?: string } {
-	if (params.quality === "basic" && params.contents === "summary") {
-		return { note: "exa 的 lite 不支持 contents=summary，quality=basic 已按 auto 请求" };
+	if (params.quality === "basic" && contentsOf(params) !== undefined) {
+		return { note: "exa 的 lite 不支持 contents.maxAgeHours，quality=basic 已按 auto 请求" };
 	}
 	return { type: QUALITY_TYPES[params.quality] };
 }
@@ -39,12 +46,6 @@ function publishedAfter(params: SearchParams, now: number): string | undefined {
 	if (!params.freshness) return undefined;
 	const days = FRESHNESS_DAYS[params.freshness];
 	return new Date(now - days * 24 * 60 * 60 * 1000).toISOString();
-}
-
-function contentsOf(params: SearchParams): Record<string, unknown> | undefined {
-	if (params.contents === "markdown") return { text: true };
-	if (params.contents === "summary") return { summary: { query: params.query } };
-	return undefined;
 }
 
 function hitOf(value: unknown, params: SearchParams): SearchHit | undefined {
@@ -114,7 +115,9 @@ export const exaAdapter: SearchAdapter = {
 
 	buildExtract(instance: ResolvedInstance, url: string): RequestSpec {
 		// Contents 的 HTTP 请求体用 ids 传 URL 或搜索结果里的文档 id。
-		return { instance, path: "contents", method: "POST", body: { ids: [url], text: true } };
+		// maxAgeHours: 0 让 /contents 始终抓取最新正文，不走缓存。
+		const body = { ids: [url], text: true, maxAgeHours: 0 };
+		return { instance, path: "contents", method: "POST", body };
 	},
 
 	checkExtract(response: ProviderResponse): void {
