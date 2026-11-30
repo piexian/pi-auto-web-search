@@ -99,16 +99,28 @@ Use `sdk`, `pool`, or `proxy` for `mode`. `pool` and `proxy` require `baseUrl`. 
 | `contents` | `none`, `summary`, `markdown` |
 | `answer` | Request a provider-generated answer |
 | `quality` | `basic`, `advanced`, or `deep`, default `basic`; each provider maps it to its own field |
+| `sourceMode` | `public`, `authoritative`, or `mixed`, unset by default; Tencent maps it to the official `Mode`, other providers have no native field |
 
 Quality mapping:
 
-| `quality` | Exa `type` | Tavily `search_depth` | Tencent `Mode` | xAI `reasoning.effort` |
-| --- | --- | --- | --- | --- |
-| `basic` | `lite` | `basic` | `0` | `low` |
-| `advanced` | `auto` | `advanced` | `2` | `medium` |
-| `deep` | `deep` | `advanced` | `1` | `high` |
+| `quality` | Exa `type` | Tavily `search_depth` | xAI `reasoning.effort` |
+| --- | --- | --- | --- |
+| `basic` | `lite` | `basic` | `low` |
+| `advanced` | `auto` | `advanced` | `medium` |
+| `deep` | `deep` | `advanced` | `high` |
 
-Firecrawl, DeepSeek, Cloudflare, and AnySearch have no quality field: the parameter is omitted from the request, and `advanced` or `deep` is reported as a downgrade in `notes`. Exa `lite` rejects `contents.maxAgeHours`, so requesting content omits `type` and uses `auto`, with the downgrade noted as well.
+Firecrawl, DeepSeek, Cloudflare, AnySearch, and Tencent have no quality field: the parameter is omitted from the request, and `advanced` or `deep` is reported as a downgrade in `notes`. Exa `lite` rejects `contents.maxAgeHours`, so requesting content omits `type` and uses `auto`, with the downgrade noted as well.
+
+Source-mode mapping:
+
+| `sourceMode` | Tencent `Mode` |
+| --- | --- |
+| unset | `0` |
+| `public` | `0` |
+| `authoritative` | `1` |
+| `mixed` | `2` |
+
+Tencent maps `Mode` with the official meaning: `0` public web, `1` authoritative vertical sources, `2` mixed; unset still requests `0`. Other providers have no source-mode field, so the parameter is omitted, results are returned as usual, and the downgrade is reported in `notes`; xAI only writes the source mode into the prompt as a soft constraint and adds no `notes` entry.
 
 ### Live content
 

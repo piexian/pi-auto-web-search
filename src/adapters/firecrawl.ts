@@ -1,7 +1,7 @@
 import type { ResolvedInstance } from "../config.ts";
 import { ProviderError, type ProviderResponse, type RequestSpec } from "../http.ts";
 import type { ExtractOutput, SearchAdapter, SearchHit, SearchOutput, SearchParams } from "./types.ts";
-import { asArray, asRecord, asString, businessFailure, qualityGapNote, rejectUnsupported } from "./util.ts";
+import { asArray, asRecord, asString, businessFailure, qualityGapNote, rejectUnsupported, sourceModeGapNote } from "./util.ts";
 
 const MAX_RESULTS = 100;
 
@@ -86,8 +86,11 @@ export const firecrawlAdapter: SearchAdapter = {
 		const hits = asArray(data.web)
 			.map((item) => hitOf(item, params))
 			.filter((hit): hit is SearchHit => hit !== undefined);
+		const notes: string[] = [];
 		const gap = qualityGapNote("firecrawl", params.quality);
-		return { hits, notes: gap === undefined ? [] : [gap], rateLimit: response.rateLimit };
+		if (gap) notes.push(gap);
+		if (params.sourceMode) notes.push(sourceModeGapNote("firecrawl", params.sourceMode));
+		return { hits, notes, rateLimit: response.rateLimit };
 	},
 
 	buildExtract(instance: ResolvedInstance, url: string): RequestSpec {

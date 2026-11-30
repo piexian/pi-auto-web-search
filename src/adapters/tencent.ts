@@ -7,17 +7,20 @@ import type {
 	SearchHit,
 	SearchOutput,
 	SearchParams,
-	SearchQuality,
+	SourceMode,
 } from "./types.ts";
-import { asArray, asNumber, asRecord, asString, businessFailure, rejectUnsupported } from "./util.ts";
+import { asArray, asNumber, asRecord, asString, businessFailure, qualityGapNote, rejectUnsupported } from "./util.ts";
 
 /** SearchPro 只按 10/20 条档位返回，超出 10 条的一律请求 20 条。 */
 const CNT_TIERS = [10, 20] as const;
 
 const MAX_EXCLUDE_DOMAINS = 5;
 
-/** Mode：0 公开网页，2 混合，1 优质权威垂直结果。 */
-const QUALITY_MODES: Record<SearchQuality, number> = { basic: 0, advanced: 2, deep: 1 };
+/** 信源范围映射官方 Mode：0 公开网页，1 优质权威垂直结果，2 混合结果。 */
+const SOURCE_MODE_VALUES: Record<SourceMode, number> = { public: 0, authoritative: 1, mixed: 2 };
+
+/** 不传 sourceMode 时保持官方的公开网页结果。 */
+const DEFAULT_MODE = SOURCE_MODE_VALUES.public;
 
 const FRESHNESS_CODES = { day: "d1", week: "d7", month: "m1", year: "y1" } as const;
 
@@ -115,7 +118,7 @@ export const tencentAdapter: SearchAdapter = {
 		const body: Record<string, unknown> = {
 			Query: params.query,
 			Cnt: cntOf(params.limit),
-			Mode: QUALITY_MODES[params.quality],
+			Mode: params.sourceMode === undefined ? DEFAULT_MODE : SOURCE_MODE_VALUES[params.sourceMode],
 		};
 		const site = siteOf(params);
 		if (site) body.Site = site;
@@ -141,8 +144,10 @@ export const tencentAdapter: SearchAdapter = {
 			.filter((hit): hit is SearchHit => hit !== undefined);
 
 		const cnt = cntOf(params.limit);
-		const notes =
-			params.limit < cnt ? [`tencent 每次按 ${cnt} 条档位返回，已按 ${params.limit} 条裁剪`] : [];
+		const notes: string[] = [];
+		if (params.limit < cnt) notes.push(`tencent 每次按 ${cnt} 条档位返回，已按 ${params.limit} 条裁剪`);
+		const gap = qualityGapNote("tencent", params.quality);
+		if (gap) notes.push(gap);
 		return { hits, notes, rateLimit: response.rateLimit };
 	},
 

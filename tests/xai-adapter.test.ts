@@ -247,3 +247,17 @@ test("reasoning、web_search_call 与 custom_tool_call 不进入答案，引用�
 	assert.doesNotMatch(response.answer ?? "", /内部推理|内部工具入参|内部查询/);
 	assert.deepEqual(response.results.map((item) => item.url), ["https://x.ai/post", "https://example.com/report"]);
 });
+
+test("sourceMode 只作为提示词软约束，不进请求字段也不写 notes", async (t) => {
+	const server = await startMockServer((_request, response) => sendJson(response, 200, RESPONSE_BODY));
+	t.after(() => server.close());
+
+	const response = await service(config([xai(server.base)])).search({ query: "node 26", sourceMode: "authoritative" });
+
+	const request = server.requests[0];
+	assert.ok(request);
+	const body = request.json as { input: { content: string }[] };
+	assert.match(body.input[0]?.content ?? "", /优先采用权威垂直信源/);
+	assert.equal("sourceMode" in (request.json as Record<string, unknown>), false);
+	assert.deepEqual(response.notes, []);
+});

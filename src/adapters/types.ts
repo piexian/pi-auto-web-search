@@ -11,11 +11,17 @@ export type SearchQuality = "basic" | "advanced" | "deep";
 
 export const SEARCH_QUALITIES: readonly SearchQuality[] = ["basic", "advanced", "deep"];
 
-/** 与供应商无关的搜索参数；limit 与 quality 已由 search-service 规范化。 */
+/** 统一信源范围；腾讯对应官方 Mode 0/1/2，与搜索深度无关。 */
+export type SourceMode = "public" | "authoritative" | "mixed";
+
+export const SOURCE_MODES: readonly SourceMode[] = ["public", "authoritative", "mixed"];
+
+/** 与供应商无关的搜索参数；limit、quality 与 sourceMode 已由 search-service 规范化。 */
 export interface SearchParams {
 	query: string;
 	limit: number;
 	quality: SearchQuality;
+	sourceMode?: SourceMode;
 	domains?: string[];
 	excludeDomains?: string[];
 	freshness?: Freshness;

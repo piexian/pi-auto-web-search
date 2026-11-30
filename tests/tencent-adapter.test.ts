@@ -333,18 +333,45 @@ test("签名头固定时间下可复现，token 不参与签名", async () => {
 	);
 });
 
-test("quality 映射 Mode，Cnt 档位不受影响", async (t) => {
+test("sourceMode 映射官方 Mode，不传时保持公开网页默认", async (t) => {
 	const cases = [
-		{ quality: "basic" as const, mode: 0 },
-		{ quality: "advanced" as const, mode: 2 },
-		{ quality: "deep" as const, mode: 1 },
+		{ sourceMode: undefined, mode: 0, label: "不传" },
+		{ sourceMode: "public" as const, mode: 0, label: "public" },
+		{ sourceMode: "authoritative" as const, mode: 1, label: "authoritative" },
+		{ sourceMode: "mixed" as const, mode: 2, label: "mixed" },
 	];
 	for (const item of cases) {
 		const server = await startMockServer((_request, response) => sendJson(response, 200, SEARCH_RESPONSE));
 		t.after(() => server.close());
 
-		await service(config([tencent(server.base)])).search({ query: "元宝搜索", limit: 3, quality: item.quality });
-		assert.deepEqual(server.requests[0]?.json, { Query: "元宝搜索", Cnt: 10, Mode: item.mode }, item.quality);
+		await service(config([tencent(server.base)])).search({
+			query: "元宝搜索",
+			limit: 3,
+			sourceMode: item.sourceMode,
+		});
+		assert.deepEqual(server.requests[0]?.json, { Query: "元宝搜索", Cnt: 10, Mode: item.mode }, item.label);
+	}
+});
+
+test("quality 只影响搜索深度，不改 Mode 并在 notes 说明降级", async (t) => {
+	const cases = [
+		{ quality: "basic" as const, note: undefined },
+		{ quality: "advanced" as const, note: /tencent 没有质量参数，quality=advanced 已按默认深度请求/ },
+		{ quality: "deep" as const, note: /tencent 没有质量参数，quality=deep 已按默认深度请求/ },
+	];
+	for (const item of cases) {
+		const server = await startMockServer((_request, response) => sendJson(response, 200, SEARCH_RESPONSE));
+		t.after(() => server.close());
+
+		const response = await service(config([tencent(server.base)])).search({
+			query: "元宝搜索",
+			limit: 3,
+			quality: item.quality,
+		});
+		assert.deepEqual(server.requests[0]?.json, { Query: "元宝搜索", Cnt: 10, Mode: 0 }, item.quality);
+		const qualityNotes = response.notes.filter((note) => note.includes("没有质量参数"));
+		if (item.note) assert.match(qualityNotes.join("；"), item.note, item.quality);
+		else assert.deepEqual(qualityNotes, [], item.quality);
 	}
 });
 

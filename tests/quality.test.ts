@@ -57,3 +57,40 @@ test("quality 非法值按请求错误拒绝，不发请求", async (t) => {
 	assert.match(error.message, /quality 必须是 basic、advanced、deep/);
 	assert.equal(server.requests.length, 0);
 });
+
+test("sourceMode 非法值按请求错误拒绝，不发请求", async (t) => {
+	const server = await startMockServer((_request, response) => sendJson(response, 200, SEARCH_RESPONSE));
+	t.after(() => server.close());
+
+	const error = await rejection(
+		service(config([anysearch(server.base)])).search({ query: "pi", sourceMode: "official" as never }),
+	);
+	assert.equal(error.code, "invalidRequest");
+	assert.match(error.message, /sourceMode 必须是 public、authoritative、mixed/);
+	assert.equal(server.requests.length, 0);
+});
+
+test("非腾讯实例收到 sourceMode 时不跳过实例，只在 notes 说明降级", async (t) => {
+	const server = await startMockServer((_request, response) => sendJson(response, 200, SEARCH_RESPONSE));
+	t.after(() => server.close());
+
+	const response = await service(config([anysearch(server.base)])).search({ query: "pi", sourceMode: "authoritative" });
+	assert.equal(server.requests.length, 1);
+	assert.equal(response.instance, "main");
+	assert.equal((server.requests[0]?.json as Record<string, unknown>).sourceMode, undefined);
+	assert.match(response.notes.join("；"), /anysearch 没有信源范围参数，sourceMode=authoritative 已按供应商默认信源请求/);
+	assert.equal(response.results.length, 1);
+});
+
+test("显式实例收到 sourceMode 同样返回结果，不按不支持拒绝", async (t) => {
+	const server = await startMockServer((_request, response) => sendJson(response, 200, SEARCH_RESPONSE));
+	t.after(() => server.close());
+
+	const response = await service(config([anysearch(server.base)])).search({
+		query: "pi",
+		instance: "main",
+		sourceMode: "mixed",
+	});
+	assert.equal(server.requests.length, 1);
+	assert.match(response.notes.join("；"), /sourceMode=mixed/);
+});

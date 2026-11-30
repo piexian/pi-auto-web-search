@@ -8,7 +8,7 @@ import type {
 	SearchParams,
 	SearchQuality,
 } from "./types.ts";
-import { asArray, asNumber, asRecord, asString, businessFailure, rejectUnsupported } from "./util.ts";
+import { asArray, asNumber, asRecord, asString, businessFailure, rejectUnsupported, sourceModeGapNote } from "./util.ts";
 
 const MAX_RESULTS = 100;
 
@@ -109,8 +109,11 @@ export const exaAdapter: SearchAdapter = {
 		const hits = asArray(data.results)
 			.map((item) => hitOf(item, params))
 			.filter((hit): hit is SearchHit => hit !== undefined);
+		const notes: string[] = [];
 		const note = qualityType(params).note;
-		return { hits, notes: note === undefined ? [] : [note], rateLimit: response.rateLimit };
+		if (note !== undefined) notes.push(note);
+		if (params.sourceMode) notes.push(sourceModeGapNote("exa", params.sourceMode));
+		return { hits, notes, rateLimit: response.rateLimit };
 	},
 
 	buildExtract(instance: ResolvedInstance, url: string): RequestSpec {

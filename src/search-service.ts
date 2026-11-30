@@ -3,7 +3,7 @@ import { ProviderError, type HttpClient, type RateLimitInfo } from "./http.ts";
 import type { KeyState } from "./key-pool.ts";
 import type { PresetId } from "./presets.ts";
 import { ADAPTERS } from "./adapters/index.ts";
-import { SEARCH_QUALITIES } from "./adapters/types.ts";
+import { SEARCH_QUALITIES, SOURCE_MODES } from "./adapters/types.ts";
 import type {
 	ContentsMode,
 	Freshness,
@@ -12,6 +12,7 @@ import type {
 	SearchParams,
 	SearchQuality,
 	SearchResult,
+	SourceMode,
 } from "./adapters/types.ts";
 
 export const MAX_LIMIT = 20;
@@ -24,6 +25,7 @@ export interface SearchRequest {
 	query: string;
 	limit?: number;
 	quality?: SearchQuality;
+	sourceMode?: SourceMode;
 	domains?: string[];
 	excludeDomains?: string[];
 	freshness?: Freshness;
@@ -114,7 +116,13 @@ function normalizeParams(
 		throw requestError(`quality 必须是 ${SEARCH_QUALITIES.join("、")}`);
 	}
 
+	const sourceMode = request.sourceMode;
+	if (sourceMode !== undefined && !SOURCE_MODES.includes(sourceMode)) {
+		throw requestError(`sourceMode 必须是 ${SOURCE_MODES.join("、")}`);
+	}
+
 	const params: SearchParams = { query, limit: capped, quality };
+	if (sourceMode !== undefined) params.sourceMode = sourceMode;
 	const domains = domainList(request.domains, "domains");
 	const excludeDomains = domainList(request.excludeDomains, "excludeDomains");
 	if (domains) params.domains = domains;

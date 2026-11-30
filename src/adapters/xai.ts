@@ -8,6 +8,7 @@ import type {
 	SearchOutput,
 	SearchParams,
 	SearchQuality,
+	SourceMode,
 } from "./types.ts";
 import { asArray, asRecord, asString, businessFailure, rejectUnsupported } from "./util.ts";
 
@@ -39,10 +40,18 @@ const FRESHNESS_WINDOW: Record<Freshness, string> = {
 	year: "最近一年",
 };
 
-/** 提示词固定要求优先当前来源，freshness 只追加发布窗口。 */
+/** 信源范围官方没有对应字段，只作为提示词里的软约束。 */
+const SOURCE_MODE_HINTS: Record<SourceMode, string> = {
+	public: "优先采用公开网页来源。",
+	authoritative: "优先采用权威垂直信源，如政府、学术与财经机构发布的内容。",
+	mixed: "同时兼顾公开网页与权威垂直信源。",
+};
+
+/** 提示词固定要求优先当前来源，freshness 与 sourceMode 只追加约束。 */
 function inputOf(params: SearchParams): string {
 	const window = params.freshness ? `只采纳${FRESHNESS_WINDOW[params.freshness]}内发布的内容。` : "";
-	return `${params.query}\n\n优先采用当前可访问的来源，并核对页面发布或更新日期。${window}`;
+	const source = params.sourceMode ? SOURCE_MODE_HINTS[params.sourceMode] : "";
+	return `${params.query}\n\n优先采用当前可访问的来源，并核对页面发布或更新日期。${source}${window}`;
 }
 
 function invalid(instance: ResolvedInstance, message: string): ProviderError {

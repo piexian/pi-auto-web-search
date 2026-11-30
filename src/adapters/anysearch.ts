@@ -1,7 +1,7 @@
 import type { ResolvedInstance } from "../config.ts";
 import type { ProviderResponse, RequestSpec } from "../http.ts";
 import type { ExtractOutput, SearchAdapter, SearchHit, SearchOutput, SearchParams } from "./types.ts";
-import { asArray, asRecord, asString, businessFailure, qualityGapNote, rejectUnsupported } from "./util.ts";
+import { asArray, asRecord, asString, businessFailure, qualityGapNote, rejectUnsupported, sourceModeGapNote } from "./util.ts";
 
 const MAX_RESULTS = 10;
 
@@ -71,6 +71,7 @@ export const anysearchAdapter: SearchAdapter = {
 		if (params.limit > MAX_RESULTS) notes.push(`anysearch 每次最多 ${MAX_RESULTS} 条，已从 ${params.limit} 条裁剪`);
 		const gap = qualityGapNote("anysearch", params.quality);
 		if (gap) notes.push(gap);
+		if (params.sourceMode) notes.push(sourceModeGapNote("anysearch", params.sourceMode));
 		return { hits, notes, rateLimit: response.rateLimit };
 	},
 

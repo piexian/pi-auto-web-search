@@ -8,7 +8,7 @@ import type {
 	SearchParams,
 	SearchQuality,
 } from "./types.ts";
-import { asArray, asNumber, asRecord, asString, businessFailure, qualityDowngradeNote } from "./util.ts";
+import { asArray, asNumber, asRecord, asString, businessFailure, qualityDowngradeNote, sourceModeGapNote } from "./util.ts";
 
 const MAX_RESULTS = 20;
 
@@ -80,6 +80,7 @@ export const tavilyAdapter: SearchAdapter = {
 			.filter((hit): hit is SearchHit => hit !== undefined);
 		const answer = asString(data.answer);
 		const notes = params.quality === "deep" ? [qualityDowngradeNote("tavily", "deep", "advanced")] : [];
+		if (params.sourceMode) notes.push(sourceModeGapNote("tavily", params.sourceMode));
 		return { hits, answer, notes, rateLimit: response.rateLimit };
 	},
 

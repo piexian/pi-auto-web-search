@@ -96,6 +96,12 @@ const searchParameters = Type.Object({
 	quality: Type.Optional(
 		stringEnum(["basic", "advanced", "deep"] as const, "搜索质量档位，默认 basic，各供应商按自身能力映射"),
 	),
+	sourceMode: Type.Optional(
+		stringEnum(
+			["public", "authoritative", "mixed"] as const,
+			"信源范围，默认不传按供应商默认信源；腾讯映射官方 Mode 0/1/2",
+		),
+	),
 	domains: Type.Optional(Type.Array(Type.String(), { description: "只保留这些域名" })),
 	excludeDomains: Type.Optional(Type.Array(Type.String(), { description: "排除这些域名" })),
 	freshness: Type.Optional(stringEnum(["day", "week", "month", "year"] as const, "结果时间范围")),
@@ -324,6 +330,7 @@ export function createSearchTool(runtime: SearchRuntime): ToolDefinition<typeof 
 					query: params.query,
 					limit: params.limit,
 					quality: params.quality,
+					sourceMode: params.sourceMode,
 					domains: params.domains,
 					excludeDomains: params.excludeDomains,
 					freshness: params.freshness,

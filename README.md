@@ -99,16 +99,28 @@ pi -e .
 | `contents` | `none`、`summary`、`markdown` |
 | `answer` | 请求供应商整理答案 |
 | `quality` | `basic`、`advanced`、`deep`，默认 `basic`；各供应商按自身字段映射 |
+| `sourceMode` | `public`、`authoritative`、`mixed`，默认不传；腾讯映射官方 `Mode`，其余供应商没有原生字段 |
 
 质量档位映射：
 
-| `quality` | Exa `type` | Tavily `search_depth` | Tencent `Mode` | xAI `reasoning.effort` |
-| --- | --- | --- | --- | --- |
-| `basic` | `lite` | `basic` | `0` | `low` |
-| `advanced` | `auto` | `advanced` | `2` | `medium` |
-| `deep` | `deep` | `advanced` | `1` | `high` |
+| `quality` | Exa `type` | Tavily `search_depth` | xAI `reasoning.effort` |
+| --- | --- | --- | --- |
+| `basic` | `lite` | `basic` | `low` |
+| `advanced` | `auto` | `advanced` | `medium` |
+| `deep` | `deep` | `advanced` | `high` |
 
-Firecrawl、DeepSeek、Cloudflare、AnySearch 没有质量字段，请求不带该参数；`advanced` 与 `deep` 会在 `notes` 里说明降级。Exa 的 `lite` 不接受 `contents.maxAgeHours`，请求正文时省掉 `type` 并按 `auto` 请求，同样写入 `notes`。
+Firecrawl、DeepSeek、Cloudflare、AnySearch、Tencent 没有质量字段，请求不带该参数；`advanced` 与 `deep` 会在 `notes` 里说明降级。Exa 的 `lite` 不接受 `contents.maxAgeHours`，请求正文时省掉 `type` 并按 `auto` 请求，同样写入 `notes`。
+
+信源范围映射：
+
+| `sourceMode` | Tencent `Mode` |
+| --- | --- |
+| 不传 | `0` |
+| `public` | `0` |
+| `authoritative` | `1` |
+| `mixed` | `2` |
+
+腾讯按官方语义映射 `Mode`：`0` 公开网页、`1` 优质权威垂直信源、`2` 混合，不传时仍请求 `0`。其余供应商没有信源范围字段，请求不带该参数，结果照常返回并在 `notes` 说明降级；xAI 把信源范围写进提示词作为软约束，不写 `notes`。
 
 ### 实时正文
 
