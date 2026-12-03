@@ -8,7 +8,7 @@ import type {
 	SearchParams,
 	SourceMode,
 } from "./types.ts";
-import { asArray, asNumber, asRecord, asString, businessFailure, countryGapNote, qualityGapNote, rejectUnsupported } from "./util.ts";
+import { asArray, asNumber, asRecord, asString, businessFailure, countryGapNote, qualityGapNote, rejectNoMap, rejectUnsupported } from "./util.ts";
 
 /** SearchPro 只按 10/20 条档位返回，超出 10 条的一律请求 20 条。 */
 const CNT_TIERS = [10, 20] as const;
@@ -108,7 +108,7 @@ function hitOf(value: unknown, params: SearchParams): SearchHit | undefined {
 /** 腾讯云元宝搜索：使用服务 API KEY（Bearer）调用 SearchPro，只提供搜索。 */
 export const tencentAdapter: SearchAdapter = {
 	preset: "tencent",
-	capabilities: { search: true, fetch: false },
+	capabilities: { search: true, fetch: false, map: false },
 
 	unsupported: unsupportedParams,
 
@@ -160,5 +160,13 @@ export const tencentAdapter: SearchAdapter = {
 
 	mapExtract(): ExtractOutput {
 		throw new ProviderError({ instance: "tencent", code: "invalidRequest", message: NO_FETCH });
+	},
+
+	buildMap(instance) {
+		rejectNoMap(instance.id, "tencent");
+	},
+
+	mapSite() {
+		rejectNoMap("tencent", "tencent");
 	},
 };

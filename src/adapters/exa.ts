@@ -9,7 +9,7 @@ import type {
 	SearchParams,
 	SearchQuality,
 } from "./types.ts";
-import { asArray, asNumber, asRecord, asString, businessFailure, markdownOnlyExtract, rejectUnsupported, sourceModeGapNote } from "./util.ts";
+import { asArray, asNumber, asRecord, asString, businessFailure, markdownOnlyExtract, rejectNoMap, rejectUnsupported, sourceModeGapNote } from "./util.ts";
 
 const MAX_RESULTS = 100;
 
@@ -76,7 +76,7 @@ function hitOf(value: unknown, params: SearchParams): SearchHit | undefined {
 /** Exa：x-api-key 鉴权，search 返回 results，contents 按 ids 抓正文。 */
 export const exaAdapter: SearchAdapter = {
 	preset: "exa",
-	capabilities: { search: true, fetch: true },
+	capabilities: { search: true, fetch: true, map: false },
 
 	unsupported: unsupportedParams,
 
@@ -150,4 +150,12 @@ export const exaAdapter: SearchAdapter = {
 	},
 
 	unsupportedExtract: markdownOnlyExtract,
+
+	buildMap(instance) {
+		rejectNoMap(instance.id, "exa");
+	},
+
+	mapSite() {
+		rejectNoMap("exa", "exa");
+	},
 };

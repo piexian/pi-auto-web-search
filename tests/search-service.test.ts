@@ -23,6 +23,10 @@ function firecrawl(base: string): Record<string, unknown> {
 	return { id: "firecrawl", preset: "firecrawl", mode: "sdk", baseUrl: base, keys: ["${KEY_A}"] };
 }
 
+function exa(base: string): Record<string, unknown> {
+	return { id: "exa", preset: "exa", mode: "sdk", baseUrl: base, keys: ["${KEY_A}"] };
+}
+
 function cloudflare(base: string): Record<string, unknown> {
 	return {
 		id: "cloudflare",
@@ -309,6 +313,49 @@ test("html 格式跳过 anysearch，由 cloudflare 抓取", async (t) => {
 	assert.equal(response.content, "<p>Hello</p>");
 	assert.equal(response.instance, "cloudflare");
 	assert.equal(response.providerUsed, "cloudflare");
+});
+
+test("map 跳过没有站点地图的实例，由 tavily 发出 /map", async (t) => {
+	const first = await startMockServer((request, response) => sendJson(response, 200, { code: 0, data: { content: "x" } }));
+	const second = await startMockServer((request, response) =>
+		sendJson(response, 200, {
+			base_url: "https://example.com",
+			results: ["https://example.com/", "https://example.com/about"],
+			response_time: 0.3,
+			request_id: "req-map-chain",
+		}),
+	);
+	t.after(() => first.close());
+	t.after(() => second.close());
+
+	const loaded = config([anysearch(first.base), tavily("tavily", second.base)], {
+		fetchChain: ["anysearch", "tavily"],
+	});
+	const response = await service(loaded).map({ url: "https://example.com/" });
+
+	assert.equal(first.requests.length, 0);
+	assert.equal(second.requests.length, 1);
+	assert.equal(second.requests[0]?.path, "/map");
+	assert.deepEqual(second.requests[0]?.json, { url: "https://example.com/", limit: 50 });
+	assert.equal(response.instance, "tavily");
+	assert.equal(response.providerUsed, "tavily");
+	assert.deepEqual(
+		response.links.map((link) => link.url),
+		["https://example.com/", "https://example.com/about"],
+	);
+	assert.match(response.notes.join("；"), /已跳过 anysearch：不支持 站点地图/);
+});
+
+test("指定实例 exa 不支持站点地图且零请求", async (t) => {
+	const server = await startMockServer((request, response) => sendJson(response, 200, { results: [] }));
+	t.after(() => server.close());
+
+	const error = await rejection(
+		service(config([exa(server.base)])).map({ url: "https://example.com/", instance: "exa" }),
+	);
+	assert.equal(error.code, "invalidRequest");
+	assert.match(error.message, /实例 exa 不支持 站点地图/);
+	assert.equal(server.requests.length, 0);
 });
 
 test("未知实例直接报错，不发请求", async (t) => {

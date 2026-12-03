@@ -225,6 +225,36 @@ test("scrape links 请求 formats 为 links，正文为 JSON 数组", async (t) 
 	}
 });
 
+test("map 请求 /v2/map，body 只有 url 与 limit，links 含 title", async (t) => {
+	const server = await startMockServer((_request, response) =>
+		sendJson(response, 200, {
+			success: true,
+			links: [
+				{ url: "https://example.com/", title: "Home", description: "Start here" },
+				{ url: "https://example.com/about", title: "About" },
+			],
+		}),
+	);
+	t.after(() => server.close());
+
+	const response = await service(config([firecrawl(server.base)])).map({
+		url: "https://example.com/",
+		limit: 20,
+		instructions: "find docs",
+	});
+	const request = server.requests[0];
+	assert.ok(request);
+	assert.equal(request.method, "POST");
+	assert.equal(request.path, "/v2/map");
+	assert.deepEqual(request.json, { url: "https://example.com/", limit: 20 });
+	assert.equal("search" in (request.json as object), false);
+	assert.deepEqual(response.links, [
+		{ url: "https://example.com/", title: "Home", description: "Start here" },
+		{ url: "https://example.com/about", title: "About" },
+	]);
+	assert.match(response.notes.join("；"), /firecrawl 没有 instructions，已按默认站点地图请求/);
+});
+
 test("scrape 缺对应字段时失败，不返回其它格式正文", async (t) => {
 	const others = {
 		markdown: "Extracted markdown.",

@@ -3,6 +3,8 @@ import type { ProviderResponse, RequestSpec } from "../http.ts";
 import type {
 	ExtractOutput,
 	ExtractParams,
+	MapOutput,
+	MapParams,
 	SearchAdapter,
 	SearchHit,
 	SearchOutput,
@@ -45,7 +47,7 @@ function hitOf(value: unknown, params: SearchParams): SearchHit | undefined {
 /** Tavily：Bearer 鉴权，search 与 extract 都是 POST；结果字段见官方 API 参考。 */
 export const tavilyAdapter: SearchAdapter = {
 	preset: "tavily",
-	capabilities: { search: true, fetch: true },
+	capabilities: { search: true, fetch: true, map: true },
 
 	unsupported(): string[] {
 		return [];
@@ -120,5 +122,27 @@ export const tavilyAdapter: SearchAdapter = {
 
 	unsupportedExtract(params) {
 		return params.format === "markdown" || params.format === "text" ? [] : [params.format];
+	},
+
+	buildMap(instance: ResolvedInstance, params: MapParams): RequestSpec {
+		const body: Record<string, unknown> = { url: params.url, limit: params.limit };
+		if (params.instructions) body.instructions = params.instructions;
+		return { instance, path: "map", method: "POST", body, kind: "crawl" };
+	},
+
+	checkMap(response: ProviderResponse): void {
+		const data = asRecord(response.data);
+		if (!data || !Array.isArray(data.results)) {
+			throw businessFailure(response, "tavily 响应缺少 results");
+		}
+	},
+
+	mapSite(response: ProviderResponse): MapOutput {
+		const data = asRecord(response.data) ?? {};
+		const links = asArray(data.results)
+			.map((item) => asString(item))
+			.filter((url): url is string => url !== undefined)
+			.map((url) => ({ url }));
+		return { links };
 	},
 };

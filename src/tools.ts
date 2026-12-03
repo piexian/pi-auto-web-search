@@ -13,9 +13,9 @@ import {
 } from "./cloudflare-oauth.ts";
 import { HttpClient, ProviderError, type ProviderAttempt } from "./http.ts";
 import { formatInstanceQuotaSummary, UsageStore } from "./key-quota.ts";
-import { SearchService, type ExtractResponse, type SearchResponse } from "./search-service.ts";
+import { SearchService, type ExtractResponse, type MapResponse, type SearchResponse } from "./search-service.ts";
 import { openSearchPanel, runCloudflareLogin, runCloudflareLogout } from "./settings-ui.ts";
-import type { SearchResult } from "./adapters/types.ts";
+import type { MapLink, SearchResult } from "./adapters/types.ts";
 
 /** 单条摘要在工具输出里的上限，避免把长正文全部塞回模型上下文。 */
 const SNIPPET_CHARS = 400;
@@ -196,6 +196,17 @@ const searchParameters = Type.Object({
 	answer: Type.Optional(Type.Boolean({ description: "同时返回整理后的答案，仅部分供应商支持" })),
 });
 
+/** 站点地图工具参数。 */
+const mapParameters = Type.Object({
+	url: Type.String({ description: "要遍历的 http(s) 站点地址" }),
+	instructions: Type.Optional(
+		Type.String({ description: "站点地图指引，仅 Tavily 兑现；Firecrawl 跳过并写 notes" }),
+	),
+	limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 100, description: "返回 URL 条数，默认 50，上限 100" })),
+	instance: Type.Optional(Type.String({ description: "指定实例 id，跳过默认链" })),
+	chain: Type.Optional(Type.Array(Type.String(), { description: "临时覆盖实例顺序" })),
+});
+
 /** 抓取工具参数。 */
 const fetchParameters = Type.Object({
 	url: Type.String({ description: "要抓取的 http(s) 地址" }),
@@ -233,6 +244,23 @@ const searchSuccessOutput = Type.Object({
 			date: Type.Optional(Type.String()),
 			score: Type.Optional(Type.Number()),
 			degraded: Type.Optional(Type.Boolean()),
+		}),
+	),
+});
+
+/** 站点地图成功的结构化输出。 */
+const mapSuccessOutput = Type.Object({
+	url: Type.String(),
+	instance: Type.String(),
+	providerUsed: Type.String(),
+	degraded: Type.Boolean(),
+	elapsedMs: Type.Number(),
+	notes: Type.Array(Type.String()),
+	links: Type.Array(
+		Type.Object({
+			url: Type.String(),
+			title: Type.Optional(Type.String()),
+			description: Type.Optional(Type.String()),
 		}),
 	),
 });
@@ -278,9 +306,14 @@ const searchOutput = Type.Union([searchSuccessOutput, failureOutput]);
 /** 抓取工具的结构化输出，覆盖成功正文与失败尝试链。 */
 const fetchOutput = Type.Union([fetchSuccessOutput, failureOutput]);
 
+/** 站点地图工具的结构化输出，覆盖成功链接与失败尝试链。 */
+const mapOutput = Type.Union([mapSuccessOutput, failureOutput]);
+
 type SearchParams = Static<typeof searchParameters>;
 
 type FetchParams = Static<typeof fetchParameters>;
+
+type MapToolParams = Static<typeof mapParameters>;
 
 /** 搜索工具的结果详情，供 TUI 渲染与测试使用。 */
 export interface SearchDetails {
@@ -301,6 +334,17 @@ export interface FetchDetails {
 	elapsedMs: number;
 	degraded: boolean;
 	title?: string;
+	error?: string;
+}
+
+/** 站点地图工具的结果详情。 */
+export interface MapDetails {
+	instance: string;
+	providerUsed: string;
+	count: number;
+	elapsedMs: number;
+	degraded: boolean;
+	items: string[];
 	error?: string;
 }
 
@@ -395,6 +439,14 @@ function toPlainText(markdown: string): string {
 		.trim();
 }
 
+/** 单条站点地图链接的 JSON 形态，作为 structuredContent 的一部分。 */
+function linkJson(item: MapLink): Record<string, JsonValue> {
+	const json: Record<string, JsonValue> = { url: item.url };
+	if (item.title !== undefined) json.title = item.title;
+	if (item.description !== undefined) json.description = item.description;
+	return json;
+}
+
 /** 单条结果的 JSON 形态，作为 structuredContent 的一部分。 */
 function resultJson(item: SearchResult): Record<string, JsonValue> {
 	const json: Record<string, JsonValue> = {
@@ -423,6 +475,23 @@ function searchText(response: SearchResponse, elapsedMs: number): string {
 		if (item.date) lines.push(`   日期：${item.date}`);
 		const body = item.snippet ?? item.content;
 		if (body) lines.push(`   ${clip(body, item.snippet ? SNIPPET_CHARS : CONTENT_CHARS)}`);
+	});
+	if (response.notes.length > 0) lines.push("", `备注：${response.notes.join("；")}`);
+	return lines.join("\n");
+}
+
+/** 模型看到的站点地图结果文本。 */
+function mapText(response: MapResponse, elapsedMs: number): string {
+	const lines = [
+		`实例 ${response.instance}（${response.providerUsed}）`,
+		`${response.links.length} 条结果，耗时 ${formatDuration(elapsedMs)}${response.degraded ? "，已降级" : ""}`,
+	];
+	response.links.forEach((item, index) => {
+		if (item.title) {
+			lines.push("", `${index + 1}. ${item.title}`, `   ${item.url}`);
+		} else {
+			lines.push("", `${index + 1}. ${item.url}`);
+		}
 	});
 	if (response.notes.length > 0) lines.push("", `备注：${response.notes.join("；")}`);
 	return lines.join("\n");
@@ -472,6 +541,7 @@ export function createSearchTool(runtime: SearchRuntime): ToolDefinition<typeof 
 		promptGuidelines: [
 			"Use web-search for internet searches and cite the returned urls.",
 			"Use web-fetch when a page's full content is needed instead of a snippet.",
+			"Use web-map to discover URLs on a website.",
 		],
 		parameters: searchParameters,
 		outputSchema: searchOutput,
@@ -631,6 +701,85 @@ export function createFetchTool(runtime: SearchRuntime): ToolDefinition<typeof f
 		},
 		renderResult(result, { expanded }, theme) {
 			return new Text(fetchSummary(result.details, theme, expanded), 0, 0);
+		},
+	};
+}
+
+/** 站点地图工具：遍历站点发现 URL，目前 Tavily 与 Firecrawl 兑现。 */
+export function createMapTool(runtime: SearchRuntime): ToolDefinition<typeof mapParameters, MapDetails> {
+	return {
+		name: "web-map",
+		label: "Web Map",
+		description: "遍历站点发现 URL，目前 Tavily 与 Firecrawl 兑现，支持故障切换。",
+		promptSnippet: "Map a website to a list of URLs",
+		promptGuidelines: [
+			"Use web-map to discover which pages exist on a website.",
+			"Use web-fetch when a page's full content is needed.",
+		],
+		parameters: mapParameters,
+		outputSchema: mapOutput,
+		async execute(_toolCallId, params: MapToolParams, signal) {
+			const started = Date.now();
+			try {
+				const { service } = runtime.snapshot();
+				const response = await service.map({
+					url: params.url,
+					instructions: params.instructions,
+					limit: params.limit,
+					instance: params.instance,
+					chain: params.chain,
+					signal,
+				});
+				const elapsedMs = Date.now() - started;
+				runtime.clearFailure(response.instance);
+				return {
+					content: [{ type: "text", text: mapText(response, elapsedMs) }],
+					details: {
+						instance: response.instance,
+						providerUsed: response.providerUsed,
+						count: response.links.length,
+						elapsedMs,
+						degraded: response.degraded,
+						items: response.links.map((item) => item.title ?? item.url),
+					},
+					structuredContent: {
+						url: response.url,
+						instance: response.instance,
+						providerUsed: response.providerUsed,
+						degraded: response.degraded,
+						elapsedMs,
+						notes: response.notes,
+						links: response.links.map(linkJson),
+					},
+				};
+			} catch (error) {
+				const message = failureText(error, runtime.configPath);
+				rememberFailures(runtime, error);
+				return {
+					content: [{ type: "text", text: message }],
+					details: {
+						instance: "",
+						providerUsed: "",
+						count: 0,
+						elapsedMs: Date.now() - started,
+						degraded: false,
+						items: [],
+						error: message,
+					},
+					structuredContent: failureJson(error, message),
+					isError: true,
+				};
+			}
+		},
+		renderCall(args, theme) {
+			let text = theme.fg("toolTitle", theme.bold("web-map ")) + theme.fg("muted", args.url);
+			const hints = [args.instance && `实例 ${args.instance}`, args.limit !== undefined && `${args.limit} 条`];
+			const visible = hints.filter((hint): hint is string => Boolean(hint));
+			if (visible.length > 0) text += theme.fg("dim", ` · ${visible.join(" · ")}`);
+			return new Text(text, 0, 0);
+		},
+		renderResult(result, { expanded }, theme) {
+			return new Text(searchSummary(result.details, theme, expanded), 0, 0);
 		},
 	};
 }

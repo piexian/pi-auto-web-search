@@ -9,8 +9,9 @@ import type {
 	ExtractParams,
 	FetchOutputFormat,
 	Freshness,
+	MapLink,
+	MapParams,
 	SearchAdapter,
-	SearchHit,
 	SearchParams,
 	SearchQuality,
 	SearchResult,
@@ -20,7 +21,11 @@ import type {
 
 export const MAX_LIMIT = 20;
 
+export const MAX_MAP_LIMIT = 100;
+
 const DEFAULT_LIMIT = 10;
+
+const DEFAULT_MAP_LIMIT = 50;
 
 const DEFAULT_QUALITY: SearchQuality = "basic";
 
@@ -66,6 +71,26 @@ export interface ExtractResponse {
 	url: string;
 	title?: string;
 	content: string;
+	instance: string;
+	providerUsed: PresetId;
+	degraded: boolean;
+	notes: string[];
+	requestId?: string;
+	rateLimit?: RateLimitInfo;
+}
+
+export interface MapRequest {
+	url: string;
+	instructions?: string;
+	limit?: number;
+	instance?: string;
+	chain?: string[];
+	signal?: AbortSignal;
+}
+
+export interface MapResponse {
+	url: string;
+	links: MapLink[];
 	instance: string;
 	providerUsed: PresetId;
 	degraded: boolean;
@@ -162,13 +187,13 @@ function normalizeParams(
 }
 
 /** 按 URL 去重并保留首次出现的顺序；重复项不占结果名额。 */
-function uniqueHits(hits: SearchHit[], limit: number): SearchHit[] {
+function uniqueByUrl<T extends { url: string }>(items: T[], limit: number): T[] {
 	const seen = new Set<string>();
-	const unique: SearchHit[] = [];
-	for (const hit of hits) {
-		if (seen.has(hit.url)) continue;
-		seen.add(hit.url);
-		unique.push(hit);
+	const unique: T[] = [];
+	for (const item of items) {
+		if (seen.has(item.url)) continue;
+		seen.add(item.url);
+		unique.push(item);
 		if (unique.length >= limit) break;
 	}
 	return unique;
@@ -208,7 +233,7 @@ export class SearchService {
 		const instance = this.instanceOf(response.instance);
 		const output = this.adapterFor(instance).mapSearch(response, params);
 		const degraded = response.degraded === true;
-		const results = uniqueHits(output.hits, params.limit).map((hit) => ({
+		const results = uniqueByUrl(output.hits, params.limit).map((hit) => ({
 			...hit,
 			instance: instance.id,
 			providerUsed: instance.preset.id,
@@ -261,6 +286,40 @@ export class SearchService {
 			providerUsed: instance.preset.id,
 			degraded: response.degraded === true,
 			notes,
+			requestId: response.requestId,
+			rateLimit: response.rateLimit,
+		};
+	}
+
+	async map(request: MapRequest): Promise<MapResponse> {
+		const url = normalizeUrl(request.url);
+		const limit = request.limit ?? DEFAULT_MAP_LIMIT;
+		if (!Number.isInteger(limit) || limit < 1 || limit > MAX_MAP_LIMIT) {
+			throw requestError(`limit 必须是 1 到 ${MAX_MAP_LIMIT} 的整数`);
+		}
+
+		const params: MapParams = { url, limit };
+		const instructions = request.instructions?.trim();
+		if (instructions) params.instructions = instructions;
+
+		const { chain, notes } = this.resolveChain(request, this.config.fetchChain, (instance) =>
+			this.mapGap(instance),
+		);
+		const response = await this.client.execute(
+			chain,
+			(instance) => this.adapterFor(instance).buildMap(instance, params),
+			{ signal: request.signal },
+			(result) => this.adapterFor(this.instanceOf(result.instance)).checkMap?.(result, params),
+		);
+		const instance = this.instanceOf(response.instance);
+		const output = this.adapterFor(instance).mapSite(response, params);
+		return {
+			url,
+			links: uniqueByUrl(output.links, limit),
+			instance: instance.id,
+			providerUsed: instance.preset.id,
+			degraded: response.degraded === true,
+			notes: [...notes, ...(output.notes ?? [])],
 			requestId: response.requestId,
 			rateLimit: response.rateLimit,
 		};
@@ -335,6 +394,11 @@ export class SearchService {
 		const gaps = adapter.capabilities.fetch ? [] : ["抓取"];
 		gaps.push(...(adapter.unsupportedExtract?.(params) ?? []));
 		return gaps;
+	}
+
+	/** 没有站点地图接口时返回「站点地图」。 */
+	private mapGap(instance: ResolvedInstance): string[] {
+		return this.adapterFor(instance).capabilities.map ? [] : ["站点地图"];
 	}
 
 	private unavailableReason(instance: ResolvedInstance): string | undefined {

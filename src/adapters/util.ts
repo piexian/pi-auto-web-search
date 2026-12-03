@@ -50,6 +50,15 @@ export function rejectUnsupported(
 	});
 }
 
+/** 没有站点地图接口的供应商在 buildMap / mapSite 里抛出。 */
+export function rejectNoMap(instanceId: string, preset: string): never {
+	throw new ProviderError({
+		instance: instanceId,
+		code: "invalidRequest",
+		message: `${preset} 没有站点地图接口`,
+	});
+}
+
 /** markdown 与 text 都视为可兑现；text 由工具层从 markdown 转出。其余 format 原样交给 search-service 裁链。 */
 export function markdownOnlyExtract(params: ExtractParams): string[] {
 	return params.format === "markdown" || params.format === "text" ? [] : [params.format];

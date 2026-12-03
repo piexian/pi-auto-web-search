@@ -175,6 +175,58 @@ test("extract format=text 发官方纯文本，正文取 raw_content", async (t)
 	assert.equal(response.content, "Plain text body.");
 });
 
+test("map 请求 /map，body 含 url 与 limit，results 映射为 links", async (t) => {
+	const server = await startMockServer((_request, response) =>
+		sendJson(response, 200, {
+			base_url: "https://example.com",
+			results: ["https://example.com/", "https://example.com/about"],
+			response_time: 0.5,
+			request_id: "req-map-1",
+		}),
+	);
+	t.after(() => server.close());
+
+	const response = await service(config([tavily(server.base)])).map({
+		url: "https://example.com/",
+		limit: 10,
+	});
+	const request = server.requests[0];
+	assert.ok(request);
+	assert.equal(request.method, "POST");
+	assert.equal(request.path, "/map");
+	assert.deepEqual(request.json, { url: "https://example.com/", limit: 10 });
+	assert.deepEqual(response.links, [{ url: "https://example.com/" }, { url: "https://example.com/about" }]);
+	assert.equal(response.instance, "tavily");
+	assert.equal(response.requestId, "req-map-1");
+});
+
+test("map 带 instructions 时写入 body", async (t) => {
+	const server = await startMockServer((_request, response) =>
+		sendJson(response, 200, {
+			base_url: "https://example.com",
+			results: ["https://example.com/docs"],
+			response_time: 0.4,
+			request_id: "req-map-2",
+		}),
+	);
+	t.after(() => server.close());
+
+	const response = await service(config([tavily(server.base)])).map({
+		url: "https://example.com/",
+		limit: 20,
+		instructions: "documentation pages",
+	});
+	const request = server.requests[0];
+	assert.ok(request);
+	assert.equal(request.path, "/map");
+	assert.deepEqual(request.json, {
+		url: "https://example.com/",
+		limit: 20,
+		instructions: "documentation pages",
+	});
+	assert.deepEqual(response.links, [{ url: "https://example.com/docs" }]);
+});
+
 test("extract HTTP 200 仍检查 failed_results", async (t) => {
 	const server = await startMockServer((request, response) =>
 		sendJson(response, 200, {
