@@ -2,6 +2,7 @@ import type { ResolvedInstance } from "../config.ts";
 import type { ProviderResponse, RequestSpec } from "../http.ts";
 import type {
 	ExtractOutput,
+	ExtractParams,
 	SearchAdapter,
 	SearchHit,
 	SearchOutput,
@@ -90,8 +91,10 @@ export const tavilyAdapter: SearchAdapter = {
 		return { hits, answer, notes, rateLimit: response.rateLimit };
 	},
 
-	buildExtract(instance: ResolvedInstance, url: string): RequestSpec {
-		return { instance, path: "extract", method: "POST", body: { urls: [url] } };
+	buildExtract(instance: ResolvedInstance, params: ExtractParams): RequestSpec {
+		const body: Record<string, unknown> = { urls: [params.url] };
+		if (params.format === "text") body.format = "text";
+		return { instance, path: "extract", method: "POST", body };
 	},
 
 	checkExtract(response: ProviderResponse): void {
@@ -113,5 +116,9 @@ export const tavilyAdapter: SearchAdapter = {
 		const data = asRecord(response.data) ?? {};
 		const content = asString(asRecord(asArray(data.results)[0])?.raw_content) ?? "";
 		return { content };
+	},
+
+	unsupportedExtract(params) {
+		return params.format === "markdown" || params.format === "text" ? [] : [params.format];
 	},
 };

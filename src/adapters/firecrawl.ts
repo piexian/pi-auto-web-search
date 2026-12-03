@@ -1,6 +1,6 @@
 import type { ResolvedInstance } from "../config.ts";
 import { ProviderError, type ProviderResponse, type RequestSpec } from "../http.ts";
-import type { ExtractOutput, SearchAdapter, SearchHit, SearchOutput, SearchParams } from "./types.ts";
+import type { ExtractOutput, ExtractParams, SearchAdapter, SearchHit, SearchOutput, SearchParams } from "./types.ts";
 import { asArray, asRecord, asString, businessFailure, qualityGapNote, rejectUnsupported, sourceModeGapNote } from "./util.ts";
 
 const MAX_RESULTS = 100;
@@ -52,7 +52,20 @@ function sourceKey(params: SearchParams): "web" | "news" {
 	return params.topic === "news" ? "news" : "web";
 }
 
-/** Firecrawl：Bearer 鉴权，/v2/search 搜网页，/v2/scrape 取 markdown 正文。 */
+/** 按 format 取 scrape 正文；缺字段时返回 undefined，由 checkExtract 判失败。 */
+function extractContent(data: Record<string, unknown>, params: ExtractParams): string | undefined {
+	if (params.format === "json") {
+		if (data.json === undefined) return undefined;
+		return JSON.stringify(data.json);
+	}
+	if (params.format === "links") {
+		if (!Array.isArray(data.links)) return undefined;
+		return JSON.stringify(data.links);
+	}
+	return asString(params.format === "html" ? data.html : data.markdown);
+}
+
+/** Firecrawl：Bearer 鉴权，/v2/search 搜网页，/v2/scrape 按 format 取正文。 */
 export const firecrawlAdapter: SearchAdapter = {
 	preset: "firecrawl",
 	capabilities: { search: true, fetch: true },
@@ -104,21 +117,30 @@ export const firecrawlAdapter: SearchAdapter = {
 		return { hits, notes, rateLimit: response.rateLimit };
 	},
 
-	buildExtract(instance: ResolvedInstance, url: string): RequestSpec {
+	buildExtract(instance: ResolvedInstance, params: ExtractParams): RequestSpec {
 		// maxAge: 0 同样让单页抓取始终实时，不用缓存正文。
-		return { instance, path: "scrape", method: "POST", body: { url, formats: ["markdown"], maxAge: 0 } };
+		const formats =
+			params.format === "json"
+				? [{ type: "json", schema: params.schema }]
+				: [params.format === "text" ? "markdown" : params.format];
+		return { instance, path: "scrape", method: "POST", body: { url: params.url, formats, maxAge: 0 } };
 	},
 
-	checkExtract(response: ProviderResponse): void {
+	checkExtract(response: ProviderResponse, params: ExtractParams): void {
 		const data = envelope(response);
-		if (!asString(data.markdown)) {
-			throw businessFailure(response, "firecrawl 抓取未返回 markdown", "network");
+		if (extractContent(data, params) === undefined) {
+			throw businessFailure(response, `firecrawl 抓取未返回 ${params.format}`, "network");
 		}
 	},
 
-	mapExtract(response: ProviderResponse): ExtractOutput {
+	mapExtract(response: ProviderResponse, params: ExtractParams): ExtractOutput {
 		const data = envelope(response);
 		const metadata = asRecord(data.metadata) ?? {};
-		return { title: asString(metadata.title), content: asString(data.markdown) ?? "" };
+		return { title: asString(metadata.title), content: extractContent(data, params) ?? "" };
+	},
+
+	/** 已兑现 markdown、html、json 与 links，不按格式裁链。 */
+	unsupportedExtract() {
+		return [];
 	},
 };

@@ -1,7 +1,7 @@
 import type { ResolvedInstance } from "../config.ts";
 import type { ProviderResponse, RequestSpec } from "../http.ts";
-import type { ExtractOutput, SearchAdapter, SearchHit, SearchOutput, SearchParams } from "./types.ts";
-import { asArray, asNumber, asRecord, asString, businessFailure, countryGapNote, qualityGapNote, rejectUnsupported, sourceModeGapNote, topicGapNote } from "./util.ts";
+import type { ExtractOutput, ExtractParams, SearchAdapter, SearchHit, SearchOutput, SearchParams } from "./types.ts";
+import { asArray, asNumber, asRecord, asString, businessFailure, countryGapNote, markdownOnlyExtract, qualityGapNote, rejectUnsupported, sourceModeGapNote, topicGapNote } from "./util.ts";
 
 const MAX_RESULTS = 50;
 
@@ -80,8 +80,8 @@ export const deepseekAdapter: SearchAdapter = {
 		return { hits, notes, rateLimit: response.rateLimit };
 	},
 
-	buildExtract(instance: ResolvedInstance, url: string): RequestSpec {
-		return { instance, path: "fetch", method: "POST", body: { url } };
+	buildExtract(instance: ResolvedInstance, params: ExtractParams): RequestSpec {
+		return { instance, path: "fetch", method: "POST", body: { url: params.url } };
 	},
 
 	checkExtract(response: ProviderResponse): void {
@@ -95,4 +95,6 @@ export const deepseekAdapter: SearchAdapter = {
 		const data = asRecord(response.data) ?? {};
 		return { title: asString(data.title), content: asString(data.content) ?? "" };
 	},
+
+	unsupportedExtract: markdownOnlyExtract,
 };

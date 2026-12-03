@@ -199,9 +199,16 @@ const searchParameters = Type.Object({
 /** 抓取工具参数。 */
 const fetchParameters = Type.Object({
 	url: Type.String({ description: "要抓取的 http(s) 地址" }),
-	format: Type.Optional(stringEnum(FETCH_FORMATS, "返回格式，当前支持 markdown 与 text")),
+	format: Type.Optional(
+		stringEnum(
+			FETCH_FORMATS,
+			"markdown（默认）、text、html、json、links；text 由 Tavily 原生 format=text 兑现，其余实例抓 markdown 再本地转换；html/json/links 仅 Firecrawl 与 Cloudflare 兑现，其余实例跳过",
+		),
+	),
 	schema: Type.Optional(
-		Type.Record(Type.String(), Type.Unknown(), { description: "JSON 抓取的结构，当前适配器尚未提供" }),
+		Type.Record(Type.String(), Type.Unknown(), {
+			description: "JSON 抓取结构；不传 format 时当作 json；Firecrawl 与 Cloudflare 支持",
+		}),
 	),
 	instance: Type.Optional(Type.String({ description: "指定实例 id，跳过默认抓取链" })),
 });
@@ -543,24 +550,31 @@ export function createSearchTool(runtime: SearchRuntime): ToolDefinition<typeof 
 	};
 }
 
-/** 抓取工具：正文截断后返回，格式不支持时明确报错。 */
+/** 抓取工具：支持 markdown、text、html、json、links，正文截断后返回。 */
 export function createFetchTool(runtime: SearchRuntime): ToolDefinition<typeof fetchParameters, FetchDetails> {
 	return {
 		name: "web-fetch",
 		label: "Web Fetch",
-		description: "抓取单个网页正文，默认返回实时 Markdown，可转换为纯文本；支持多实例自动故障切换。",
-		promptSnippet: "Fetch a web page as markdown or plain text",
+		description: "抓取单个网页正文，默认返回实时 Markdown，也可转为纯文本，或按 html / json / links 提取；支持多实例自动故障切换。",
+		promptSnippet: "Fetch a web page as markdown, text, html, json, or links",
 		parameters: fetchParameters,
 		outputSchema: fetchOutput,
 		async execute(_toolCallId, params: FetchParams, signal) {
 			const started = Date.now();
-			const format: FetchFormat = params.format ?? "markdown";
-			const failure = rejectedFormat(format, params.schema, started);
-			if (failure) return failure;
+			const format: FetchFormat =
+				params.schema !== undefined && params.format === undefined
+					? "json"
+					: (params.format ?? "markdown");
 
 			try {
 				const { service } = runtime.snapshot();
-				const response = await service.extract({ url: params.url, instance: params.instance, signal });
+				const response = await service.extract({
+					url: params.url,
+					format,
+					instance: params.instance,
+					signal,
+					...(params.schema === undefined ? {} : { schema: params.schema }),
+				});
 				const body = format === "text" ? toPlainText(response.content) : response.content;
 				const truncated = body.length > FETCH_CHARS;
 				const content = truncated ? body.slice(0, FETCH_CHARS) : body;
@@ -618,38 +632,6 @@ export function createFetchTool(runtime: SearchRuntime): ToolDefinition<typeof f
 		renderResult(result, { expanded }, theme) {
 			return new Text(fetchSummary(result.details, theme, expanded), 0, 0);
 		},
-	};
-}
-
-/** 当前适配器只提供 markdown 正文，其余格式给出明确提示而不是静默降级。 */
-function rejectedFormat(
-	format: FetchFormat,
-	schema: Record<string, unknown> | undefined,
-	started: number,
-): {
-	content: { type: "text"; text: string }[];
-	details: FetchDetails;
-	structuredContent: Record<string, JsonValue>;
-	isError: true;
-} | undefined {
-	const message = schema !== undefined
-		? "schema 需要 JSON 抓取能力，当前适配器只提供 markdown 正文"
-		: format === "markdown" || format === "text"
-			? undefined
-			: `format ${format} 尚未支持，当前只提供 markdown 与 text`;
-	if (message === undefined) return undefined;
-	return {
-		content: [{ type: "text", text: message }],
-		details: {
-			instance: "",
-			providerUsed: "",
-			chars: 0,
-			elapsedMs: Date.now() - started,
-			degraded: false,
-			error: message,
-		},
-		structuredContent: failureJson(undefined, message),
-		isError: true,
 	};
 }
 

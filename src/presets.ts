@@ -91,6 +91,8 @@ export const PRESETS: Readonly<Record<PresetId, Preset>> = {
 			search: "/v4/accounts/{accountId}/ai/websearch/",
 			markdown: "/v4/accounts/{accountId}/browser-rendering/markdown",
 			json: "/v4/accounts/{accountId}/browser-rendering/json",
+			content: "/v4/accounts/{accountId}/browser-rendering/content",
+			links: "/v4/accounts/{accountId}/browser-rendering/links",
 			crawl: "/v4/accounts/{accountId}/browser-rendering/crawl",
 		},
 		defaultPriority: { fetch: 15 },

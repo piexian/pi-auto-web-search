@@ -61,6 +61,16 @@ export interface SearchOutput {
 	rateLimit?: RateLimitInfo;
 }
 
+/** 供应商抓取正文格式；text 由 Tavily 原生兑现，其余供应商抓 markdown 再由工具层转纯文本。 */
+export type FetchOutputFormat = "markdown" | "text" | "html" | "json" | "links";
+
+/** 与供应商无关的抓取参数；url、format 与 schema 已由 search-service 规范化。 */
+export interface ExtractParams {
+	url: string;
+	format: FetchOutputFormat;
+	schema?: Record<string, unknown>;
+}
+
 export interface ExtractOutput {
 	title?: string;
 	content: string;
@@ -82,7 +92,9 @@ export interface SearchAdapter {
 	/** HTTP 200 里的业务失败在这里抛 ProviderError。 */
 	checkSearch?(response: ProviderResponse, params: SearchParams): void;
 	mapSearch(response: ProviderResponse, params: SearchParams): SearchOutput;
-	buildExtract(instance: ResolvedInstance, url: string): RequestSpec;
-	checkExtract?(response: ProviderResponse): void;
-	mapExtract(response: ProviderResponse): ExtractOutput;
+	buildExtract(instance: ResolvedInstance, params: ExtractParams): RequestSpec;
+	checkExtract?(response: ProviderResponse, params: ExtractParams): void;
+	mapExtract(response: ProviderResponse, params: ExtractParams): ExtractOutput;
+	/** 该供应商无法兑现的抓取格式；search-service 据此跳过实例。 */
+	unsupportedExtract?(params: ExtractParams): string[];
 }

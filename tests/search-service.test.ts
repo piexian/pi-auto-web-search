@@ -5,7 +5,7 @@ import { HttpClient, ProviderError } from "../src/http.ts";
 import { SearchService } from "../src/search-service.ts";
 import { sendJson, startMockServer } from "./mock-server.ts";
 
-const ENV: NodeJS.ProcessEnv = { KEY_A: "key-a", KEY_B: "key-b" };
+const ENV: NodeJS.ProcessEnv = { KEY_A: "key-a", KEY_B: "key-b", CF_ACCOUNT_ID: "acct-1" };
 
 function config(instances: Record<string, unknown>[], extra: Record<string, unknown> = {}): LoadedConfig {
 	return resolveConfig({ instances, ...extra } as ConfigFile, ENV);
@@ -17,6 +17,21 @@ function tavily(id: string, base: string): Record<string, unknown> {
 
 function anysearch(base: string): Record<string, unknown> {
 	return { id: "anysearch", preset: "anysearch", mode: "sdk", baseUrl: base, keys: [] };
+}
+
+function firecrawl(base: string): Record<string, unknown> {
+	return { id: "firecrawl", preset: "firecrawl", mode: "sdk", baseUrl: base, keys: ["${KEY_A}"] };
+}
+
+function cloudflare(base: string): Record<string, unknown> {
+	return {
+		id: "cloudflare",
+		preset: "cloudflare",
+		mode: "sdk",
+		baseUrl: `${base}/client/v4`,
+		accountId: "${CF_ACCOUNT_ID}",
+		keys: ["${KEY_A}"],
+	};
 }
 
 function service(loaded: LoadedConfig): SearchService {
@@ -126,6 +141,174 @@ test("extract 在 failed_results 后换到下一个适配器", async (t) => {
 	assert.equal(response.providerUsed, "anysearch");
 	assert.equal(response.content, "AnySearch body.");
 	assert.equal(response.degraded, true);
+});
+
+test("html 格式在默认抓取链上全部跳过，不发请求", async (t) => {
+	const first = await startMockServer((request, response) => sendJson(response, 200, { code: 0, data: { content: "x" } }));
+	const second = await startMockServer((request, response) =>
+		sendJson(response, 200, { results: [{ raw_content: "x" }] }),
+	);
+	t.after(() => first.close());
+	t.after(() => second.close());
+
+	const loaded = config([anysearch(first.base), tavily("tavily", second.base)], {
+		fetchChain: ["anysearch", "tavily"],
+	});
+	const error = await rejection(service(loaded).extract({ url: "https://example.com/a", format: "html" }));
+
+	assert.equal(error.code, "invalidRequest");
+	assert.match(error.message, /不支持 html/);
+	assert.equal(first.requests.length, 0);
+	assert.equal(second.requests.length, 0);
+});
+
+test("指定实例不支持 html 时直接报错，不发请求", async (t) => {
+	const server = await startMockServer((request, response) => sendJson(response, 200, { code: 0, data: { content: "x" } }));
+	t.after(() => server.close());
+
+	const error = await rejection(
+		service(config([anysearch(server.base)])).extract({
+			url: "https://example.com/a",
+			instance: "anysearch",
+			format: "html",
+		}),
+	);
+	assert.equal(error.code, "invalidRequest");
+	assert.match(error.message, /实例 anysearch 不支持 html/);
+	assert.equal(server.requests.length, 0);
+});
+
+test("format json 缺少 schema 时直接拒绝，不发请求", async (t) => {
+	const first = await startMockServer((request, response) => sendJson(response, 200, { code: 0, data: { content: "x" } }));
+	const second = await startMockServer((request, response) =>
+		sendJson(response, 200, { results: [{ raw_content: "x" }] }),
+	);
+	t.after(() => first.close());
+	t.after(() => second.close());
+
+	const loaded = config([anysearch(first.base), tavily("tavily", second.base)], {
+		fetchChain: ["anysearch", "tavily"],
+	});
+	const error = await rejection(service(loaded).extract({ url: "https://example.com/a", format: "json" }));
+
+	assert.equal(error.code, "invalidRequest");
+	assert.match(error.message, /format json 需要 schema/);
+	assert.equal(first.requests.length, 0);
+	assert.equal(second.requests.length, 0);
+});
+
+test("schema 只能与 format=json 一起使用", async (t) => {
+	const first = await startMockServer((request, response) => sendJson(response, 200, { code: 0, data: { content: "x" } }));
+	const second = await startMockServer((request, response) =>
+		sendJson(response, 200, { results: [{ raw_content: "x" }] }),
+	);
+	t.after(() => first.close());
+	t.after(() => second.close());
+
+	const loaded = config([anysearch(first.base), tavily("tavily", second.base)], {
+		fetchChain: ["anysearch", "tavily"],
+	});
+	const error = await rejection(
+		service(loaded).extract({
+			url: "https://example.com/a",
+			format: "markdown",
+			schema: { type: "object" },
+		}),
+	);
+	assert.equal(error.code, "invalidRequest");
+	assert.match(error.message, /schema 只能与 format=json 一起使用/);
+	assert.equal(first.requests.length, 0);
+	assert.equal(second.requests.length, 0);
+});
+
+test("只传 schema 时按 json 跳过链上实例，不发请求", async (t) => {
+	const first = await startMockServer((request, response) => sendJson(response, 200, { code: 0, data: { content: "x" } }));
+	const second = await startMockServer((request, response) =>
+		sendJson(response, 200, { results: [{ raw_content: "x" }] }),
+	);
+	t.after(() => first.close());
+	t.after(() => second.close());
+
+	const loaded = config([anysearch(first.base), tavily("tavily", second.base)], {
+		fetchChain: ["anysearch", "tavily"],
+	});
+	const error = await rejection(
+		service(loaded).extract({ url: "https://example.com/a", schema: { type: "object" } }),
+	);
+	assert.equal(error.code, "invalidRequest");
+	assert.match(error.message, /不支持 json/);
+	assert.equal(first.requests.length, 0);
+	assert.equal(second.requests.length, 0);
+});
+
+test("不传 format 时默认按 markdown 抓取", async (t) => {
+	const server = await startMockServer((request, response) =>
+		sendJson(response, 200, {
+			results: [{ url: "https://example.com/a", raw_content: "Extracted body." }],
+			failed_results: [],
+			request_id: "req-md",
+		}),
+	);
+	t.after(() => server.close());
+
+	const response = await service(config([tavily("tavily", server.base)])).extract({
+		url: "https://example.com/a",
+	});
+	assert.equal(server.requests.length, 1);
+	assert.equal(response.content, "Extracted body.");
+	assert.equal(response.instance, "tavily");
+});
+
+test("html 格式跳过 anysearch，由 firecrawl 抓取", async (t) => {
+	const first = await startMockServer((request, response) => sendJson(response, 200, { code: 0, data: { content: "x" } }));
+	const second = await startMockServer((request, response) =>
+		sendJson(response, 200, {
+			success: true,
+			data: { html: "<p>Hello</p>", metadata: { title: "Example page" } },
+		}),
+	);
+	t.after(() => first.close());
+	t.after(() => second.close());
+
+	const loaded = config([anysearch(first.base), firecrawl(second.base)], {
+		fetchChain: ["anysearch", "firecrawl"],
+	});
+	const response = await service(loaded).extract({ url: "https://example.com/a", format: "html" });
+
+	assert.equal(first.requests.length, 0);
+	assert.equal(second.requests.length, 1);
+	assert.equal(second.requests[0]?.path, "/v2/scrape");
+	assert.deepEqual(second.requests[0]?.json, {
+		url: "https://example.com/a",
+		formats: ["html"],
+		maxAge: 0,
+	});
+	assert.equal(response.content, "<p>Hello</p>");
+	assert.equal(response.title, "Example page");
+	assert.equal(response.instance, "firecrawl");
+	assert.equal(response.providerUsed, "firecrawl");
+});
+
+test("html 格式跳过 anysearch，由 cloudflare 抓取", async (t) => {
+	const first = await startMockServer((request, response) => sendJson(response, 200, { code: 0, data: { content: "x" } }));
+	const second = await startMockServer((request, response) =>
+		sendJson(response, 200, { result: "<p>Hello</p>", success: true, errors: [], messages: [] }),
+	);
+	t.after(() => first.close());
+	t.after(() => second.close());
+
+	const loaded = config([anysearch(first.base), cloudflare(second.base)], {
+		fetchChain: ["anysearch", "cloudflare"],
+	});
+	const response = await service(loaded).extract({ url: "https://example.com/a", format: "html" });
+
+	assert.equal(first.requests.length, 0);
+	assert.equal(second.requests.length, 1);
+	assert.ok(second.requests[0]?.path.endsWith("/browser-rendering/content"));
+	assert.deepEqual(second.requests[0]?.json, { url: "https://example.com/a" });
+	assert.equal(response.content, "<p>Hello</p>");
+	assert.equal(response.instance, "cloudflare");
+	assert.equal(response.providerUsed, "cloudflare");
 });
 
 test("未知实例直接报错，不发请求", async (t) => {

@@ -1,7 +1,7 @@
 import type { ErrorClass, ResolvedInstance } from "../config.ts";
 import { ProviderError, type ProviderResponse } from "../http.ts";
 import type { PresetId } from "../presets.ts";
-import type { SearchQuality, SourceMode, Topic } from "./types.ts";
+import type { ExtractParams, SearchQuality, SourceMode, Topic } from "./types.ts";
 
 export function asRecord(value: unknown): Record<string, unknown> | undefined {
 	return typeof value === "object" && value !== null && !Array.isArray(value)
@@ -48,6 +48,11 @@ export function rejectUnsupported(
 		code: "invalidRequest",
 		message: `${preset} 不支持 ${unsupported.join("、")}`,
 	});
+}
+
+/** markdown 与 text 都视为可兑现；text 由工具层从 markdown 转出。其余 format 原样交给 search-service 裁链。 */
+export function markdownOnlyExtract(params: ExtractParams): string[] {
+	return params.format === "markdown" || params.format === "text" ? [] : [params.format];
 }
 
 /** 供应商接口没有质量字段时的降级说明；basic 已是默认深度，不必说明。 */

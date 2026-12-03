@@ -124,6 +124,114 @@ test("markdown 抓取走默认抓取链，正文取 result", async (t) => {
 	assert.equal(response.providerUsed, "cloudflare");
 });
 
+test("text 抓取走 markdown 端点，正文取 result", async (t) => {
+	const server = await startMockServer((request, response) =>
+		sendJson(response, 200, { result: "Plain from markdown path.", success: true, errors: [], messages: [] }),
+	);
+	t.after(() => server.close());
+
+	const response = await service(config([cloudflare(server.base)])).extract({
+		url: "https://example.com/a",
+		format: "text",
+	});
+	const request = server.requests[0];
+	assert.ok(request);
+	assert.equal(request.path, "/client/v4/accounts/acct-1/browser-rendering/markdown");
+	assert.deepEqual(request.json, { url: "https://example.com/a" });
+	assert.equal(response.content, "Plain from markdown path.");
+});
+
+test("html 抓取走 content 端点，正文取 result", async (t) => {
+	const html = "<html><body><p>Hello</p></body></html>";
+	const server = await startMockServer((request, response) =>
+		sendJson(response, 200, { result: html, success: true, errors: [], messages: [] }),
+	);
+	t.after(() => server.close());
+
+	const response = await service(config([cloudflare(server.base)])).extract({
+		url: "https://example.com/a",
+		format: "html",
+	});
+	const request = server.requests[0];
+	assert.ok(request);
+	assert.equal(request.path, "/client/v4/accounts/acct-1/browser-rendering/content");
+	assert.deepEqual(request.json, { url: "https://example.com/a" });
+	assert.equal(response.content, html);
+	assert.equal(response.instance, "cloudflare");
+});
+
+test("json 抓取走 json 端点，body 带 response_format，正文为紧凑 JSON", async (t) => {
+	const schema = { type: "object", properties: { title: { type: "string" } } };
+	const extracted = { title: "Example", tags: ["a", "b"] };
+	const server = await startMockServer((request, response) =>
+		sendJson(response, 200, { result: extracted, success: true, errors: [], messages: [] }),
+	);
+	t.after(() => server.close());
+
+	const response = await service(config([cloudflare(server.base)])).extract({
+		url: "https://example.com/a",
+		format: "json",
+		schema,
+	});
+	const request = server.requests[0];
+	assert.ok(request);
+	assert.equal(request.path, "/client/v4/accounts/acct-1/browser-rendering/json");
+	assert.deepEqual(request.json, {
+		url: "https://example.com/a",
+		response_format: { type: "json_schema", json_schema: schema },
+	});
+	assert.equal(response.content, JSON.stringify(extracted));
+});
+
+test("links 抓取走 links 端点，空数组与非空数组都成功", async (t) => {
+	const cases = [
+		{ label: "非空", links: ["https://example.com/a", "https://example.com/b"] },
+		{ label: "空数组", links: [] },
+	];
+	for (const item of cases) {
+		const server = await startMockServer((_request, response) =>
+			sendJson(response, 200, { result: item.links, success: true, errors: [], messages: [] }),
+		);
+		t.after(() => server.close());
+
+		const response = await service(config([cloudflare(server.base)])).extract({
+			url: "https://example.com/a",
+			format: "links",
+		});
+		const request = server.requests[0];
+		assert.ok(request, item.label);
+		assert.equal(request.path, "/client/v4/accounts/acct-1/browser-rendering/links", item.label);
+		assert.deepEqual(request.json, { url: "https://example.com/a" }, item.label);
+		assert.equal(response.content, JSON.stringify(item.links), item.label);
+	}
+});
+
+test("抓取缺对应 result 时失败", async (t) => {
+	const cases = [
+		{ format: "markdown" as const, result: "" },
+		{ format: "html" as const, result: "" },
+		{ format: "json" as const, result: null, schema: { type: "object" } },
+		{ format: "links" as const, result: { url: "https://example.com/a" } },
+	];
+	for (const item of cases) {
+		const server = await startMockServer((_request, response) =>
+			sendJson(response, 200, { result: item.result, success: true, errors: [], messages: [] }),
+		);
+		t.after(() => server.close());
+
+		const error = await rejection(
+			service(config([cloudflare(server.base)])).extract({
+				url: "https://example.com/a",
+				format: item.format,
+				schema: item.schema,
+			}),
+		);
+		assert.equal(error.code, "network", item.format);
+		assert.equal(error.status, 200, item.format);
+		assert.match(error.message, new RegExp(`cloudflare 抓取未返回 ${item.format}`), item.format);
+	}
+});
+
 test("403 保留状态码与 cf-ray", async (t) => {
 	const server = await startMockServer((request, response) =>
 		sendJson(

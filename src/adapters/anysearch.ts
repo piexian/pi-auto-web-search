@@ -1,7 +1,7 @@
 import type { ResolvedInstance } from "../config.ts";
 import type { ProviderResponse, RequestSpec } from "../http.ts";
-import type { ExtractOutput, SearchAdapter, SearchHit, SearchOutput, SearchParams } from "./types.ts";
-import { asArray, asRecord, asString, businessFailure, countryGapNote, qualityGapNote, rejectUnsupported, sourceModeGapNote, topicGapNote } from "./util.ts";
+import type { ExtractOutput, ExtractParams, SearchAdapter, SearchHit, SearchOutput, SearchParams } from "./types.ts";
+import { asArray, asRecord, asString, businessFailure, countryGapNote, markdownOnlyExtract, qualityGapNote, rejectUnsupported, sourceModeGapNote, topicGapNote } from "./util.ts";
 
 const MAX_RESULTS = 10;
 
@@ -79,8 +79,8 @@ export const anysearchAdapter: SearchAdapter = {
 		return { hits, notes, rateLimit: response.rateLimit };
 	},
 
-	buildExtract(instance: ResolvedInstance, url: string): RequestSpec {
-		return { instance, path: "extract", method: "POST", body: { url } };
+	buildExtract(instance: ResolvedInstance, params: ExtractParams): RequestSpec {
+		return { instance, path: "extract", method: "POST", body: { url: params.url } };
 	},
 
 	checkExtract(response: ProviderResponse): void {
@@ -94,4 +94,6 @@ export const anysearchAdapter: SearchAdapter = {
 		const data = envelope(response);
 		return { title: asString(data.title), content: asString(data.content) ?? "" };
 	},
+
+	unsupportedExtract: markdownOnlyExtract,
 };

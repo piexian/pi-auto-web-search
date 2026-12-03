@@ -10,7 +10,7 @@
 
 | 能力 | 说明 |
 | --- | --- |
-| 统一搜索与抓取 | 提供 `web-search`（联网搜索）和 `web-fetch`（单页正文提取，支持 Markdown 与纯文本） |
+| 统一搜索与抓取 | 提供 `web-search`（联网搜索）和 `web-fetch`（单页正文提取，支持 Markdown、纯文本、html、json 与 links） |
 | 多实例自动故障切换 | 按默认优先级或自定义顺序依次尝试，遇到限流、额度不足、超时或服务异常自动切到下一个实例 |
 | 多 Key 轮换与冷却 | 单实例可配置多个 API Key，失败自动冷却并切换，支持按密钥调用次数硬限额与并发控制 |
 | 多种接入方式 | 支持直连官方（`sdk`）、上游密钥池网关（`pool`）和自定义代理转发（`proxy`） |
@@ -31,7 +31,7 @@
 | DeepSeek | `deepseek` | 支持 | 支持 | 支持官方 Search 与 Fetch 接口 |
 | xAI | `xai` | 支持 | 不支持 | 基于 Responses API `web_search`，实例配置 `xSearch: true` 时固定附加 `x_search` |
 
-`web-fetch` 支持输出 `markdown`（默认）和 `text`；超过 12,000 字符的正文会自动截断并附带提示。
+`web-fetch` 支持输出 `markdown`（默认）、`text`、`html`、`json` 与 `links`；超过 12,000 字符的正文会自动截断并附带提示。
 
 ## 安装
 
@@ -143,7 +143,8 @@ pi -e .
 | 参数 | 说明 |
 | --- | --- |
 | `url` | 必填，要抓取的 HTTP(S) 地址 |
-| `format` | 输出格式：`markdown`（默认）或 `text` |
+| `format` | `markdown`（默认）、`text`、`html`、`json`、`links`。`text` 由 Tavily 原生 `format=text` 兑现，其余实例抓 markdown 再本地转换；`html` / `json` / `links` 仅 Firecrawl 与 Cloudflare 兑现，链上其余实例跳过 |
+| `schema` | JSON 抓取结构；单独出现时当作 `json`。仅 Firecrawl、Cloudflare |
 | `instance` | 指定单个实例 ID，跳过默认抓取顺序 |
 
 ## 返回格式与失败排查
