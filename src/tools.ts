@@ -12,6 +12,7 @@ import {
 	type OAuthToken,
 } from "./cloudflare-oauth.ts";
 import { HttpClient, ProviderError, type ProviderAttempt } from "./http.ts";
+import { formatInstanceQuotaSummary, UsageStore } from "./key-quota.ts";
 import { SearchService, type ExtractResponse, type SearchResponse } from "./search-service.ts";
 import { openSearchPanel, runCloudflareLogin, runCloudflareLogout } from "./settings-ui.ts";
 import type { SearchResult } from "./adapters/types.ts";
@@ -39,7 +40,10 @@ export interface SearchRuntimeOptions {
 	configPath: string;
 	/** Cloudflare OAuth 令牌文件路径，默认与配置文件同目录下的 search-oauth.json。 */
 	tokenPath?: string;
+	/** 按密钥调用次数记录文件路径，默认与配置文件同目录下的 search-usage.json。 */
+	usagePath?: string;
 	env?: NodeJS.ProcessEnv;
+	clock?: () => number;
 	/** 仅供测试注入 OAuth 端点与 fetch 实现。 */
 	oauthFetch?: typeof globalThis.fetch;
 	oauthAccountsUrl?: string;
@@ -50,8 +54,11 @@ export interface SearchRuntimeOptions {
 export class SearchRuntime {
 	readonly configPath: string;
 	readonly tokenPath: string;
+	readonly usagePath: string;
 	readonly store: ConfigStore;
+	readonly usage: UsageStore;
 	readonly env: NodeJS.ProcessEnv;
+	private readonly clock?: () => number;
 	private readonly oauthFetch?: typeof globalThis.fetch;
 	private readonly oauthAccountsUrl?: string;
 	private readonly oauthRevokeUrl?: string;
@@ -62,7 +69,10 @@ export class SearchRuntime {
 	constructor(options: SearchRuntimeOptions) {
 		this.configPath = options.configPath;
 		this.tokenPath = options.tokenPath ?? join(dirname(options.configPath), "search-oauth.json");
+		this.usagePath = options.usagePath ?? join(dirname(options.configPath), "search-usage.json");
 		this.store = new ConfigStore(options.configPath);
+		this.clock = options.clock;
+		this.usage = new UsageStore({ filePath: this.usagePath, clock: this.clock });
 		this.env = options.env ?? process.env;
 		this.oauthFetch = options.oauthFetch;
 		this.oauthAccountsUrl = options.oauthAccountsUrl;
@@ -107,7 +117,15 @@ export class SearchRuntime {
 		if (this.loaded?.signature !== signature) {
 			const config = this.store.load(this.env, this.resolveOptions());
 			const cloudflareOAuth = this.cloudflareOAuth(config);
-			const service = new SearchService(config, new HttpClient(config, { env: this.env, cloudflareOAuth }));
+			const service = new SearchService(
+				config,
+				new HttpClient(config, {
+					env: this.env,
+					cloudflareOAuth,
+					usage: this.usage,
+					clock: this.clock,
+				}),
+			);
 			this.loaded = { signature, config, service };
 		}
 		return this.loaded;
@@ -657,8 +675,10 @@ export function statusText(runtime: SearchRuntime): string {
 	const lines = [header, "实例："];
 	for (const instance of config.instances) {
 		const state = !instance.enabled ? "已禁用" : callableInstance(instance) ? "已配置" : "未配置";
+		const quota = formatInstanceQuotaSummary(runtime.usage, instance, runtime.env);
+		const quotaPart = quota ? ` · ${quota}` : "";
 		const warnings = instance.warnings.length > 0 ? `（${instance.warnings.join("；")}）` : "";
-		lines.push(`  ${instance.id.padEnd(width)}  ${instance.preset.id} · ${instance.mode} · ${state}${warnings}`);
+		lines.push(`  ${instance.id.padEnd(width)}  ${instance.preset.id} · ${instance.mode} · ${state}${quotaPart}${warnings}`);
 	}
 	const token = runtime.oauthToken();
 	if (token || config.instances.some((instance) => instance.preset.id === "cloudflare")) {

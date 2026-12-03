@@ -5,6 +5,7 @@ import { joinUrl } from "./base-url.ts";
 import { callableInstance } from "./config.ts";
 import type { ErrorClass, LoadedConfig, ResolvedInstance } from "./config.ts";
 import { KeyPool, KeyPoolExhausted, maskKey, type KeyState } from "./key-pool.ts";
+import { UsageStore, type QuotaReservation } from "./key-quota.ts";
 import type { PresetId } from "./presets.ts";
 import { resolveSecret } from "./secrets.ts";
 
@@ -125,6 +126,8 @@ export interface HttpClientOptions {
 	clock?: () => number;
 	/** Cloudflare OAuth 令牌来源；仅在 cloudflare sdk 实例未配置静态 keys 时使用。 */
 	cloudflareOAuth?: { accessToken(): Promise<string> };
+	/** 按密钥的调用次数限额存储；省略时使用仅内存实例。 */
+	usage?: UsageStore;
 }
 
 /** 排队中的请求被取消时抛这个错误，避免把取消当成网络失败。 */
@@ -304,6 +307,7 @@ export class HttpClient {
 	private readonly fetchImpl: typeof globalThis.fetch;
 	private readonly clock: () => number;
 	private readonly cloudflareOAuth?: { accessToken(): Promise<string> };
+	private readonly usage: UsageStore;
 	private readonly pools = new Map<string, { signature: string; pool: KeyPool }>();
 	private readonly semaphores = new Map<string, Semaphore>();
 	private readonly instances: Map<string, ResolvedInstance>;
@@ -315,6 +319,7 @@ export class HttpClient {
 		this.fetchImpl = options.fetch ?? globalThis.fetch;
 		this.clock = options.clock ?? Date.now;
 		this.cloudflareOAuth = options.cloudflareOAuth;
+		this.usage = options.usage ?? new UsageStore({ clock: this.clock });
 		this.instances = new Map(config.instances.map((instance) => [instance.id, instance]));
 	}
 
@@ -350,8 +355,7 @@ export class HttpClient {
 
 			tried += 1;
 			try {
-				const response = await this.request(build(instance), options);
-				check?.(response);
+				const response = await this.request(build(instance), options, check);
 				if (tried > 1) response.degraded = true;
 				return response;
 			} catch (error) {
@@ -399,8 +403,12 @@ export class HttpClient {
 		});
 	}
 
-	/** 单实例请求；同一实例内按需换凭证，失败抛 ProviderError。 */
-	async request(spec: RequestSpec, options: RequestOptions = {}): Promise<ProviderResponse> {
+	/** 单实例请求；同一实例内按需换凭证，超本地密钥限额时硬拦截不发请求，失败抛 ProviderError。 */
+	async request(
+		spec: RequestSpec,
+		options: RequestOptions = {},
+		check?: (response: ProviderResponse) => void,
+	): Promise<ProviderResponse> {
 		const instance = spec.instance;
 		const keys = this.resolveKeys(instance);
 		if (
@@ -420,42 +428,100 @@ export class HttpClient {
 					message: errorMessage(error),
 				});
 			}
-			return this.attempt(spec, token, options);
+			const response = await this.attempt(spec, token, options);
+			check?.(response);
+			return response;
 		}
 		const pool = this.poolFor(instance, keys);
 		const attempted = new Set<string>();
+		const quotaBlocked = new Set<string>();
 		const retrySameInstance = instance.mode === "pool" ? 0 : this.config.failover.retrySameInstance;
 		const idempotent = (spec.method ?? "GET") === "GET";
 		let lastError: ProviderError | undefined;
 
 		for (;;) {
 			let key: string | undefined;
+			let reservation: QuotaReservation | undefined;
 			try {
-				key = takeKey(instance, pool, keys, attempted);
+				const picked = this.acquireWithQuota(instance, pool, keys, attempted, quotaBlocked);
+				key = picked.key;
+				reservation = picked.reservation;
 			} catch (error) {
-				throw withExhaustedInfo(instance.id, error, lastError);
+				if (error instanceof KeyPoolExhausted && quotaBlocked.size > 0 && !lastError && instance.keyQuota) {
+					throw new ProviderError({
+						instance: instance.id,
+						code: "quota",
+						message: this.usage.exhaustedMessage(instance.id, instance.preset.id, keys, instance.keyQuota),
+					});
+				}
+				throw withExhaustedInfo(instance.id, error, lastError, quotaBlocked.size);
 			}
 
 			let sameKeyRetries = 0;
-			for (;;) {
-				try {
-					const response = await this.attempt(spec, key, options);
-					if (pool && key !== undefined) pool.markSuccess(key);
-					return response;
-				} catch (error) {
-					const failure = toProviderError(instance.id, error);
-					lastError = failure;
-					if (pool && key !== undefined) pool.markFailure(key, failure.code, failure.retryAfter);
+			let settled = false;
+			try {
+				for (;;) {
+					let response: ProviderResponse;
+					try {
+						response = await this.attempt(spec, key, options);
+						check?.(response);
+					} catch (error) {
+						const failure = toProviderError(instance.id, error);
+						lastError = failure;
+						if (pool && key !== undefined) pool.markFailure(key, failure.code, failure.retryAfter);
 
-					// 同凭证重试只用于幂等请求的 5xx；超时不重试，POST 超时后结果未知。
-					if (idempotent && failure.code === "server" && sameKeyRetries < retrySameInstance) {
-						sameKeyRetries += 1;
-						continue;
+						// 同凭证重试只用于幂等请求的 5xx；超时不重试，POST 超时后结果未知。
+						if (idempotent && failure.code === "server" && sameKeyRetries < retrySameInstance) {
+							sameKeyRetries += 1;
+							continue;
+						}
+
+						// 超时时请求可能已到达上游并计费，保守计入额度；其他明确未计费错误释放预占。
+						settled = true;
+						if (failure.code === "timeout") reservation?.commit();
+						else reservation?.release();
+
+						if (!pool || !ROTATABLE.has(failure.code)) throw failure;
+						break;
 					}
-					if (!pool || !ROTATABLE.has(failure.code)) throw failure;
-					break;
+
+					if (pool && key !== undefined) pool.markSuccess(key);
+					settled = true;
+					reservation?.commit();
+					return response;
 				}
+			} finally {
+				if (!settled) reservation?.release();
 			}
+		}
+	}
+
+	private acquireWithQuota(
+		instance: ResolvedInstance,
+		pool: KeyPool | undefined,
+		keys: string[],
+		attempted: Set<string>,
+		quotaBlocked: Set<string>,
+	): { key: string | undefined; reservation?: QuotaReservation } {
+		const excluded = new Set<string>([...attempted, ...quotaBlocked]);
+		for (;;) {
+			const key = takeKey(instance, pool, keys, excluded);
+			if (key === undefined) return { key: undefined };
+			if (!instance.keyQuota) {
+				attempted.add(key);
+				return { key };
+			}
+			let reservation: QuotaReservation | undefined;
+			try {
+				reservation = this.usage.tryReserve(instance.preset.id, key, instance.keyQuota);
+			} catch (error) {
+				throw invalidRequest(instance.id, errorMessage(error));
+			}
+			if (reservation) {
+				attempted.add(key);
+				return { key, reservation };
+			}
+			quotaBlocked.add(key);
 		}
 	}
 
@@ -659,21 +725,23 @@ function skipsOf(instances: ResolvedInstance[]): ProviderSkip[] {
 	return instances.map((instance) => ({ instance: instance.id, provider: instance.preset.id }));
 }
 
-/** 池内凭证都已尝试时，把池大小补进最后一次失败的信息里。 */
+/** 池内凭证都已尝试时，把池大小与本地限额拦截数补进最后一次失败的信息里。 */
 function withExhaustedInfo(
 	instanceId: string,
 	error: unknown,
 	lastError: ProviderError | undefined,
+	quotaBlockedCount = 0,
 ): ProviderError {
 	if (error instanceof KeyPoolExhausted) {
-		if (!lastError) return new ProviderError({ instance: instanceId, code: "auth", message: error.message });
+		const quotaNote = quotaBlockedCount > 0 ? `；其中 ${quotaBlockedCount} 组已达本地调用限额` : "";
+		if (!lastError) return new ProviderError({ instance: instanceId, code: "auth", message: `${error.message}${quotaNote}` });
 		return new ProviderError({
 			instance: instanceId,
 			code: lastError.code,
 			status: lastError.status,
 			retryAfter: lastError.retryAfter,
 			requestId: lastError.requestId,
-			message: `${lastError.message}；${error.message}`,
+			message: `${lastError.message}；${error.message}${quotaNote}`,
 		});
 	}
 	return lastError ?? toProviderError(instanceId, error);

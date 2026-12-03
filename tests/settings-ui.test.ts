@@ -7,7 +7,8 @@ import type {
 	ExtensionCommandContext,
 	ExtensionToolContext,
 } from "@earendil-works/pi-coding-agent";
-import { createSearchCommand, createSearchTool, SearchRuntime } from "../src/tools.ts";
+import { createSearchCommand, createSearchTool, SearchRuntime, statusText } from "../src/tools.ts";
+import { formatResetTime } from "../src/key-quota.ts";
 import { instanceRows, maskedKey, openSearchPanel, PANEL_CHOICES } from "../src/settings-ui.ts";
 import { sendJson, startMockServer } from "./mock-server.ts";
 
@@ -746,4 +747,64 @@ test("cloudflare 连通性测试走抓取 https://example.com/，面板与 /sear
 	assert.equal(server.requests.length, 3);
 	assert.equal(server.requests[2]?.url.pathname, "/v4/accounts/acct-99/browser-rendering/markdown");
 	assert.match(cmdNotices.at(-1)?.message ?? "", /抓取 https:\/\/example\.com\//);
+});
+
+test("面板与 /search status 显示单密钥调用限额，并支持修改限额、自定义周期、校准用量与关闭/恢复默认", async (t) => {
+	const h = harness([
+		{
+			id: "tc",
+			preset: "tencent",
+			mode: "sdk",
+			keys: ["sk-tc-first-1111"],
+		},
+	]);
+	t.after(() => rmSync(h.dir, { recursive: true, force: true }));
+
+	// 1. 默认继承 2000 次/自然月，面板行与 /search status 均可见。
+	assert.match(labelOf(h, "tc"), /额度 0\/2000（自然月）/);
+	assert.match(statusText(h.runtime), /额度 0\/2000（自然月）/);
+
+	// 2. 在面板里修改限额为 100、周期改为 7d，并校准已用次数为 100（立刻显示已满），再清零。
+	const editFake = fakeContext([
+		{ kind: "select", value: labelOf(h, "tc") },
+		{ kind: "select", value: PANEL_CHOICES.edit },
+		{ kind: "select", value: PANEL_CHOICES.keyQuota },
+		{ kind: "select", value: PANEL_CHOICES.quotaLimit },
+		{ kind: "input", value: "100" },
+		{ kind: "select", value: PANEL_CHOICES.quotaPeriod },
+		{ kind: "input", value: "7d" },
+		{ kind: "select", value: PANEL_CHOICES.quotaUsage },
+		{ kind: "select", value: `#1 ${maskedKey("sk-tc-first-1111")} · 已用 0/100（剩余 100）` },
+		{ kind: "select", value: PANEL_CHOICES.quotaCalibrateKey },
+		{ kind: "input", value: "100" },
+		{ kind: "select", value: PANEL_CHOICES.back },
+		{ kind: "select", value: PANEL_CHOICES.back },
+		{ kind: "select", value: undefined },
+	]);
+	await openSearchPanel(editFake.ctx, { source: h.runtime });
+	assert.equal(editFake.remaining(), 0);
+	assert.deepEqual(h.runtime.snapshot().config.instances[0]?.keyQuota, { limit: 100, period: "7d" });
+	assert.match(labelOf(h, "tc"), /额度已满 100\/100（7天）/);
+
+	// 3. 清零用量、关闭默认限额（写 keyQuota: false），再恢复默认限额（2000/自然月）。
+	const resetSnap = h.runtime.usage.snapshotOne("tencent", "sk-tc-first-1111", { limit: 100, period: "7d" });
+	assert.equal(resetSnap.used, 100);
+	const toggleFake = fakeContext([
+		{ kind: "select", value: labelOf(h, "tc") },
+		{ kind: "select", value: PANEL_CHOICES.edit },
+		{ kind: "select", value: PANEL_CHOICES.keyQuota },
+		{ kind: "select", value: PANEL_CHOICES.quotaUsage },
+		{ kind: "select", value: `#1 ${maskedKey("sk-tc-first-1111")} · 已用 100/100（剩余 0，重置 ${formatResetTime(resetSnap.windowEnd!)}）` },
+		{ kind: "select", value: PANEL_CHOICES.quotaResetKey },
+		{ kind: "select", value: PANEL_CHOICES.back },
+		{ kind: "select", value: PANEL_CHOICES.quotaDisable },
+		{ kind: "select", value: PANEL_CHOICES.quotaRestoreDefault },
+		{ kind: "select", value: PANEL_CHOICES.back },
+		{ kind: "select", value: undefined },
+	]);
+	await openSearchPanel(toggleFake.ctx, { source: h.runtime });
+	assert.equal(toggleFake.remaining(), 0);
+	assert.equal(h.runtime.usage.snapshotOne("tencent", "sk-tc-first-1111", { limit: 2000, period: "month" }).used, 0);
+	assert.deepEqual(h.runtime.snapshot().config.instances[0]?.keyQuota, { limit: 2000, period: "month" });
+	assert.match(labelOf(h, "tc"), /额度 0\/2000（自然月）/);
 });

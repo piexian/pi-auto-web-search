@@ -1,3 +1,5 @@
+import type { KeyQuotaConfig } from "./key-quota.ts";
+
 /** 供应商预设：描述一家供应商的默认接口形态，实例只声明差异项。 */
 export type PresetId = "tavily" | "exa" | "firecrawl" | "deepseek" | "xai" | "cloudflare" | "anysearch" | "tencent";
 
@@ -21,6 +23,8 @@ export interface Preset {
 	anonymous: boolean;
 	/** 供应商要求账号 id，缺失时先标记待回填。 */
 	requiresAccountId: boolean;
+	/** 供应商默认的单密钥调用限额；后付费服务默认保护，实例可覆盖或显式设为 false 关闭。 */
+	defaultKeyQuota?: KeyQuotaConfig;
 }
 
 const NO_ACCOUNT = { anonymous: false, requiresAccountId: false };
@@ -106,13 +110,14 @@ export const PRESETS: Readonly<Record<PresetId, Preset>> = {
 		anonymous: true,
 		requiresAccountId: false,
 	},
-	// 腾讯云元宝搜索服务 API KEY 兼容模式，只提供 SearchPro 搜索接口。
+	// 腾讯云元宝搜索服务 API KEY 兼容模式，只提供 SearchPro 搜索接口；后付费免费额度默认单密钥每自然月 2000 次。
 	tencent: {
 		id: "tencent",
 		baseUrl: "https://api.wsa.cloud.tencent.com",
 		auth: { type: "bearer" },
 		paths: { search: "/SearchPro" },
 		defaultPriority: { search: 35 },
+		defaultKeyQuota: { limit: 2000, period: "month" },
 		...NO_ACCOUNT,
 	},
 };

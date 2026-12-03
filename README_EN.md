@@ -12,7 +12,7 @@ Connect multiple search and scraping services behind one interface with automati
 | --- | --- |
 | Unified search & fetch | Provides `web-search` for web queries and `web-fetch` for single-page Markdown or plain text extraction |
 | Automatic failover | Tries configured instances in priority or custom order and switches on rate limits, quota errors, timeouts, or server failures |
-| Key rotation & cooldowns | Supports multiple API keys per instance with automatic failure cooldowns and per-instance concurrency limits |
+| Key rotation & quotas | Supports multiple API keys per instance with failure cooldowns, per-key call quota hard limits, and concurrency limits |
 | Flexible connection modes | Supports direct vendor APIs (`sdk`), upstream key-pool gateways (`pool`), and custom proxies (`proxy`) |
 | Live content by default | Requests fresh page content instead of stale cached copies whenever providers expose freshness controls |
 | JSONC config & TUI panel | Reads `~/.pi/agent/search.json` (preserving comments and `${VAR}` placeholders) with an interactive `/search` settings panel |
@@ -25,7 +25,7 @@ Connect multiple search and scraping services behind one interface with automati
 | Exa | `exa` | Yes | Yes | Quality tiers, news category, regional bias, and live content extraction |
 | Firecrawl | `firecrawl` | Yes | Yes | Web and news search, regional bias, and live page scraping |
 | AnySearch | `anysearch` | Yes | Yes | Works anonymously with no API key; easy zero-config start or fallback |
-| Tencent Yuanbao | `tencent` | Yes | No | SearchPro Service API KEY (Bearer) mode, `sourceMode`, and 10/20 result tiers |
+| Tencent Yuanbao | `tencent` | Yes | No | SearchPro Service API KEY (Bearer) mode, default 2,000 calls/month per-key hard quota, `sourceMode`, and 10/20 result tiers |
 | Tavily | `tavily` | Yes | Yes | Search depth, news topic, and live content extraction |
 | Cloudflare | `cloudflare` | Yes | Yes | Web Search and Browser Rendering via API token or OAuth login |
 | DeepSeek | `deepseek` | Yes | Yes | Official Search and Fetch endpoints |
@@ -95,6 +95,7 @@ When no configuration file exists yet, the extension includes an anonymous `anys
   - `proxy`: Routes requests through a custom proxy (`baseUrl` required) while keeping local multi-key rotation and cooldowns (supports adding and removing multiple keys in `/search`).
 - **`baseUrl` path level**: Provide only the origin or proxy prefix (for example `https://proxy.example.com`) without endpoint paths such as `/search`, `/extract`, or `/responses`; trailing version segments (`/v1`, `/v2`, `/v4`) are normalized automatically. For Cloudflare, point to the origin or `/client` (or `/client/v4`).
 - **Credentials & environment variables**: Tencent Yuanbao uses the Service API KEY compatibility mode (`api.wsa.cloud.tencent.com/SearchPro`, Bearer `sk-...` key created under Console → Overview → Service API KEY, e.g. `${TENCENTCLOUD_WSA_APIKEY}`). Instances with missing environment variables are marked as unconfigured and skipped automatically.
+- **Per-key call quota (`keyQuota`)**: Any instance can enforce a client-side per-key hard limit via `{ "limit": 2000, "period": "month" }`. Supported periods are calendar cycles (`day`, `week`, `month`, `year`) and fixed durations (`24h`, `7d`, `30d`, `2w`, etc.). Counters are persisted by SHA-256 key fingerprint in `search-usage.json` (mode `0600`) next to `search.json`. Because Tencent Yuanbao Search is postpaid and keeps billing past its free tier, `tencent` enables a default limit of `2000` calls per key per calendar month (set `keyQuota: false` to disable, or adjust/calibrate in `/search`). Exhausted keys are skipped for other keys in the pool; once all keys reach their limit, no upstream request is sent and failover advances to the next provider.
 - **Advanced options**: Set `defaultChain` and `fetchChain` to customize fallback order, or configure `limits`, `failover`, `priority`, `concurrency`, `cooldownSeconds`, and `enabled`. An xAI instance supports setting `model` (default `grok-4.7`) and `xSearch: true` to always include `x_search` (disabled by default, independent of `quality`).
 
 ## Tools

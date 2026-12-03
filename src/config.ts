@@ -3,6 +3,7 @@ import { dirname } from "node:path";
 import { randomUUID } from "node:crypto";
 import { parse, stringify } from "comment-json";
 import { assertBaseUrl } from "./base-url.ts";
+import { parseQuotaPeriod, type KeyQuotaConfig } from "./key-quota.ts";
 import { resolveSecret, secretVariables } from "./secrets.ts";
 import { PRESETS, isPresetId, type AuthSetting, type AuthType, type ChainKind, type Preset } from "./presets.ts";
 
@@ -66,6 +67,8 @@ export interface ResolvedInstance {
 	failover: boolean;
 	priority?: number;
 	userAgent?: string;
+	/** 按密钥的调用次数硬限额；未配置时继承供应商默认限额，显式 false/null 关闭。 */
+	keyQuota?: KeyQuotaConfig;
 	status: InstanceStatus;
 	warnings: string[];
 }
@@ -220,6 +223,30 @@ function resolveMode(value: unknown, label: string): InstanceMode {
 	return mode as InstanceMode;
 }
 
+function resolveKeyQuota(value: unknown, preset: Preset, label: string): KeyQuotaConfig | undefined {
+	if (value === undefined) {
+		return preset.defaultKeyQuota ? { ...preset.defaultKeyQuota } : undefined;
+	}
+	if (value === false || value === null) return undefined;
+	const raw = record(value, `${label}.keyQuota`);
+	const fallbackLimit = preset.defaultKeyQuota?.limit;
+	const limit = raw.limit === undefined
+		? fallbackLimit !== undefined
+			? fallbackLimit
+			: invalid(`${label}.keyQuota.limit 必须是不小于 1 的整数`)
+		: integerAtLeast(raw.limit, `${label}.keyQuota.limit`, 1, 1);
+	const rawPeriod = raw.period === undefined
+		? (preset.defaultKeyQuota?.period ?? "month")
+		: requiredString(raw.period, `${label}.keyQuota.period`);
+	const parsed = parseQuotaPeriod(rawPeriod);
+	if (!parsed) {
+		invalid(
+			`${label}.keyQuota.period 不支持的周期：${rawPeriod}（支持 day、week、month、year，或固定时长如 24h、7d、30d、2w）`,
+		);
+	}
+	return { limit, period: parsed.canonical };
+}
+
 function missingVariables(keys: string[], env: NodeJS.ProcessEnv): string[] {
 	const names = new Set<string>();
 	for (const key of keys) {
@@ -304,6 +331,7 @@ function resolveInstance(
 			? undefined
 			: integerInRange(raw.priority, `${label}.priority`, 0, 999, 0),
 		userAgent: raw.userAgent === undefined ? undefined : stringValue(raw.userAgent, `${label}.userAgent`),
+		keyQuota: resolveKeyQuota(raw.keyQuota, preset, label),
 		status,
 		warnings,
 	};

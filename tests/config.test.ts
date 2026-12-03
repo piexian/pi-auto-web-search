@@ -311,6 +311,58 @@ test("xSearch 默认关闭，布尔值进入实例，非法类型报错", () => 
 	);
 });
 
+test("tencent 默认按密钥每自然月限额 2000 次，支持自定义周期、覆盖或显式关闭", () => {
+	const tcDefault = resolveConfig({ instances: [instance("tencent", "tc")] }, {}).instances[0];
+	assert.deepEqual(tcDefault?.keyQuota, { limit: 2000, period: "month" });
+
+	const tavilyDefault = resolveConfig({ instances: [instance("tavily", "tv")] }, {}).instances[0];
+	assert.equal(tavilyDefault?.keyQuota, undefined);
+
+	// 仅改 limit 或仅改 period 时继承预设默认值。
+	const tcLimitOnly = resolveConfig(
+		{ instances: [instance("tencent", "tc", { keyQuota: { limit: 5000 } })] },
+		{},
+	).instances[0];
+	assert.deepEqual(tcLimitOnly?.keyQuota, { limit: 5000, period: "month" });
+
+	const tcPeriodOnly = resolveConfig(
+		{ instances: [instance("tencent", "tc", { keyQuota: { period: "7D" } })] },
+		{},
+	).instances[0];
+	assert.deepEqual(tcPeriodOnly?.keyQuota, { limit: 2000, period: "7d" });
+
+	// 显式 false / null 关闭默认限额。
+	assert.equal(
+		resolveConfig({ instances: [instance("tencent", "tc", { keyQuota: false })] }, {}).instances[0]?.keyQuota,
+		undefined,
+	);
+	assert.equal(
+		resolveConfig({ instances: [instance("tencent", "tc", { keyQuota: null })] }, {}).instances[0]?.keyQuota,
+		undefined,
+	);
+
+	// 其他供应商同样支持 keyQuota，省略 period 默认自然月。
+	const tvQuota = resolveConfig(
+		{ instances: [instance("tavily", "tv", { keyQuota: { limit: 1000 } })] },
+		{},
+	).instances[0];
+	assert.deepEqual(tvQuota?.keyQuota, { limit: 1000, period: "month" });
+
+	// 非法 limit 或 period 报错。
+	assert.throws(
+		() => resolveConfig({ instances: [instance("tavily", "tv", { keyQuota: { period: "7d" } })] }, {}),
+		/keyQuota\.limit/,
+	);
+	assert.throws(
+		() => resolveConfig({ instances: [instance("tencent", "tc", { keyQuota: { limit: 0 } })] }, {}),
+		/keyQuota\.limit/,
+	);
+	assert.throws(
+		() => resolveConfig({ instances: [instance("tencent", "tc", { keyQuota: { limit: 100, period: "2m" } })] }, {}),
+		/keyQuota\.period/,
+	);
+});
+
 test("JSONC 注释在写入后保留", () => {
 	const path = tempPath();
 	writeFileSync(

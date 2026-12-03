@@ -18,8 +18,15 @@ import {
 	type OAuthToken,
 } from "./cloudflare-oauth.ts";
 import { maskKey, type KeyState } from "./key-pool.ts";
+import {
+	formatInstanceQuotaSummary,
+	formatQuotaPeriod,
+	formatResetTime,
+	parseQuotaPeriod,
+	type UsageStore,
+} from "./key-quota.ts";
 import { isPresetId, PRESETS, type PresetId } from "./presets.ts";
-import { secretVariables } from "./secrets.ts";
+import { resolveSecret, secretVariables } from "./secrets.ts";
 
 /** 面板用到的 Cloudflare OAuth 能力，由 CloudflareOAuth 实现。 */
 export interface PanelOAuth {
@@ -53,6 +60,7 @@ export interface PanelSource {
 	readonly configPath: string;
 	readonly env: NodeJS.ProcessEnv;
 	readonly store: ConfigStore;
+	readonly usage?: UsageStore;
 	snapshot(): { config: LoadedConfig; service: PanelService };
 	/** 配置写入后丢弃缓存，让下一次 snapshot 重新解析。 */
 	reload(): void;
@@ -86,6 +94,14 @@ export const PANEL_CHOICES = {
 	keyClear: "清空全部凭据",
 	keysDone: "完成，继续下一步",
 	keysAddMore: "＋ 继续添加下一组凭据",
+	keyQuota: "调用限额（按密钥）",
+	quotaLimit: "修改单密钥限额次数",
+	quotaPeriod: "修改重置周期",
+	quotaUsage: "查看各密钥用量与校准",
+	quotaDisable: "关闭单密钥限额",
+	quotaRestoreDefault: "恢复默认限额",
+	quotaResetKey: "清零当前周期已用次数",
+	quotaCalibrateKey: "手动设置已用次数",
 	model: "修改模型（model）",
 	baseUrl: "修改 baseUrl",
 	accountId: "修改 accountId",
@@ -200,6 +216,9 @@ function rowLabel(source: PanelSource, instance: ResolvedInstance, service?: Pan
 	} else if (isCloudflareOAuthInstance(instance) && source.cloudflareOAuth?.().loadToken()) {
 		parts.push("OAuth 已登录");
 	}
+
+	const quota = formatInstanceQuotaSummary(source.usage, instance, source.env);
+	if (quota) parts.push(quota);
 
 	const cooling = service?.poolState(instance.id).filter((state) => state.cooling) ?? [];
 	if (cooling.length > 0) {
@@ -338,6 +357,7 @@ async function editInstance(ctx: ExtensionCommandContext, deps: Deps, id: string
 	const masked = instance.keys.map(maskedKey).join(", ") || (isCloudflareOAuthInstance(instance) ? "OAuth" : "无");
 	const fields = [
 		PANEL_CHOICES.keys,
+		PANEL_CHOICES.keyQuota,
 		PANEL_CHOICES.baseUrl,
 		...(instance.preset.requiresAccountId ? [PANEL_CHOICES.accountId] : []),
 		...(instance.preset.id === "xai" ? [PANEL_CHOICES.model, PANEL_CHOICES.xSearch] : []),
@@ -349,6 +369,11 @@ async function editInstance(ctx: ExtensionCommandContext, deps: Deps, id: string
 
 	if (field === PANEL_CHOICES.keys) {
 		await manageKeys(ctx, deps, id);
+		return;
+	}
+
+	if (field === PANEL_CHOICES.keyQuota) {
+		await manageKeyQuota(ctx, deps, id);
 		return;
 	}
 
@@ -522,9 +547,12 @@ function commit(
 /** 新建后的提示：缺什么就提示变量名，不把未配置当成失败。 */
 function createdSummary(instance: ResolvedInstance | undefined): string {
 	if (!instance) return "已写入配置";
-	if (callableInstance(instance)) return `已创建 ${instance.id}，可以调用`;
+	const quotaNote = instance.keyQuota
+		? `；单密钥限额 ${instance.keyQuota.limit} 次/${formatQuotaPeriod(instance.keyQuota.period)}（可在编辑页调整）`
+		: "";
+	if (callableInstance(instance)) return `已创建 ${instance.id}，可以调用${quotaNote}`;
 	const reason = instance.warnings.join("；") || "凭证待填写";
-	return `已创建 ${instance.id}。${reason}`;
+	return `已创建 ${instance.id}。${reason}${quotaNote}`;
 }
 
 async function choosePreset(ctx: ExtensionCommandContext): Promise<PresetId | undefined> {
@@ -723,6 +751,200 @@ async function manageKeys(ctx: ExtensionCommandContext, deps: Deps, id: string):
 			commit(ctx, deps, `已清空 ${id} 的全部凭证`, (file) => {
 				rawInstance(file, id).keys = [];
 			});
+		}
+	}
+}
+
+/** 编辑页按密钥调用限额管理：设置单密钥上限、自定义轮转周期、查看或校准用量。 */
+async function manageKeyQuota(ctx: ExtensionCommandContext, deps: Deps, id: string): Promise<void> {
+	for (;;) {
+		const loaded = loadPanel(deps.source);
+		if (!loaded.ok) {
+			ctx.ui.notify(`读取配置失败：${loaded.error}`, "error");
+			return;
+		}
+		const instance = loaded.config.instances.find((item) => item.id === id);
+		if (instance === undefined) return;
+
+		const raw = findRawInstance(loaded.config.file, id);
+		const quota = instance.keyQuota;
+		const defaultQuota = instance.preset.defaultKeyQuota;
+		const ruleLabel = quota
+			? `单密钥 ${quota.limit} 次/${formatQuotaPeriod(quota.period)}`
+			: defaultQuota
+				? "已关闭（已覆盖默认限额）"
+				: "未启用";
+		const usageSummary = formatInstanceQuotaSummary(deps.source.usage, instance, deps.env);
+		const title = usageSummary
+			? `实例 ${id} 调用限额（${ruleLabel} · ${usageSummary}）`
+			: `实例 ${id} 调用限额（${ruleLabel}）`;
+
+		const actions: string[] = [PANEL_CHOICES.quotaLimit];
+		if (quota) actions.push(PANEL_CHOICES.quotaPeriod);
+		if (quota && deps.source.usage && instance.keys.length > 0) actions.push(PANEL_CHOICES.quotaUsage);
+		if (quota) actions.push(PANEL_CHOICES.quotaDisable);
+		if (defaultQuota && raw?.keyQuota !== undefined) actions.push(PANEL_CHOICES.quotaRestoreDefault);
+		actions.push(PANEL_CHOICES.back);
+
+		const action = await ctx.ui.select(title, actions);
+		if (action === undefined || action === PANEL_CHOICES.back) return;
+
+		if (action === PANEL_CHOICES.quotaLimit) {
+			const current = quota ? String(quota.limit) : "未启用";
+			const defaultPeriod = quota?.period ?? defaultQuota?.period ?? "month";
+			const text = await ctx.ui.input(
+				`单密钥每周期最大调用次数（正整数；当前：${current}，周期：${formatQuotaPeriod(defaultPeriod)}）`,
+				String(quota?.limit ?? defaultQuota?.limit ?? 2000),
+			);
+			if (text === undefined || !text.trim()) continue;
+			const parsed = Number(text.trim());
+			if (!Number.isInteger(parsed) || parsed < 1) {
+				ctx.ui.notify("限额次数必须是不小于 1 的整数", "error");
+				continue;
+			}
+			commit(ctx, deps, `已更新 ${id} 单密钥限额为 ${parsed} 次/${formatQuotaPeriod(defaultPeriod)}`, (file) => {
+				rawInstance(file, id).keyQuota = { limit: parsed, period: defaultPeriod };
+			});
+			continue;
+		}
+
+		if (action === PANEL_CHOICES.quotaPeriod && quota) {
+			const text = await ctx.ui.input(
+				`重置周期（当前：${quota.period} / ${formatQuotaPeriod(quota.period)}）\n`
+				+ "自然周期：month（自然月，默认）、week（自然周）、day（自然日）、year（自然年）\n"
+				+ "自定义时长：24h、7d、30d、2w 等",
+				quota.period,
+			);
+			if (text === undefined || !text.trim()) continue;
+			const parsed = parseQuotaPeriod(text);
+			if (!parsed) {
+				ctx.ui.notify("不支持的周期（支持 day、week、month、year，或 24h、7d、30d、2w 等）", "error");
+				continue;
+			}
+			commit(ctx, deps, `已更新 ${id} 重置周期为 ${formatQuotaPeriod(parsed.canonical)}（${parsed.canonical}）`, (file) => {
+				rawInstance(file, id).keyQuota = { limit: quota.limit, period: parsed.canonical };
+			});
+			continue;
+		}
+
+		if (action === PANEL_CHOICES.quotaUsage && quota && deps.source.usage) {
+			await manageQuotaUsage(ctx, deps, instance, quota);
+			continue;
+		}
+
+		if (action === PANEL_CHOICES.quotaDisable) {
+			commit(ctx, deps, `已关闭 ${id} 的单密钥调用限额`, (file) => {
+				const target = rawInstance(file, id);
+				if (defaultQuota) target.keyQuota = false;
+				else delete target.keyQuota;
+			});
+			continue;
+		}
+
+		if (action === PANEL_CHOICES.quotaRestoreDefault && defaultQuota) {
+			commit(
+				ctx,
+				deps,
+				`已恢复 ${id} 的默认限额（${defaultQuota.limit} 次/${formatQuotaPeriod(defaultQuota.period)}）`,
+				(file) => {
+					delete rawInstance(file, id).keyQuota;
+				},
+			);
+		}
+	}
+}
+
+async function manageQuotaUsage(
+	ctx: ExtensionCommandContext,
+	deps: Deps,
+	instance: ResolvedInstance,
+	quota: NonNullable<ResolvedInstance["keyQuota"]>,
+): Promise<void> {
+	const usage = deps.source.usage;
+	if (!usage) return;
+	const rawKeys = instance.mode === "pool" ? instance.keys.slice(0, 1) : instance.keys;
+
+	for (;;) {
+		const entries = rawKeys.map((rawKey, index) => {
+			const resolved = resolveSecret(rawKey, deps.env);
+			const masked = maskedKey(rawKey);
+			if (!resolved) {
+				return {
+					rawKey,
+					resolved: undefined as string | undefined,
+					masked,
+					label: `#${index + 1} ${masked} · 环境变量未设置`,
+				};
+			}
+			let detail: string;
+			try {
+				const snap = usage.snapshotOne(instance.preset.id, resolved, quota);
+				const resetText = snap.windowEnd === undefined ? "" : `，重置 ${formatResetTime(snap.windowEnd)}`;
+				detail = `已用 ${snap.used}/${snap.limit}（剩余 ${snap.remaining}${resetText}）`;
+			} catch (error) {
+				detail = `用量读取失败：${messageOf(error)}`;
+			}
+			return {
+				rawKey,
+				resolved,
+				masked,
+				label: `#${index + 1} ${masked} · ${detail}`,
+			};
+		});
+
+		const picked = await ctx.ui.select(
+			`实例 ${instance.id} 各密钥用量（周期：${formatQuotaPeriod(quota.period)}）`,
+			[...entries.map((entry) => entry.label), PANEL_CHOICES.back],
+		);
+		if (picked === undefined || picked === PANEL_CHOICES.back) return;
+
+		const entry = entries.find((item) => item.label === picked);
+		if (!entry) continue;
+		if (!entry.resolved) {
+			ctx.ui.notify("该凭证对应的环境变量未设置，无法调整用量", "warning");
+			continue;
+		}
+
+		const action = await ctx.ui.select(`密钥 ${entry.masked}`, [
+			PANEL_CHOICES.quotaCalibrateKey,
+			PANEL_CHOICES.quotaResetKey,
+			PANEL_CHOICES.back,
+		]);
+		if (action === undefined || action === PANEL_CHOICES.back) continue;
+
+		if (action === PANEL_CHOICES.quotaResetKey) {
+			try {
+				usage.setUsage(instance.preset.id, entry.resolved, quota, 0);
+				ctx.ui.notify(`已清零 ${entry.masked} 在当前周期的已用次数`, "info");
+			} catch (error) {
+				ctx.ui.notify(`写入用量失败：${messageOf(error)}`, "error");
+			}
+			continue;
+		}
+
+		if (action === PANEL_CHOICES.quotaCalibrateKey) {
+			let current = 0;
+			try {
+				current = usage.snapshotOne(instance.preset.id, entry.resolved, quota).used;
+			} catch {
+				current = 0;
+			}
+			const text = await ctx.ui.input(
+				`输入 ${entry.masked} 当前周期已用次数（非负整数；当前：${current}/${quota.limit}）`,
+				String(current),
+			);
+			if (text === undefined || !text.trim()) continue;
+			const next = Number(text.trim());
+			if (!Number.isInteger(next) || next < 0) {
+				ctx.ui.notify("已用次数必须是不小于 0 的整数", "error");
+				continue;
+			}
+			try {
+				usage.setUsage(instance.preset.id, entry.resolved, quota, next);
+				ctx.ui.notify(`已更新 ${entry.masked} 当前周期已用次数为 ${next}/${quota.limit}`, "info");
+			} catch (error) {
+				ctx.ui.notify(`写入用量失败：${messageOf(error)}`, "error");
+			}
 		}
 	}
 }
@@ -1013,6 +1235,12 @@ function instanceList(file: ConfigFile): unknown[] {
 	if (file.instances === undefined) file.instances = [];
 	if (!Array.isArray(file.instances)) throw new Error("instances 必须是数组");
 	return file.instances;
+}
+
+function findRawInstance(file: ConfigFile, id: string): Record<string, unknown> | undefined {
+	if (!Array.isArray(file.instances)) return undefined;
+	const found = file.instances.find((item) => isRecord(item) && item.id === id);
+	return isRecord(found) ? found : undefined;
 }
 
 function rawInstance(file: ConfigFile, id: string): Record<string, unknown> {
