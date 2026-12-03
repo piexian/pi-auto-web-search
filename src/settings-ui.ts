@@ -1,15 +1,31 @@
-import type { ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
+import type { ExtensionCommandContext, KeybindingsManager, Theme } from "@earendil-works/pi-coding-agent";
+import { Container, hyperlink, Input, Spacer, Text, type Component, type TUI } from "@earendil-works/pi-tui";
 import {
 	callableInstance,
 	type ConfigFile,
 	type ConfigStore,
 	type InstanceMode,
 	type LoadedConfig,
+	type ResolveConfigOptions,
 	type ResolvedInstance,
 } from "./config.ts";
+import {
+	parseAuthorizationCode,
+	type LoginResult,
+	type LogoutResult,
+	type OAuthToken,
+} from "./cloudflare-oauth.ts";
 import { maskKey, type KeyState } from "./key-pool.ts";
 import { isPresetId, PRESETS, type PresetId } from "./presets.ts";
 import { secretVariables } from "./secrets.ts";
+
+/** 面板用到的 Cloudflare OAuth 能力，由 CloudflareOAuth 实现。 */
+export interface PanelOAuth {
+	loadToken(): OAuthToken | undefined;
+	beginLogin(): { authorizeUrl: string; state: string; expiresAt: number };
+	completeLogin(code: string, state: string): Promise<LoginResult>;
+	logout(): Promise<LogoutResult>;
+}
 
 /** 面板用到的服务能力，由 SearchService 实现。 */
 export interface PanelService {
@@ -33,6 +49,8 @@ export interface PanelSource {
 	recordFailure(instance: string, message: string): void;
 	clearFailure(instance: string): void;
 	lastFailure(instance: string): string | undefined;
+	cloudflareOAuth?(config?: LoadedConfig): PanelOAuth;
+	resolveOptions?(): ResolveConfigOptions;
 }
 
 export interface PanelOptions {
@@ -51,6 +69,7 @@ export const PANEL_CHOICES = {
 	remove: "删除",
 	back: "返回",
 	keys: "替换凭据",
+	token: "修改临时 token（X-TC-Token）",
 	baseUrl: "修改 baseUrl",
 	accountId: "修改 accountId",
 	xSearch: "x_search 开关",
@@ -59,6 +78,11 @@ export const PANEL_CHOICES = {
 	enabled: "启用或禁用",
 	enable: "启用",
 	disable: "禁用",
+	cfAuthOAuth: "Cloudflare OAuth 浏览器授权登录（推荐，自动回填 Account ID）",
+	cfAuthApiToken: "手动填写 API Token",
+	cfOAuthLogin: "Cloudflare OAuth 登录",
+	cfOAuthRelogin: "重新登录 Cloudflare OAuth",
+	cfOAuthLogout: "退出 Cloudflare OAuth",
 } as const;
 
 const PANEL_TITLE = "搜索实例";
@@ -152,7 +176,11 @@ function rowLabel(source: PanelSource, instance: ResolvedInstance, service?: Pan
 	const parts: string[] = [instance.id, instance.preset.id, instance.mode, stateOf(instance)];
 
 	const masked = instance.keys.map(maskedKey);
-	if (masked.length > 0) parts.push(`凭证 ${masked.join(", ")}`);
+	if (masked.length > 0) {
+		parts.push(`凭证 ${masked.join(", ")}`);
+	} else if (isCloudflareOAuthInstance(instance) && source.cloudflareOAuth?.().loadToken()) {
+		parts.push("OAuth 已登录");
+	}
 
 	const cooling = service?.poolState(instance.id).filter((state) => state.cooling) ?? [];
 	if (cooling.length > 0) {
@@ -175,15 +203,28 @@ function stateOf(instance: ResolvedInstance): string {
 }
 
 async function manageInstance(ctx: ExtensionCommandContext, deps: Deps, id: string): Promise<void> {
-	const action = await ctx.ui.select(`实例 ${id}`, [
-		PANEL_CHOICES.edit,
-		PANEL_CHOICES.test,
-		PANEL_CHOICES.remove,
-		PANEL_CHOICES.back,
-	]);
-	if (action === PANEL_CHOICES.edit) await editInstance(ctx, deps, id);
-	else if (action === PANEL_CHOICES.test) await testInstance(ctx, deps, id);
-	else if (action === PANEL_CHOICES.remove) await removeInstance(ctx, deps, id);
+	const loaded = loadPanel(deps.source);
+	const instance = loaded.ok ? loaded.config.instances.find((item) => item.id === id) : undefined;
+	const actions: string[] = [];
+	if (instance && instance.preset.id === "cloudflare" && instance.mode === "sdk" && deps.source.cloudflareOAuth) {
+		const loggedIn = deps.source.cloudflareOAuth(loaded.ok ? loaded.config : undefined).loadToken() !== undefined;
+		actions.push(loggedIn ? PANEL_CHOICES.cfOAuthRelogin : PANEL_CHOICES.cfOAuthLogin);
+		if (loggedIn) actions.push(PANEL_CHOICES.cfOAuthLogout);
+	}
+	actions.push(PANEL_CHOICES.edit, PANEL_CHOICES.test, PANEL_CHOICES.remove, PANEL_CHOICES.back);
+
+	const action = await ctx.ui.select(`实例 ${id}`, actions);
+	if (action === PANEL_CHOICES.cfOAuthLogin || action === PANEL_CHOICES.cfOAuthRelogin) {
+		await runCloudflareLogin(ctx, deps);
+	} else if (action === PANEL_CHOICES.cfOAuthLogout) {
+		await runCloudflareLogout(ctx, deps);
+	} else if (action === PANEL_CHOICES.edit) {
+		await editInstance(ctx, deps, id);
+	} else if (action === PANEL_CHOICES.test) {
+		await testInstance(ctx, deps, id);
+	} else if (action === PANEL_CHOICES.remove) {
+		await removeInstance(ctx, deps, id);
+	}
 }
 
 /** 三步新建：供应商 → 接入模式 → 凭据与相关字段。 */
@@ -201,24 +242,53 @@ async function createInstance(ctx: ExtensionCommandContext, deps: Deps): Promise
 	))?.trim();
 	if (!id) return;
 
-	const credentials = await ctx.ui.input(
-		"凭证（逗号分隔，支持 ${VAR}；留空表示匿名或稍后填写）",
-		KEY_PLACEHOLDER[presetId],
-	);
-	if (credentials === undefined) return;
+	// Cloudflare sdk 模式支持浏览器 OAuth 登录，先让用户选认证方式，避免直接落进空白密钥输入框。
+	let useCloudflareOAuth = false;
+	if (presetId === "cloudflare" && mode === "sdk" && deps.source.cloudflareOAuth) {
+		const authMethod = await ctx.ui.select("Cloudflare 认证方式", [
+			PANEL_CHOICES.cfAuthOAuth,
+			PANEL_CHOICES.cfAuthApiToken,
+		]);
+		if (authMethod === undefined) return;
+		useCloudflareOAuth = authMethod === PANEL_CHOICES.cfAuthOAuth;
+	}
+
+	let keys: string[] = [];
+	if (!useCloudflareOAuth) {
+		const credentials = await ctx.ui.input(
+			createCredentialPrompt(presetId),
+			KEY_PLACEHOLDER[presetId],
+		);
+		if (credentials === undefined) return;
+		keys = splitKeys(credentials);
+	}
+
+	let token: string | undefined;
+	if (presetId === "tencent") {
+		const rawToken = await ctx.ui.input(
+			"腾讯云临时凭证 token（X-TC-Token，仅 STS 临时密钥需要；长期密钥直接回车留空）\n支持环境变量 ${TENCENTCLOUD_SESSION_TOKEN}",
+			"${TENCENTCLOUD_SESSION_TOKEN}",
+		);
+		if (rawToken === undefined) return;
+		token = rawToken.trim() || undefined;
+	}
 
 	let baseUrl: string | undefined;
 	if (mode !== "sdk") {
-		baseUrl = (await ctx.ui.input("baseUrl（pool / proxy 必填）", preset.baseUrl))?.trim();
+		baseUrl = (await ctx.ui.input(`baseUrl（${mode} 模式必填，示例：${preset.baseUrl}）`, preset.baseUrl))?.trim();
 		if (!baseUrl) return;
 	}
 
 	let accountId: string | undefined;
-	if (preset.requiresAccountId) {
-		accountId = (await ctx.ui.input(`accountId（${presetId}，可留空）`, ""))?.trim();
+	if (preset.requiresAccountId && !useCloudflareOAuth) {
+		accountId = (await ctx.ui.input(
+			"Cloudflare Account ID（支持 ${CF_ACCOUNT_ID}；留空可在 OAuth 登录后自动回填）",
+			"${CF_ACCOUNT_ID}",
+		))?.trim();
 	}
 
-	const draft: Record<string, unknown> = { id, preset: presetId, mode, keys: splitKeys(credentials) };
+	const draft: Record<string, unknown> = { id, preset: presetId, mode, keys };
+	if (token) draft.token = token;
 	if (baseUrl) draft.baseUrl = baseUrl;
 	if (accountId) draft.accountId = accountId;
 
@@ -227,6 +297,11 @@ async function createInstance(ctx: ExtensionCommandContext, deps: Deps): Promise
 	});
 	if (!result.ok) {
 		ctx.ui.notify(`未写入：${result.error}。原文件未改动。`, "error");
+		return;
+	}
+
+	if (useCloudflareOAuth) {
+		await runCloudflareLogin(ctx, deps);
 		return;
 	}
 
@@ -243,9 +318,10 @@ async function editInstance(ctx: ExtensionCommandContext, deps: Deps, id: string
 	const instance = loaded.config.instances.find((item) => item.id === id);
 	if (instance === undefined) return;
 
-	const masked = instance.keys.map(maskedKey).join(", ") || "无";
+	const masked = instance.keys.map(maskedKey).join(", ") || (isCloudflareOAuthInstance(instance) ? "OAuth" : "无");
 	const fields = [
 		PANEL_CHOICES.keys,
+		...(instance.preset.id === "tencent" ? [PANEL_CHOICES.token] : []),
 		PANEL_CHOICES.baseUrl,
 		...(instance.preset.requiresAccountId ? [PANEL_CHOICES.accountId] : []),
 		...(instance.preset.id === "xai" ? [PANEL_CHOICES.xSearch] : []),
@@ -257,12 +333,27 @@ async function editInstance(ctx: ExtensionCommandContext, deps: Deps, id: string
 
 	if (field === PANEL_CHOICES.keys) {
 		const text = await ctx.ui.input(
-			`新凭证（当前 ${masked}，留空表示清空）`,
+			editCredentialPrompt(instance.preset.id, masked),
 			KEY_PLACEHOLDER[instance.preset.id],
 		);
 		if (text === undefined) return;
 		commit(ctx, deps, `已更新 ${id} 的凭证`, (file) => {
 			rawInstance(file, id).keys = splitKeys(text);
+		});
+		return;
+	}
+
+	if (field === PANEL_CHOICES.token) {
+		const text = await ctx.ui.input(
+			"腾讯云临时凭证 token（X-TC-Token，仅 STS 临时密钥需要；留空清除并恢复长期密钥）\n支持环境变量 ${TENCENTCLOUD_SESSION_TOKEN}",
+			"${TENCENTCLOUD_SESSION_TOKEN}",
+		);
+		if (text === undefined) return;
+		commit(ctx, deps, `已更新 ${id} 的临时 token`, (file) => {
+			const raw = rawInstance(file, id);
+			const value = text.trim();
+			if (value) raw.token = value;
+			else delete raw.token;
 		});
 		return;
 	}
@@ -379,7 +470,7 @@ function loadPanel(source: PanelSource): PanelState {
 /** 复用 ConfigStore 的原子写、JSONC 保留与并发保护；失败时原文件不被改动。 */
 function write(deps: Deps, mutate: (file: ConfigFile) => void): WriteResult {
 	try {
-		const config = deps.source.store.update(mutate, deps.env);
+		const config = deps.source.store.update(mutate, deps.env, deps.source.resolveOptions?.());
 		deps.source.reload();
 		return { ok: true, config };
 	} catch (error) {
@@ -436,6 +527,260 @@ function suggestId(presetId: PresetId, used: readonly string[]): string {
 function instanceIds(source: PanelSource): string[] {
 	const loaded = loadPanel(source);
 	return loaded.ok ? loaded.config.instances.map((instance) => instance.id) : [];
+}
+
+function isCloudflareOAuthInstance(instance: ResolvedInstance): boolean {
+	return instance.preset.id === "cloudflare"
+		&& instance.mode === "sdk"
+		&& instance.auth.type === "bearer"
+		&& instance.keys.length === 0;
+}
+
+/** pi 的 ExtensionInputComponent 忽略 placeholder 参数，因此各供应商的格式说明必须写进标题。 */
+function createCredentialPrompt(presetId: PresetId): string {
+	if (presetId === "tencent") {
+		return (
+			"腾讯云密钥（格式：SecretId:SecretKey，用英文冒号连接）\n"
+			+ "支持环境变量 ${TENCENTCLOUD_SECRET_ID}:${TENCENTCLOUD_SECRET_KEY}，多组密钥用逗号分隔；留空稍后填写"
+		);
+	}
+	if (presetId === "cloudflare") {
+		return "Cloudflare API Token（示例：${CF_API_TOKEN}，多个用逗号分隔；留空可改用 OAuth 登录）";
+	}
+	if (presetId === "anysearch") {
+		return "AnySearch 凭证（免 Key 可直接匿名使用，回车留空即可；如有 Key 可逗号分隔填写）";
+	}
+	return `${presetId} API Key（示例：${KEY_PLACEHOLDER[presetId]}，多个用逗号分隔；留空稍后填写）`;
+}
+
+function editCredentialPrompt(presetId: PresetId, masked: string): string {
+	if (presetId === "tencent") {
+		return (
+			`腾讯云新密钥（当前 ${masked}；格式：SecretId:SecretKey，用英文冒号连接；留空清空）\n`
+			+ "示例：${TENCENTCLOUD_SECRET_ID}:${TENCENTCLOUD_SECRET_KEY}，多组密钥用逗号分隔"
+		);
+	}
+	if (presetId === "cloudflare") {
+		return `Cloudflare 新 API Token（当前 ${masked}；示例：\${CF_API_TOKEN}；留空清空并改用 OAuth）`;
+	}
+	if (presetId === "anysearch") {
+		return `AnySearch 新凭证（当前 ${masked}；留空即匿名调用）`;
+	}
+	return `新凭证（当前 ${masked}；示例：${KEY_PLACEHOLDER[presetId]}，多个用逗号分隔；留空清空）`;
+}
+
+type OAuthDialogOutcome =
+	| { kind: "ok"; result: LoginResult }
+	| { kind: "error"; message: string }
+	| { kind: "cancelled" };
+
+/** 打开 Cloudflare OAuth 登录页面（优先使用 pi 原生 LoginDialogComponent），完成换发与 accountId 回填。 */
+export async function runCloudflareLogin(ctx: ExtensionCommandContext, options: PanelOptions): Promise<boolean> {
+	const loaded = loadPanel(options.source);
+	if (!loaded.ok) {
+		ctx.ui.notify(`读取配置失败：${loaded.error}`, "error");
+		return false;
+	}
+	const oauth = options.source.cloudflareOAuth?.(loaded.config);
+	if (!oauth) {
+		ctx.ui.notify("当前运行环境未启用 Cloudflare OAuth", "error");
+		return false;
+	}
+
+	const { authorizeUrl, state } = oauth.beginLogin();
+	const outcome = ctx.mode === "tui" && typeof ctx.ui.custom === "function"
+		? (await showCloudflareLoginDialog(ctx, oauth, authorizeUrl, state)) ?? { kind: "cancelled" as const }
+		: await showCloudflareLoginFallback(ctx, oauth, authorizeUrl, state);
+
+	if (outcome.kind === "cancelled") {
+		ctx.ui.notify("已取消 Cloudflare OAuth 登录", "info");
+		return false;
+	}
+	if (outcome.kind === "error") {
+		ctx.ui.notify(`Cloudflare OAuth 登录失败：${outcome.message}`, "error");
+		return false;
+	}
+
+	options.source.reload();
+	const parts = ["Cloudflare OAuth 登录成功"];
+	if (outcome.result.token.account_id) parts.push(`Account ID：${outcome.result.token.account_id}`);
+	if (outcome.result.updatedInstances.length > 0) {
+		parts.push(`已回填实例：${outcome.result.updatedInstances.join(", ")}`);
+	}
+	if (outcome.result.warning) parts.push(`注意：${outcome.result.warning}`);
+	ctx.ui.notify(parts.join("；"), outcome.result.warning ? "warning" : "info");
+	return true;
+}
+
+/** 撤销远端 Cloudflare OAuth 授权并删除本地令牌文件。 */
+export async function runCloudflareLogout(ctx: ExtensionCommandContext, options: PanelOptions): Promise<void> {
+	const loaded = loadPanel(options.source);
+	if (!loaded.ok) {
+		ctx.ui.notify(`读取配置失败：${loaded.error}`, "error");
+		return;
+	}
+	const oauth = options.source.cloudflareOAuth?.(loaded.config);
+	if (!oauth) {
+		ctx.ui.notify("当前运行环境未启用 Cloudflare OAuth", "error");
+		return;
+	}
+
+	const result = await oauth.logout();
+	options.source.reload();
+	if (!result.token) {
+		ctx.ui.notify("当前未登录 Cloudflare OAuth", "info");
+		return;
+	}
+	if (result.warning) {
+		ctx.ui.notify(`已清除本地 Cloudflare OAuth 令牌（${result.warning}）`, "warning");
+		return;
+	}
+	ctx.ui.notify("已退出 Cloudflare OAuth 并清除本地令牌", "info");
+}
+
+/** 动态铺满终端宽度的分隔线，完全依赖宿主传入的 theme，不依赖内部单例。 */
+class Divider implements Component {
+	private readonly theme: Theme;
+
+	constructor(theme: Theme) {
+		this.theme = theme;
+	}
+
+	render(width: number): string[] {
+		return [this.theme.fg("dim", "─".repeat(Math.max(1, width)))];
+	}
+
+	invalidate(): void {}
+}
+
+/** Cloudflare OAuth 交互式登录页：展示可点击链接、操作指引、粘贴输入框与换发进度。 */
+class CloudflareLoginDialog extends Container {
+	readonly input: Input;
+	private readonly tui: TUI;
+	private readonly theme: Theme;
+	private readonly keybindings: KeybindingsManager;
+	private readonly statusText: Text;
+	private readonly onCancel: () => void;
+	private submitting = false;
+	private _focused = false;
+
+	get focused(): boolean {
+		return this._focused;
+	}
+
+	set focused(value: boolean) {
+		this._focused = value;
+		this.input.focused = value;
+	}
+
+	constructor(
+		tui: TUI,
+		theme: Theme,
+		keybindings: KeybindingsManager,
+		authorizeUrl: string,
+		onSubmit: (raw: string) => Promise<void>,
+		onCancel: () => void,
+	) {
+		super();
+		this.tui = tui;
+		this.theme = theme;
+		this.keybindings = keybindings;
+		this.onCancel = onCancel;
+
+		const clickHint = process.platform === "darwin" ? "Cmd+Click 打开" : "Ctrl+Click 打开";
+		this.addChild(new Divider(theme));
+		this.addChild(new Text(theme.fg("accent", theme.bold("Cloudflare OAuth 登录")), 1, 0));
+		this.addChild(new Spacer(1));
+		this.addChild(new Text(theme.fg("accent", hyperlink(authorizeUrl, authorizeUrl)), 1, 0));
+		this.addChild(new Text(theme.fg("dim", `（${clickHint}，或直接复制上方链接到浏览器）`), 1, 0));
+		this.addChild(new Spacer(1));
+		this.addChild(
+			new Text(
+				theme.fg(
+					"text",
+					"1. 在浏览器中打开上方链接并同意 Cloudflare 授权。\n"
+						+ "2. 授权完成后，把回调页显示的授权码（code）或完整回调链接粘贴到下方并回车：",
+				),
+				1,
+				0,
+			),
+		);
+		this.addChild(new Spacer(1));
+
+		this.input = new Input();
+		this.input.onSubmit = () => {
+			if (this.submitting) return;
+			this.submitting = true;
+			const raw = this.input.getValue();
+			this.setStatus("正在向 Cloudflare 换取令牌并获取 Account ID...");
+			void onSubmit(raw);
+		};
+		this.input.onEscape = () => this.onCancel();
+		this.addChild(this.input);
+
+		this.statusText = new Text(theme.fg("dim", "Enter 提交 · Esc 取消"), 1, 0);
+		this.addChild(this.statusText);
+		this.addChild(new Divider(theme));
+	}
+
+	setStatus(message: string): void {
+		this.statusText.setText(this.theme.fg("warning", message));
+		this.tui.requestRender();
+	}
+
+	handleInput(data: string): void {
+		if (this.keybindings.matches(data, "tui.select.cancel") || data === "\x1b") {
+			this.onCancel();
+			return;
+		}
+		if (!this.submitting) this.input.handleInput(data);
+	}
+}
+
+async function showCloudflareLoginDialog(
+	ctx: ExtensionCommandContext,
+	oauth: PanelOAuth,
+	authorizeUrl: string,
+	state: string,
+): Promise<OAuthDialogOutcome> {
+	return ctx.ui.custom<OAuthDialogOutcome>((tui, theme, keybindings, done) => {
+		return new CloudflareLoginDialog(
+			tui,
+			theme,
+			keybindings,
+			authorizeUrl,
+			async (raw) => {
+				try {
+					const parsed = parseAuthorizationCode(raw, state);
+					const result = await oauth.completeLogin(parsed.code, state);
+					done({ kind: "ok", result });
+				} catch (error) {
+					done({ kind: "error", message: messageOf(error) });
+				}
+			},
+			() => done({ kind: "cancelled" }),
+		);
+	});
+}
+
+async function showCloudflareLoginFallback(
+	ctx: ExtensionCommandContext,
+	oauth: PanelOAuth,
+	authorizeUrl: string,
+	state: string,
+): Promise<OAuthDialogOutcome> {
+	const raw = await ctx.ui.input(
+		`Cloudflare OAuth 登录\n请在浏览器打开：\n${authorizeUrl}\n授权后粘贴回调页显示的授权码（code）或完整回调链接`,
+		"code 或完整回调链接",
+	);
+	if (raw === undefined) return { kind: "cancelled" };
+	try {
+		const parsed = parseAuthorizationCode(raw, state);
+		const result = await oauth.completeLogin(parsed.code, state);
+		return { kind: "ok", result };
+	} catch (error) {
+		return { kind: "error", message: messageOf(error) };
+	}
 }
 
 /** 凭证输入：逗号、空格或换行分隔。 */

@@ -106,6 +106,47 @@ export function codeChallenge(verifier: string): string {
 	return createHash("sha256").update(verifier).digest("base64url");
 }
 
+/** 解析粘贴的授权码或完整回调链接；带 state 时校验与本次授权一致。 */
+export function parseAuthorizationCode(
+	raw: string,
+	expectedState?: string,
+): { code: string; state?: string } {
+	const text = raw.trim();
+	if (!text) throw new OAuthError("invalid_code", "授权码不能为空");
+
+	let params: URLSearchParams | undefined;
+	if (/^https?:\/\//i.test(text)) {
+		try {
+			params = new URL(text).searchParams;
+		} catch {
+			throw new OAuthError("invalid_code", "回调链接格式无效，请粘贴授权码或完整回调 URL");
+		}
+	} else if (text.startsWith("?") || /(?:^|&)code=/.test(text)) {
+		params = new URLSearchParams(text.replace(/^\?/, ""));
+	}
+
+	if (!params) return { code: text };
+
+	const error = params.get("error")?.trim();
+	if (error) {
+		const desc = params.get("error_description")?.trim();
+		throw new OAuthError(error, desc ? `Cloudflare 拒绝授权（${error}）：${desc}` : `Cloudflare 拒绝授权（${error}）`);
+	}
+	const code = params.get("code")?.trim();
+	if (!code) throw new OAuthError("invalid_code", "回调链接缺少 code 参数，请粘贴完整链接或授权码");
+
+	const state = params.get("state")?.trim() || undefined;
+	if (expectedState && state && state !== expectedState) {
+		throw new OAuthError("invalid_state", "回调链接的 state 与本次授权不匹配，请重新发起登录");
+	}
+	return { code, state };
+}
+
+/** 读取本地保存的 OAuth 令牌；缺失或损坏时返回 undefined。 */
+export function readOAuthToken(path: string = DEFAULT_TOKEN_PATH): OAuthToken | undefined {
+	return readTokenFile(path);
+}
+
 /** 授权链接；公共客户端只带 client_id 与 PKCE。 */
 export function buildAuthorizeUrl(config: CloudflareOAuthConfig, state: string, challenge: string): string {
 	const url = new URL(config.authorizeUrl);

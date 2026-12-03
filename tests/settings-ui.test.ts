@@ -128,7 +128,7 @@ test("面板三步新建：供应商、接入模式、凭据，写入保留 JSON
 	assert.match(fake.notices.at(-1)?.message ?? "", /TAVILY_API_KEY/);
 });
 
-test("面板新建 tencent 实例时给出 SecretId:SecretKey 占位符", async (t) => {
+test("面板新建和编辑 tencent 实例时在标题给出 SecretId:SecretKey 与临时 token 说明", async (t) => {
 	const dir = mkdtempSync(join(tmpdir(), "pi-search-settings-"));
 	const configPath = join(dir, "search.json");
 	writeFileSync(configPath, '{ "instances": [] }\n', "utf8");
@@ -141,21 +141,38 @@ test("面板新建 tencent 实例时给出 SecretId:SecretKey 占位符", async 
 		{ kind: "select", value: "sdk" },
 		{ kind: "input", value: "tc" },
 		{ kind: "input", value: "${TENCENTCLOUD_SECRET_ID}:${TENCENTCLOUD_SECRET_KEY}" },
+		{ kind: "input", value: "" },
 		{ kind: "select", value: undefined },
 	]);
 	await openSearchPanel(fake.ctx, { source: runtime });
 
 	assert.equal(fake.remaining(), 0);
-	assert.ok(
-		fake.prompts.some((prompt) => prompt.endsWith("${TENCENTCLOUD_SECRET_ID}:${TENCENTCLOUD_SECRET_KEY}")),
-		`未提供 tencent 占位符：${fake.prompts.join(" | ")}`,
-	);
+	const keyCall = fake.calls.find((call) => call.includes("腾讯云密钥"));
+	assert.ok(keyCall, `新建 tencent 缺少专属密钥说明标题：${fake.calls.join(" | ")}`);
+	assert.match(keyCall, /SecretId:SecretKey/);
+	assert.match(keyCall, /\$\{TENCENTCLOUD_SECRET_ID\}:\$\{TENCENTCLOUD_SECRET_KEY\}/);
+	const tokenCall = fake.calls.find((call) => call.includes("X-TC-Token"));
+	assert.ok(tokenCall, `新建 tencent 缺少临时 token 步骤：${fake.calls.join(" | ")}`);
 
 	const created = runtime.snapshot().config.instances.find((instance) => instance.id === "tc");
 	assert.ok(created);
 	assert.equal(created.baseUrl, "https://wsa.tencentcloudapi.com");
 	assert.equal(created.status, "unconfigured");
 	assert.match(fake.notices.at(-1)?.message ?? "", /TENCENTCLOUD_SECRET_ID/);
+
+	// 编辑 tencent 实例时能看到专属密钥提示和临时 token 菜单项。
+	const h: Harness = { dir, configPath, runtime };
+	const editFake = fakeContext([
+		{ kind: "select", value: labelOf(h, "tc") },
+		{ kind: "select", value: PANEL_CHOICES.edit },
+		{ kind: "select", value: PANEL_CHOICES.token },
+		{ kind: "input", value: "${TENCENTCLOUD_SESSION_TOKEN}" },
+		{ kind: "select", value: undefined },
+	]);
+	await openSearchPanel(editFake.ctx, { source: runtime });
+	assert.equal(editFake.remaining(), 0);
+	assert.ok(editFake.menus.some((items) => items.includes(PANEL_CHOICES.token)));
+	assert.match(readFileSync(configPath, "utf8"), /"token": "\$\{TENCENTCLOUD_SESSION_TOKEN\}"/);
 });
 
 test("面板编辑凭据后列表打码，提示里不出现真实值", async (t) => {
@@ -461,4 +478,142 @@ test("请求失败后列表显示冷却与上次错误", async (t) => {
 	assert.match(label, /上次错误 rateLimit 429/);
 	assert.match(label, /sk-c\*\*\*/);
 	assert.doesNotMatch(label, /0001/);
+});
+
+test("面板新建 cloudflare 实例走 OAuth 登录页、自动回填 accountId 并支持管理页登出", async (t) => {
+	const oauthServer = await startMockServer((request, response) => {
+		if (request.url.pathname.startsWith("/oauth2/token")) {
+			sendJson(response, 200, {
+				access_token: "cf-access-live",
+				refresh_token: "cf-refresh-live",
+				token_type: "bearer",
+				expires_in: 3600,
+				scope: "browser-rendering.write account-settings.read offline_access",
+			});
+			return;
+		}
+		if (request.url.pathname.startsWith("/accounts")) {
+			sendJson(response, 200, { success: true, result: [{ id: "acct-cf-01" }] });
+			return;
+		}
+		if (request.url.pathname.startsWith("/oauth2/revoke")) {
+			sendJson(response, 200, { revoked: true });
+			return;
+		}
+		sendJson(response, 404, { error: "not_found" });
+	});
+	t.after(() => oauthServer.close());
+
+	const dir = mkdtempSync(join(tmpdir(), "pi-search-cf-ui-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const configPath = join(dir, "search.json");
+	writeFileSync(
+		configPath,
+		`${JSON.stringify(
+			{
+				instances: [],
+				cloudflareOAuth: {
+					clientId: "cf-test-client",
+					redirectUri: "https://browser-run.alxy.app/callback",
+					authorizeUrl: `${oauthServer.base}/oauth2/auth`,
+					tokenUrl: `${oauthServer.base}/oauth2/token`,
+					scopes: "browser-rendering.write account-settings.read offline_access",
+				},
+			},
+			null,
+			2,
+		)}\n`,
+		"utf8",
+	);
+	const runtime = new SearchRuntime({
+		configPath,
+		env: {},
+		oauthAccountsUrl: `${oauthServer.base}/accounts`,
+		oauthRevokeUrl: `${oauthServer.base}/oauth2/revoke`,
+	});
+
+	// 1. 新建 cloudflare 实例并选择 OAuth 登录，粘贴完整回调链接完成授权。
+	const createFake = fakeContext([
+		{ kind: "select", value: PANEL_CHOICES.create },
+		{ kind: "select", value: "cloudflare" },
+		{ kind: "select", value: "sdk" },
+		{ kind: "input", value: "cf-main" },
+		{ kind: "select", value: PANEL_CHOICES.cfAuthOAuth },
+		{ kind: "input", value: "https://browser-run.alxy.app/callback?code=auth-code-99" },
+		{ kind: "select", value: undefined },
+	]);
+	await openSearchPanel(createFake.ctx, { source: runtime });
+
+	assert.equal(createFake.remaining(), 0);
+	assert.ok(createFake.menus.some((items) => items.includes(PANEL_CHOICES.cfAuthOAuth)));
+	assert.ok(
+		createFake.calls.some((call) => call.includes(`${oauthServer.base}/oauth2/auth`) && call.includes("code_challenge=")),
+		`登录提示缺少授权链接：${createFake.calls.join(" | ")}`,
+	);
+	assert.match(createFake.notices.at(-1)?.message ?? "", /Cloudflare OAuth 登录成功/);
+	assert.match(createFake.notices.at(-1)?.message ?? "", /acct-cf-01/);
+	assert.doesNotMatch(createFake.notices.map((n) => n.message).join("\n"), /cf-access-live|cf-refresh-live/);
+
+	const afterLogin = runtime.snapshot().config.instances.find((item) => item.id === "cf-main");
+	assert.equal(afterLogin?.status, "ready");
+	assert.equal(afterLogin?.accountId, "acct-cf-01");
+	assert.match(readFileSync(configPath, "utf8"), /"accountId": "acct-cf-01"/);
+
+	// 2. 已登录时列表带 OAuth 标记，管理页提供重新登录与退出登录。
+	const h: Harness = { dir, configPath, runtime };
+	const cfRow = labelOf(h, "cf-main");
+	assert.match(cfRow, /已配置/);
+	assert.match(cfRow, /OAuth 已登录/);
+
+	const logoutFake = fakeContext([
+		{ kind: "select", value: cfRow },
+		{ kind: "select", value: PANEL_CHOICES.cfOAuthLogout },
+		{ kind: "select", value: undefined },
+	]);
+	await openSearchPanel(logoutFake.ctx, { source: runtime });
+	assert.equal(logoutFake.remaining(), 0);
+	assert.ok(logoutFake.menus.some((items) => items.includes(PANEL_CHOICES.cfOAuthRelogin)));
+	assert.ok(logoutFake.menus.some((items) => items.includes(PANEL_CHOICES.cfOAuthLogout)));
+	assert.match(logoutFake.notices.at(-1)?.message ?? "", /已退出 Cloudflare OAuth/);
+	assert.equal(runtime.oauthToken(), undefined);
+	assert.equal(runtime.snapshot().config.instances.find((item) => item.id === "cf-main")?.status, "unconfigured");
+
+	// 3. /search login cloudflare 命令也能直接走登录流程（使用 TUI CloudflareLoginDialog 路径）。
+	let customOpened = false;
+	let renderedLines: string[] = [];
+	const cmdNotices: { message: string; type?: string }[] = [];
+	const fakeTheme = {
+		fg: (_color: string, text: string) => text,
+		bold: (text: string) => text,
+	};
+	const fakeKeybindings = { matches: () => false };
+	const cmdCtx = {
+		mode: "tui",
+		hasUI: true,
+		ui: {
+			notify: (message: string, type?: string) => cmdNotices.push({ message, type }),
+			custom: async (factory: (tui: unknown, theme: unknown, kb: unknown, done: (v: unknown) => void) => unknown) => {
+				customOpened = true;
+				return new Promise((resolve) => {
+					const fakeTui = { requestRender() {} };
+					const dialog = factory(fakeTui, fakeTheme, fakeKeybindings, (result) => resolve(result)) as {
+						render(width: number): string[];
+						input?: { setValue(v: string): void; onSubmit?: () => void };
+					};
+					renderedLines = dialog.render(100);
+					assert.ok(dialog && dialog.input, "应渲染 Cloudflare 登录组件并包含输入框");
+					dialog.input.setValue("cmd-code-100");
+					dialog.input.onSubmit?.();
+				});
+			},
+		},
+	} as unknown as ExtensionCommandContext;
+
+	const cmd = createSearchCommand(runtime);
+	await cmd.handler("login cloudflare", cmdCtx);
+	assert.equal(customOpened, true);
+	assert.match(renderedLines.join("\n"), /Cloudflare OAuth 登录/);
+	assert.match(renderedLines.join("\n"), /oauth2\/auth/);
+	assert.match(cmdNotices.at(-1)?.message ?? "", /Cloudflare OAuth 登录成功/);
+	assert.equal(runtime.oauthToken()?.account_id, "acct-cf-01");
 });

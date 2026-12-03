@@ -84,6 +84,12 @@ export interface ConfigFile {
 	[key: string]: unknown;
 }
 
+/** 解析配置时的运行时上下文，保持 resolveConfig 纯函数且便于测试隔离。 */
+export interface ResolveConfigOptions {
+	/** Cloudflare OAuth 令牌摘要；存在时允许免静态 key 的 cloudflare sdk 实例就绪。 */
+	cloudflareOAuthToken?: { accountId?: string };
+}
+
 export interface LoadedConfig {
 	file: ConfigFile;
 	instances: ResolvedInstance[];
@@ -227,7 +233,12 @@ function missingVariables(keys: string[], env: NodeJS.ProcessEnv): string[] {
 	return [...names];
 }
 
-function resolveInstance(value: unknown, index: number, env: NodeJS.ProcessEnv): ResolvedInstance {
+function resolveInstance(
+	value: unknown,
+	index: number,
+	env: NodeJS.ProcessEnv,
+	options?: ResolveConfigOptions,
+): ResolvedInstance {
 	const label = `instances[${index}]`;
 	const raw = record(value, label);
 	const id = requiredString(raw.id, `${label}.id`);
@@ -244,13 +255,21 @@ function resolveInstance(value: unknown, index: number, env: NodeJS.ProcessEnv):
 	const warnings: string[] = [];
 	const keys = keyList(raw.keys, label, warnings, mode);
 	const resolvedKeys = keys.filter((key) => resolveSecret(key, env) !== undefined);
+	const cloudflareOAuthEligible =
+		preset.id === "cloudflare" && mode === "sdk" && auth.type === "bearer" && keys.length === 0;
 	let status: InstanceStatus = "ready";
 	if (auth.type === "none" && keys.length === 0) {
+		status = "ready";
+	} else if (cloudflareOAuthEligible && options?.cloudflareOAuthToken) {
 		status = "ready";
 	} else if (resolvedKeys.length === 0) {
 		status = "unconfigured";
 		const missing = missingVariables(keys, env);
-		warnings.push(missing.length ? `凭证变量未设置：${missing.join(", ")}` : "没有可用凭证");
+		if (cloudflareOAuthEligible) {
+			warnings.push("未配置 API Token，也未登录 Cloudflare OAuth（在 /search 登录）");
+		} else {
+			warnings.push(missing.length ? `凭证变量未设置：${missing.join(", ")}` : "没有可用凭证");
+		}
 	} else if (auth.type === "tencent" && resolvedKeys.some((key) => parseTencentCredential(key) === undefined)) {
 		status = "unconfigured";
 		warnings.push("keys 需要 SecretId:SecretKey 格式");
@@ -283,6 +302,9 @@ function resolveInstance(value: unknown, index: number, env: NodeJS.ProcessEnv):
 		} else {
 			accountId = resolved;
 		}
+	}
+	if (!accountId && cloudflareOAuthEligible && options?.cloudflareOAuthToken?.accountId) {
+		accountId = options.cloudflareOAuthToken.accountId;
 	}
 	if (preset.requiresAccountId && !accountId) warnings.push("accountId 待回填，OAuth 登录后自动写入");
 
@@ -404,12 +426,16 @@ function resolveCloudflareOAuth(value: unknown): CloudflareOAuthConfig {
 }
 
 /** 校验并解析配置，纯函数，便于测试与面板复用。 */
-export function resolveConfig(file: ConfigFile, env: NodeJS.ProcessEnv = process.env): LoadedConfig {
+export function resolveConfig(
+	file: ConfigFile,
+	env: NodeJS.ProcessEnv = process.env,
+	options?: ResolveConfigOptions,
+): LoadedConfig {
 	if (!isRecord(file)) invalid("配置必须是对象");
 	const rawInstances = file.instances ?? [];
 	if (!Array.isArray(rawInstances)) invalid("instances 必须是数组");
 
-	const instances = Array.from(rawInstances, (value, index) => resolveInstance(value, index, env));
+	const instances = Array.from(rawInstances, (value, index) => resolveInstance(value, index, env, options));
 	const ids = new Set<string>();
 	for (const instance of instances) {
 		if (ids.has(instance.id)) invalid(`实例 id 重复：${instance.id}`);
@@ -453,24 +479,28 @@ export class ConfigStore {
 		this.path = path;
 	}
 
-	load(env: NodeJS.ProcessEnv = process.env): LoadedConfig {
+	load(env: NodeJS.ProcessEnv = process.env, options?: ResolveConfigOptions): LoadedConfig {
 		const { text } = this.read();
-		return resolveConfig(parseConfigText(text, this.path), env);
+		return resolveConfig(parseConfigText(text, this.path), env, options);
 	}
 
 	/** 读入、修改、校验后原子写回；任一步失败都不改动原文件。 */
-	update(mutate: (file: ConfigFile) => void, env: NodeJS.ProcessEnv = process.env): LoadedConfig {
+	update(
+		mutate: (file: ConfigFile) => void,
+		env: NodeJS.ProcessEnv = process.env,
+		options?: ResolveConfigOptions,
+	): LoadedConfig {
 		const { raw, text, exists } = this.read();
 		const file = parseConfigText(text, this.path);
 		mutate(file);
-		const loaded = resolveConfig(file, env);
+		const loaded = resolveConfig(file, env, options);
 		this.write(file, raw, exists);
 		return loaded;
 	}
 
-	save(file: ConfigFile, env: NodeJS.ProcessEnv = process.env): void {
+	save(file: ConfigFile, env: NodeJS.ProcessEnv = process.env, options?: ResolveConfigOptions): void {
 		const { raw, exists } = this.read();
-		resolveConfig(file, env);
+		resolveConfig(file, env, options);
 		this.write(file, raw, exists);
 	}
 

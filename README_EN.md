@@ -158,9 +158,11 @@ Both tools return `content` (model-facing text), `details` (TUI summary), and `s
 ## Commands
 
 ```text
-/search               Open the interactive settings panel
-/search status        Show instance status and search/fetch chains
-/search test [id]     Run a live connectivity test request
+/search                     Open the interactive settings panel
+/search status              Show instance status and search/fetch chains
+/search test [id]           Run a live connectivity test request
+/search login cloudflare    Open the Cloudflare OAuth login dialog
+/search logout cloudflare   Revoke and remove the local Cloudflare OAuth token
 ```
 
 ## Files

@@ -126,6 +126,8 @@ export interface HttpClientOptions {
 	userAgent?: string;
 	fetch?: typeof globalThis.fetch;
 	clock?: () => number;
+	/** Cloudflare OAuth 令牌来源；仅在 cloudflare sdk 实例未配置静态 keys 时使用。 */
+	cloudflareOAuth?: { accessToken(): Promise<string> };
 }
 
 /** 排队中的请求被取消时抛这个错误，避免把取消当成网络失败。 */
@@ -304,6 +306,7 @@ export class HttpClient {
 	private readonly globalUserAgent?: string;
 	private readonly fetchImpl: typeof globalThis.fetch;
 	private readonly clock: () => number;
+	private readonly cloudflareOAuth?: { accessToken(): Promise<string> };
 	private readonly pools = new Map<string, { signature: string; pool: KeyPool }>();
 	private readonly semaphores = new Map<string, Semaphore>();
 	private readonly instances: Map<string, ResolvedInstance>;
@@ -314,6 +317,7 @@ export class HttpClient {
 		this.globalUserAgent = options.userAgent ?? config.userAgent;
 		this.fetchImpl = options.fetch ?? globalThis.fetch;
 		this.clock = options.clock ?? Date.now;
+		this.cloudflareOAuth = options.cloudflareOAuth;
 		this.instances = new Map(config.instances.map((instance) => [instance.id, instance]));
 	}
 
@@ -402,6 +406,25 @@ export class HttpClient {
 	async request(spec: RequestSpec, options: RequestOptions = {}): Promise<ProviderResponse> {
 		const instance = spec.instance;
 		const keys = this.resolveKeys(instance);
+		if (
+			instance.preset.id === "cloudflare"
+			&& instance.mode === "sdk"
+			&& instance.auth.type === "bearer"
+			&& keys.length === 0
+			&& this.cloudflareOAuth
+		) {
+			let token: string;
+			try {
+				token = await this.cloudflareOAuth.accessToken();
+			} catch (error) {
+				throw new ProviderError({
+					instance: instance.id,
+					code: "auth",
+					message: errorMessage(error),
+				});
+			}
+			return this.attempt(spec, token, options);
+		}
 		const pool = this.poolFor(instance, keys);
 		const attempted = new Set<string>();
 		const retrySameInstance = instance.mode === "pool" ? 0 : this.config.failover.retrySameInstance;

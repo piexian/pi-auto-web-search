@@ -13,6 +13,7 @@ import {
 	buildAuthorizeUrl,
 	codeChallenge,
 	createCodeVerifier,
+	parseAuthorizationCode,
 } from "../src/cloudflare-oauth.ts";
 import type { CloudflareOAuthConfig } from "../src/config.ts";
 import { sendJson, startMockServer, type MockServer, type RecordedRequest } from "./mock-server.ts";
@@ -511,4 +512,30 @@ test("buildAuthorizeUrl 使用传入配置，不夹带 client_secret", () => {
 	assert.equal(url.searchParams.get("client_id"), "custom-client");
 	assert.equal(url.searchParams.get("scope"), "browser-rendering.write");
 	assert.equal(url.searchParams.has("client_secret"), false);
+});
+
+test("parseAuthorizationCode 兼容纯 code、回调 URL 与查询串，并校验 state 与错误参数", () => {
+	assert.deepEqual(parseAuthorizationCode("  code-123  ", "st-1"), { code: "code-123" });
+	assert.deepEqual(
+		parseAuthorizationCode("https://browser-run.alxy.app/callback?code=cb-456&state=st-1", "st-1"),
+		{ code: "cb-456", state: "st-1" },
+	);
+	assert.deepEqual(parseAuthorizationCode("?code=q-789&state=st-1", "st-1"), { code: "q-789", state: "st-1" });
+
+	assert.throws(
+		() => parseAuthorizationCode("   ", "st-1"),
+		(error: unknown) => error instanceof OAuthError && error.code === "invalid_code",
+	);
+	assert.throws(
+		() => parseAuthorizationCode("https://browser-run.alxy.app/callback?code=cb-456&state=wrong", "st-1"),
+		(error: unknown) => error instanceof OAuthError && error.code === "invalid_state",
+	);
+	assert.throws(
+		() =>
+			parseAuthorizationCode(
+				"https://browser-run.alxy.app/callback?error=access_denied&error_description=denied",
+				"st-1",
+			),
+		(error: unknown) => error instanceof OAuthError && error.code === "access_denied" && /denied/.test(error.message),
+	);
 });

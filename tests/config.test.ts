@@ -370,3 +370,22 @@ test("配置文件不存在时返回默认配置", () => {
 	assert.equal(loaded.limits.maxResults, 20);
 	assert.equal(loaded.failover.maxAttempts, 1);
 });
+
+test("cloudflare sdk 实例在无静态 key 时按 OAuth 令牌判定就绪并回退 accountId", () => {
+	const withoutOAuth = resolveConfig(
+		{ instances: [{ id: "cf", preset: "cloudflare", mode: "sdk", keys: [] }] },
+		{},
+	);
+	assert.equal(withoutOAuth.instances[0]?.status, "unconfigured");
+	assert.equal(withoutOAuth.fetchChain.includes("cf"), false);
+	assert.match(withoutOAuth.instances[0]?.warnings.join(" ") ?? "", /Cloudflare OAuth/);
+
+	const withOAuth = resolveConfig(
+		{ instances: [{ id: "cf", preset: "cloudflare", mode: "sdk", keys: [] }] },
+		{},
+		{ cloudflareOAuthToken: { accountId: "acct-oauth-9" } },
+	);
+	assert.equal(withOAuth.instances[0]?.status, "ready");
+	assert.equal(withOAuth.instances[0]?.accountId, "acct-oauth-9");
+	assert.deepEqual(withOAuth.fetchChain, ["cf"]);
+});

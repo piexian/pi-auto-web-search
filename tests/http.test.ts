@@ -783,3 +783,30 @@ test("execute 直接传入停用或未配置的实例 id 时不发请求", async
 	assert.equal(response.instance, "ready");
 	assert.equal(server.requests.length, 1);
 });
+
+test("cloudflare sdk 实例未填静态 key 时从 cloudflareOAuth 取 Bearer 令牌", async (t) => {
+	const server = await startServer((_request, response) => sendJson(response, 200, { success: true, result: "ok" }));
+	t.after(() => server.close());
+
+	const loaded = resolveConfig(
+		{ instances: [{ id: "cf", preset: "cloudflare", mode: "sdk", baseUrl: server.base, keys: [] }] },
+		{},
+		{ cloudflareOAuthToken: { accountId: "acct-77" } },
+	);
+	const client = new HttpClient(loaded, {
+		env: {},
+		cloudflareOAuth: { accessToken: async () => "cf-oauth-access-token" },
+	});
+
+	const response = await client.execute(["cf"], (target) => ({
+		instance: target,
+		path: "markdown",
+		method: "POST",
+		body: { url: "https://example.com" },
+	}));
+
+	assert.equal(response.status, 200);
+	assert.equal(server.requests.length, 1);
+	assert.equal(server.requests[0]?.headers.authorization, "Bearer cf-oauth-access-token");
+	assert.equal(server.requests[0]?.url.pathname, "/v4/accounts/acct-77/browser-rendering/markdown");
+});

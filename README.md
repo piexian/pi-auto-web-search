@@ -158,9 +158,11 @@ pi -e .
 ## 命令
 
 ```text
-/search               打开交互式设置面板
-/search status        查看实例状态以及搜索、抓取顺序
-/search test [实例]   发起一次连通性测试请求
+/search                     打开交互式设置面板
+/search status              查看实例状态以及搜索、抓取顺序
+/search test [实例]         发起一次连通性测试请求
+/search login cloudflare    打开 Cloudflare OAuth 授权登录页面
+/search logout cloudflare   撤销并清除本地 Cloudflare OAuth 令牌
 ```
 
 ## 相关文件
