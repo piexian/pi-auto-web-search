@@ -76,10 +76,29 @@ export interface ExtractOutput {
 	content: string;
 }
 
-/** 供应商支持的能力；没有抓取接口的供应商会在抓取链上被跳过。 */
+/** 与供应商无关的站点地图参数；url 与 limit 已由 search-service 规范化。 */
+export interface MapParams {
+	url: string;
+	limit: number;
+	instructions?: string;
+}
+
+export interface MapLink {
+	url: string;
+	title?: string;
+	description?: string;
+}
+
+export interface MapOutput {
+	links: MapLink[];
+	notes?: string[];
+}
+
+/** 供应商支持的能力；没有抓取或站点地图接口的供应商会在对应链上被跳过。 */
 export interface AdapterCapabilities {
 	search: boolean;
 	fetch: boolean;
+	map: boolean;
 }
 
 /** 一家供应商的请求构造、业务校验与响应映射。 */
@@ -97,4 +116,7 @@ export interface SearchAdapter {
 	mapExtract(response: ProviderResponse, params: ExtractParams): ExtractOutput;
 	/** 该供应商无法兑现的抓取格式；search-service 据此跳过实例。 */
 	unsupportedExtract?(params: ExtractParams): string[];
+	buildMap(instance: ResolvedInstance, params: MapParams): RequestSpec;
+	checkMap?(response: ProviderResponse, params: MapParams): void;
+	mapSite(response: ProviderResponse, params: MapParams): MapOutput;
 }

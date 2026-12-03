@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ExtensionAPI, ExtensionCommandContext, ExtensionToolContext, Theme } from "@earendil-works/pi-coding-agent";
 import extension from "../extensions/web-search.ts";
-import { createFetchTool, createSearchCommand, createSearchTool, SearchRuntime, statusText } from "../src/tools.ts";
+import { createFetchTool, createMapTool, createSearchCommand, createSearchTool, SearchRuntime, statusText } from "../src/tools.ts";
 import { sendJson, startMockServer } from "./mock-server.ts";
 
 const ENV: NodeJS.ProcessEnv = {};
@@ -72,7 +72,7 @@ async function waitFor(check: () => boolean, timeoutMs = 1_000): Promise<boolean
 	return check();
 }
 
-test("扩展注册两个工具与 /search 命令", () => {
+test("扩展注册三个工具与 /search 命令", () => {
 	const tools: string[] = [];
 	const commands: string[] = [];
 	const fake = {
@@ -82,7 +82,7 @@ test("扩展注册两个工具与 /search 命令", () => {
 
 	extension(fake);
 
-	assert.deepEqual(tools, ["web-search", "web-fetch"]);
+	assert.deepEqual(tools, ["web-search", "web-fetch", "web-map"]);
 	assert.deepEqual(commands, ["search"]);
 });
 
@@ -90,16 +90,24 @@ test("工具参数按计划暴露必填项与 limit 范围", () => {
 	const runtime = new SearchRuntime({ configPath: join(tmpdir(), "unused-search.json"), env: ENV });
 	const search = createSearchTool(runtime);
 	const fetch = createFetchTool(runtime);
+	const map = createMapTool(runtime);
 	const searchSchema = search.parameters as {
 		required: string[];
 		properties: Record<string, { type?: string; minimum?: number; maximum?: number; enum?: readonly string[] }>;
 	};
 	const fetchSchema = fetch.parameters as { required: string[]; properties: Record<string, unknown> };
+	const mapSchema = map.parameters as {
+		required: string[];
+		properties: Record<string, { type?: string; minimum?: number; maximum?: number }>;
+	};
 
 	assert.deepEqual(searchSchema.required, ["query"]);
 	assert.deepEqual(fetchSchema.required, ["url"]);
+	assert.deepEqual(mapSchema.required, ["url"]);
 	assert.equal(searchSchema.properties.limit?.minimum, 1);
 	assert.equal(searchSchema.properties.limit?.maximum, 20);
+	assert.equal(mapSchema.properties.limit?.minimum, 1);
+	assert.equal(mapSchema.properties.limit?.maximum, 100);
 	assert.equal("xSearch" in searchSchema.properties, false);
 	assert.deepEqual(searchSchema.properties.sourceMode?.enum, ["public", "authoritative", "mixed"]);
 	assert.deepEqual(searchSchema.properties.topic?.enum, ["general", "news"]);
@@ -108,12 +116,17 @@ test("工具参数按计划暴露必填项与 limit 范围", () => {
 	for (const name of ["maxAgeHours", "max_age_hours", "maxAge", "live", "livecrawl"]) {
 		assert.equal(name in searchSchema.properties, false, `web-search 不应暴露 ${name}`);
 	}
+	for (const name of ["max_depth", "max_breadth", "timeout", "sitemap", "extract_depth"]) {
+		assert.equal(name in mapSchema.properties, false, `web-map 不应暴露 ${name}`);
+	}
 	assert.ok(search.outputSchema, "web-search 应声明 outputSchema");
 	assert.ok(fetch.outputSchema, "web-fetch 应声明 outputSchema");
+	assert.ok(map.outputSchema, "web-map 应声明 outputSchema");
 	// outputSchema 同时覆盖成功结构与失败尝试链，避免 codemode 调用方拿到的错误结构与声明脱节。
 	for (const [label, schema] of [
 		["web-search", search.outputSchema],
 		["web-fetch", fetch.outputSchema],
+		["web-map", map.outputSchema],
 	] as const) {
 		const variants = (schema as { anyOf?: { properties?: Record<string, unknown> }[] }).anyOf;
 		assert.equal(variants?.length, 2, `${label} outputSchema 应包含成功与失败两个分支`);
@@ -559,6 +572,48 @@ test("firecrawl 抓取 html 与带 schema 的 json", async (t) => {
 	const structured = json.structuredContent as { format: string; content: string };
 	assert.equal(structured.format, "json");
 	assert.equal(structured.content, JSON.stringify(extracted));
+});
+
+test("web-map 用 firecrawl 返回链接列表", async (t) => {
+	const server = await startMockServer((_request, response) =>
+		sendJson(response, 200, {
+			success: true,
+			links: [
+				{ url: "https://example.com/", title: "Home" },
+				{ url: "https://example.com/about", title: "About" },
+			],
+		}),
+	);
+	t.after(() => server.close());
+	const { dir, runtime } = harness([firecrawlInstance("firecrawl", server.base)], { fetchChain: ["firecrawl"] });
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+	const tool = createMapTool(runtime);
+	const result = await tool.execute(
+		"call-1",
+		{ url: "https://example.com/" },
+		undefined,
+		undefined,
+		TOOL_CONTEXT,
+	);
+
+	assert.equal(result.isError, undefined);
+	assert.equal(result.details.instance, "firecrawl");
+	assert.equal(result.details.providerUsed, "firecrawl");
+	assert.equal(result.details.count, 2);
+	assert.match(textOf(result.content), /实例 firecrawl（firecrawl）/);
+	assert.match(textOf(result.content), /Home/);
+	assert.match(textOf(result.content), /https:\/\/example\.com\/about/);
+	const structured = result.structuredContent as {
+		links: { url: string; title?: string }[];
+		providerUsed: string;
+	};
+	assert.equal(structured.providerUsed, "firecrawl");
+	assert.deepEqual(structured.links, [
+		{ url: "https://example.com/", title: "Home" },
+		{ url: "https://example.com/about", title: "About" },
+	]);
+	assert.equal(server.requests[0]?.path, "/v2/map");
 });
 
 test("配置未变时复用服务，改动后重建", async (t) => {

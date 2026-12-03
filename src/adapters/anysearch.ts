@@ -1,7 +1,7 @@
 import type { ResolvedInstance } from "../config.ts";
 import type { ProviderResponse, RequestSpec } from "../http.ts";
 import type { ExtractOutput, ExtractParams, SearchAdapter, SearchHit, SearchOutput, SearchParams } from "./types.ts";
-import { asArray, asRecord, asString, businessFailure, countryGapNote, markdownOnlyExtract, qualityGapNote, rejectUnsupported, sourceModeGapNote, topicGapNote } from "./util.ts";
+import { asArray, asRecord, asString, businessFailure, countryGapNote, markdownOnlyExtract, qualityGapNote, rejectNoMap, rejectUnsupported, sourceModeGapNote, topicGapNote } from "./util.ts";
 
 const MAX_RESULTS = 10;
 
@@ -41,7 +41,7 @@ function hitOf(value: unknown, params: SearchParams): SearchHit | undefined {
 /** AnySearch：默认匿名，按信封里的 code 判成败，正文随搜索结果一起返回。 */
 export const anysearchAdapter: SearchAdapter = {
 	preset: "anysearch",
-	capabilities: { search: true, fetch: true },
+	capabilities: { search: true, fetch: true, map: false },
 
 	unsupported: unsupportedParams,
 
@@ -96,4 +96,12 @@ export const anysearchAdapter: SearchAdapter = {
 	},
 
 	unsupportedExtract: markdownOnlyExtract,
+
+	buildMap(instance) {
+		rejectNoMap(instance.id, "anysearch");
+	},
+
+	mapSite() {
+		rejectNoMap("anysearch", "anysearch");
+	},
 };

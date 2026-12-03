@@ -2,7 +2,7 @@
 
 [English](./README_EN.md) | 中文
 
-面向 pi 编码代理的多供应商联网搜索与网页正文抓取扩展，注册 `web-search`、`web-fetch` 工具与 `/search` 配置命令。
+面向 pi 编码代理的多供应商联网搜索、网页抓取与站点地图扩展，注册 `web-search`、`web-fetch`、`web-map` 工具与 `/search` 配置命令。
 
 支持把多家搜索与抓取服务接成统一入口：请求失败时自动切换到下一个实例，单个实例支持多 Key 轮换与冷却，既可以直连官方 API，也可以接入自建中转或代理。
 
@@ -10,7 +10,7 @@
 
 | 能力 | 说明 |
 | --- | --- |
-| 统一搜索与抓取 | 提供 `web-search`（联网搜索）和 `web-fetch`（单页正文提取，支持 Markdown、纯文本、html、json 与 links） |
+| 统一搜索、抓取与站点地图 | 提供 `web-search`（联网搜索）、`web-fetch`（单页正文提取，支持 Markdown、纯文本、html、json 与 links）和 `web-map`（遍历站点发现 URL） |
 | 多实例自动故障切换 | 按默认优先级或自定义顺序依次尝试，遇到限流、额度不足、超时或服务异常自动切到下一个实例 |
 | 多 Key 轮换与冷却 | 单实例可配置多个 API Key，失败自动冷却并切换，支持按密钥调用次数硬限额与并发控制 |
 | 多种接入方式 | 支持直连官方（`sdk`）、上游密钥池网关（`pool`）和自定义代理转发（`proxy`） |
@@ -20,16 +20,16 @@
 
 ## 支持的供应商
 
-| 供应商 | `preset` 值 | `web-search` | `web-fetch` | 说明 |
-| --- | --- | --- | --- | --- |
-| Exa | `exa` | 支持 | 支持 | 支持搜索质量档位、新闻分类、地区偏好与实时正文提取 |
-| Firecrawl | `firecrawl` | 支持 | 支持 | 支持网页与新闻搜索、地区偏好与实时单页抓取 |
-| AnySearch | `anysearch` | 支持 | 支持 | 可免 Key 匿名调用，适合快速上手或兜底 |
-| 腾讯云元宝搜索 | `tencent` | 支持 | 不支持 | SearchPro 服务 API KEY（Bearer）模式，默认单密钥每自然月限额 2000 次，支持信源范围（`sourceMode`）与 10/20 条档位 |
-| Tavily | `tavily` | 支持 | 支持 | 支持搜索深度、新闻主题与实时正文提取 |
-| Cloudflare | `cloudflare` | 支持 | 支持 | Web Search 与 Browser Rendering，支持 API Token 或 OAuth 登录 |
-| DeepSeek | `deepseek` | 支持 | 支持 | 支持官方 Search 与 Fetch 接口 |
-| xAI | `xai` | 支持 | 不支持 | 基于 Responses API `web_search`，实例配置 `xSearch: true` 时固定附加 `x_search` |
+| 供应商 | `preset` 值 | `web-search` | `web-fetch` | `web-map` | 说明 |
+| --- | --- | --- | --- | --- | --- |
+| Exa | `exa` | 支持 | 支持 | 不支持 | 支持搜索质量档位、新闻分类、地区偏好与实时正文提取 |
+| Firecrawl | `firecrawl` | 支持 | 支持 | 支持 | 支持网页与新闻搜索、地区偏好、实时单页抓取与站点地图 |
+| AnySearch | `anysearch` | 支持 | 支持 | 不支持 | 可免 Key 匿名调用，适合快速上手或兜底 |
+| 腾讯云元宝搜索 | `tencent` | 支持 | 不支持 | 不支持 | SearchPro 服务 API KEY（Bearer）模式，默认单密钥每自然月限额 2000 次，支持信源范围（`sourceMode`）与 10/20 条档位 |
+| Tavily | `tavily` | 支持 | 支持 | 支持 | 支持搜索深度、新闻主题、实时正文提取与站点地图 |
+| Cloudflare | `cloudflare` | 支持 | 支持 | 不支持 | Web Search 与 Browser Rendering，支持 API Token 或 OAuth 登录 |
+| DeepSeek | `deepseek` | 支持 | 支持 | 不支持 | 支持官方 Search 与 Fetch 接口 |
+| xAI | `xai` | 支持 | 不支持 | 不支持 | 基于 Responses API `web_search`，实例配置 `xSearch: true` 时固定附加 `x_search` |
 
 `web-fetch` 支持输出 `markdown`（默认）、`text`、`html`、`json` 与 `links`；超过 12,000 字符的正文会自动截断并附带提示。
 
@@ -147,9 +147,18 @@ pi -e .
 | `schema` | JSON 抓取结构；单独出现时当作 `json`。仅 Firecrawl、Cloudflare |
 | `instance` | 指定单个实例 ID，跳过默认抓取顺序 |
 
+### `web-map`
+
+| 参数 | 说明 |
+| --- | --- |
+| `url` | 必填，要遍历的 HTTP(S) 地址 |
+| `instructions` | 站点地图指引，仅 Tavily 兑现；Firecrawl 跳过并写 notes |
+| `limit` | 返回条数，范围 1–100，默认 50 |
+| `instance` | 指定单个实例 ID，跳过默认顺序 |
+
 ## 返回格式与失败排查
 
-两个工具都返回 `content`（模型可读文本）、`details`（TUI 摘要）和 `structuredContent`（结构化数据）：
+三个工具都返回 `content`（模型可读文本）、`details`（TUI 摘要）和 `structuredContent`（结构化数据）：
 
 - **成功时**：`structuredContent` 与 `details` 都包含实际响应的 `instance` 与 `providerUsed`，每条搜索结果同样带有这两个字段；`degraded` 标明是否发生过实例切换，`notes` 记录参数降级说明。
 - **失败时**：返回 `isError: true`，文本以“尝试链”按顺序展示每次尝试的实例、供应商与错误分类，`structuredContent` 提供 `error`、`attempts`（`instance`、`provider`、`code`、`status`、`message`）与未尝试的 `unattempted`（`instance`、`provider`）。配置或参数错误不会发出请求，`attempts` 为空；取消请求仅返回“请求已取消”，不计入尝试链。

@@ -1,6 +1,16 @@
 import type { ResolvedInstance } from "../config.ts";
 import { ProviderError, type ProviderResponse, type RequestSpec } from "../http.ts";
-import type { ExtractOutput, ExtractParams, SearchAdapter, SearchHit, SearchOutput, SearchParams } from "./types.ts";
+import type {
+	ExtractOutput,
+	ExtractParams,
+	MapLink,
+	MapOutput,
+	MapParams,
+	SearchAdapter,
+	SearchHit,
+	SearchOutput,
+	SearchParams,
+} from "./types.ts";
 import { asArray, asRecord, asString, businessFailure, qualityGapNote, rejectUnsupported, sourceModeGapNote } from "./util.ts";
 
 const MAX_RESULTS = 100;
@@ -13,8 +23,8 @@ function unsupportedParams(params: SearchParams): string[] {
 	return params.answer ? ["answer"] : [];
 }
 
-/** 上游用 success 判成败，错误在 error 与 code 里；返回 data 对象。 */
-function envelope(response: ProviderResponse): Record<string, unknown> {
+/** 上游用 success 判成败，错误在 error 与 code 里。 */
+function firecrawlBody(response: ProviderResponse): Record<string, unknown> {
 	const body = asRecord(response.data);
 	if (!body) throw businessFailure(response, "firecrawl 响应不是 JSON 对象");
 	if (body.success === false) {
@@ -22,7 +32,25 @@ function envelope(response: ProviderResponse): Record<string, unknown> {
 		const message = asString(body.error) ?? "未知错误";
 		throw businessFailure(response, `firecrawl 返回失败${code ? `（${code}）` : ""}：${message}`);
 	}
-	return asRecord(body.data) ?? {};
+	return body;
+}
+
+/** 搜索与 scrape 把有效载荷放在 data 里；map 没有这层信封。 */
+function envelope(response: ProviderResponse): Record<string, unknown> {
+	return asRecord(firecrawlBody(response).data) ?? {};
+}
+
+function mapLinkOf(value: unknown): MapLink | undefined {
+	const item = asRecord(value);
+	if (!item) return undefined;
+	const url = asString(item.url);
+	if (!url) return undefined;
+	const link: MapLink = { url };
+	const title = asString(item.title);
+	if (title) link.title = title;
+	const description = asString(item.description);
+	if (description) link.description = description;
+	return link;
 }
 
 function hitOf(value: unknown, params: SearchParams): SearchHit | undefined {
@@ -68,7 +96,7 @@ function extractContent(data: Record<string, unknown>, params: ExtractParams): s
 /** Firecrawl：Bearer 鉴权，/v2/search 搜网页，/v2/scrape 按 format 取正文。 */
 export const firecrawlAdapter: SearchAdapter = {
 	preset: "firecrawl",
-	capabilities: { search: true, fetch: true },
+	capabilities: { search: true, fetch: true, map: true },
 
 	unsupported: unsupportedParams,
 
@@ -142,5 +170,33 @@ export const firecrawlAdapter: SearchAdapter = {
 	/** 已兑现 markdown、html、json 与 links，不按格式裁链。 */
 	unsupportedExtract() {
 		return [];
+	},
+
+	buildMap(instance: ResolvedInstance, params: MapParams): RequestSpec {
+		return {
+			instance,
+			path: "map",
+			method: "POST",
+			body: { url: params.url, limit: params.limit },
+			kind: "crawl",
+		};
+	},
+
+	checkMap(response: ProviderResponse): void {
+		const body = firecrawlBody(response);
+		if (!Array.isArray(body.links)) {
+			throw businessFailure(response, "firecrawl 响应缺少 links");
+		}
+	},
+
+	mapSite(response: ProviderResponse, params: MapParams): MapOutput {
+		const body = asRecord(response.data) ?? {};
+		const links = asArray(body.links)
+			.map((item) => mapLinkOf(item))
+			.filter((link): link is MapLink => link !== undefined);
+		const notes = params.instructions
+			? ["firecrawl 没有 instructions，已按默认站点地图请求"]
+			: [];
+		return { links, notes };
 	},
 };

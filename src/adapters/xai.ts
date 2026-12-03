@@ -11,7 +11,7 @@ import type {
 	SourceMode,
 	Topic,
 } from "./types.ts";
-import { asArray, asRecord, asString, businessFailure, rejectUnsupported } from "./util.ts";
+import { asArray, asRecord, asString, businessFailure, rejectNoMap, rejectUnsupported } from "./util.ts";
 
 /** Responses API 必须带模型名；官方示例用 grok-4.7，实例可用 model 覆盖。 */
 export const DEFAULT_XAI_MODEL = "grok-4.7";
@@ -130,7 +130,7 @@ function collect(data: Record<string, unknown>, params: SearchParams): SearchOut
 /** xAI：走 Responses API 的 web_search 工具，返回答案与引用来源。 */
 export const xaiAdapter: SearchAdapter = {
 	preset: "xai",
-	capabilities: { search: true, fetch: false },
+	capabilities: { search: true, fetch: false, map: false },
 
 	unsupported: unsupportedParams,
 
@@ -164,5 +164,13 @@ export const xaiAdapter: SearchAdapter = {
 
 	mapExtract(): ExtractOutput {
 		throw new ProviderError({ instance: "xai", code: "invalidRequest", message: NO_FETCH });
+	},
+
+	buildMap(instance) {
+		rejectNoMap(instance.id, "xai");
+	},
+
+	mapSite() {
+		rejectNoMap("xai", "xai");
 	},
 };

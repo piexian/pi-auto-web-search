@@ -1,7 +1,7 @@
 import type { ResolvedInstance } from "../config.ts";
 import type { ProviderResponse, RequestSpec } from "../http.ts";
 import type { ExtractOutput, ExtractParams, SearchAdapter, SearchHit, SearchOutput, SearchParams } from "./types.ts";
-import { asArray, asRecord, asString, businessFailure, countryGapNote, qualityGapNote, rejectUnsupported, sourceModeGapNote, topicGapNote } from "./util.ts";
+import { asArray, asRecord, asString, businessFailure, countryGapNote, qualityGapNote, rejectNoMap, rejectUnsupported, sourceModeGapNote, topicGapNote } from "./util.ts";
 
 const MAX_RESULTS = 10;
 
@@ -68,7 +68,7 @@ function hitOf(value: unknown): SearchHit | undefined {
 /** Cloudflare：Bearer 鉴权，Web Search 搜网页，Browser Rendering 按 format 取正文。 */
 export const cloudflareAdapter: SearchAdapter = {
 	preset: "cloudflare",
-	capabilities: { search: true, fetch: true },
+	capabilities: { search: true, fetch: true, map: false },
 
 	unsupported: unsupportedParams,
 
@@ -127,5 +127,13 @@ export const cloudflareAdapter: SearchAdapter = {
 	/** 已兑现 markdown、html、json 与 links，不按格式裁链。 */
 	unsupportedExtract() {
 		return [];
+	},
+
+	buildMap(instance) {
+		rejectNoMap(instance.id, "cloudflare");
+	},
+
+	mapSite() {
+		rejectNoMap("cloudflare", "cloudflare");
 	},
 };

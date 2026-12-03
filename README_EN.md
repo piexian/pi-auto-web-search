@@ -2,7 +2,7 @@
 
 [中文](./README.md) | English
 
-A multi-provider web search and page fetch extension for the pi coding agent. It registers `web-search`, `web-fetch`, and the `/search` configuration command.
+A multi-provider web search, page fetch, and site map extension for the pi coding agent. It registers `web-search`, `web-fetch`, `web-map`, and the `/search` configuration command.
 
 Connect multiple search and scraping services behind one interface with automatic instance failover, per-instance API key rotation and cooldowns, and support for direct APIs, upstream key-pool gateways, or custom proxies.
 
@@ -10,7 +10,7 @@ Connect multiple search and scraping services behind one interface with automati
 
 | Capability | Description |
 | --- | --- |
-| Unified search & fetch | Provides `web-search` for web queries and `web-fetch` for single-page Markdown, plain text, html, json, or links extraction |
+| Unified search, fetch & map | Provides `web-search` for web queries, `web-fetch` for single-page Markdown, plain text, html, json, or links extraction, and `web-map` to discover URLs on a site |
 | Automatic failover | Tries configured instances in priority or custom order and switches on rate limits, quota errors, timeouts, or server failures |
 | Key rotation & quotas | Supports multiple API keys per instance with failure cooldowns, per-key call quota hard limits, and concurrency limits |
 | Flexible connection modes | Supports direct vendor APIs (`sdk`), upstream key-pool gateways (`pool`), and custom proxies (`proxy`) |
@@ -20,16 +20,16 @@ Connect multiple search and scraping services behind one interface with automati
 
 ## Supported Providers
 
-| Provider | `preset` | `web-search` | `web-fetch` | Notes |
-| --- | --- | --- | --- | --- |
-| Exa | `exa` | Yes | Yes | Quality tiers, news category, regional bias, and live content extraction |
-| Firecrawl | `firecrawl` | Yes | Yes | Web and news search, regional bias, and live page scraping |
-| AnySearch | `anysearch` | Yes | Yes | Works anonymously with no API key; easy zero-config start or fallback |
-| Tencent Yuanbao | `tencent` | Yes | No | SearchPro Service API KEY (Bearer) mode, default 2,000 calls/month per-key hard quota, `sourceMode`, and 10/20 result tiers |
-| Tavily | `tavily` | Yes | Yes | Search depth, news topic, and live content extraction |
-| Cloudflare | `cloudflare` | Yes | Yes | Web Search and Browser Rendering via API token or OAuth login |
-| DeepSeek | `deepseek` | Yes | Yes | Official Search and Fetch endpoints |
-| xAI | `xai` | Yes | No | Responses API `web_search`; set `xSearch: true` on an instance to also enable `x_search` |
+| Provider | `preset` | `web-search` | `web-fetch` | `web-map` | Notes |
+| --- | --- | --- | --- | --- | --- |
+| Exa | `exa` | Yes | Yes | No | Quality tiers, news category, regional bias, and live content extraction |
+| Firecrawl | `firecrawl` | Yes | Yes | Yes | Web and news search, regional bias, live page scraping, and site mapping |
+| AnySearch | `anysearch` | Yes | Yes | No | Works anonymously with no API key; easy zero-config start or fallback |
+| Tencent Yuanbao | `tencent` | Yes | No | No | SearchPro Service API KEY (Bearer) mode, default 2,000 calls/month per-key hard quota, `sourceMode`, and 10/20 result tiers |
+| Tavily | `tavily` | Yes | Yes | Yes | Search depth, news topic, live content extraction, and site mapping |
+| Cloudflare | `cloudflare` | Yes | Yes | No | Web Search and Browser Rendering via API token or OAuth login |
+| DeepSeek | `deepseek` | Yes | Yes | No | Official Search and Fetch endpoints |
+| xAI | `xai` | Yes | No | No | Responses API `web_search`; set `xSearch: true` on an instance to also enable `x_search` |
 
 `web-fetch` supports `markdown` (default), `text`, `html`, `json`, and `links`. Responses longer than 12,000 characters are truncated with a marker.
 
@@ -147,9 +147,18 @@ When no configuration file exists yet, the extension includes an anonymous `anys
 | `schema` | JSON scrape schema; treated as `json` when given alone. Firecrawl and Cloudflare only |
 | `instance` | Target a single instance ID and bypass the default fetch chain |
 
+### `web-map`
+
+| Parameter | Description |
+| --- | --- |
+| `url` | Required HTTP(S) URL to map |
+| `instructions` | Mapping guidance; Tavily only. Firecrawl skips it and records a note |
+| `limit` | Number of URLs, 1–100, default `50` |
+| `instance` | Target a single instance ID and bypass the default chain |
+
 ## Output & Failure Diagnostics
 
-Both tools return `content` (model-facing text), `details` (TUI summary), and `structuredContent` (typed payload):
+All three tools return `content` (model-facing text), `details` (TUI summary), and `structuredContent` (typed payload):
 
 - **On success**: `structuredContent` and `details` report the actual `instance` and `providerUsed`, and every search result carries both fields. `degraded` indicates that failover occurred; `notes` records parameter downgrades.
 - **On failure**: Returns `isError: true`. The text includes an ordered attempt chain with instance, provider, and error class, while `structuredContent` returns `error`, ordered `attempts` (`instance`, `provider`, `code`, `status`, `message`), and `unattempted` (`instance`, `provider`). Config or parameter validation errors send no network request and keep `attempts` empty; cancelled requests report cancellation only and never appear in the attempt chain.
