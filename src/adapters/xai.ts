@@ -14,7 +14,7 @@ import type {
 import { asArray, asRecord, asString, businessFailure, rejectUnsupported } from "./util.ts";
 
 /** Responses API 必须带模型名；官方示例用 grok-4.7，实例可用 model 覆盖。 */
-const DEFAULT_MODEL = "grok-4.7";
+export const DEFAULT_XAI_MODEL = "grok-4.7";
 
 /** web_search 工具单次最多接受 5 个域名。 */
 const MAX_DOMAINS = 5;
@@ -138,7 +138,7 @@ export const xaiAdapter: SearchAdapter = {
 		rejectUnsupported(instance, "xai", unsupportedParams(params));
 
 		const body: Record<string, unknown> = {
-			model: instance.model ?? DEFAULT_MODEL,
+			model: instance.model ?? DEFAULT_XAI_MODEL,
 			input: [{ role: "user", content: inputOf(params) }],
 			tools: toolsOf(instance, params),
 			reasoning: { effort: QUALITY_EFFORT[params.quality] },

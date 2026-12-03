@@ -425,6 +425,13 @@ function resolveCloudflareOAuth(value: unknown): CloudflareOAuthConfig {
 	};
 }
 
+/** 首次无配置文件时的默认配置：内置匿名 anysearch 兜底，排在用户自配实例之后；从配置移除后不再兜底。 */
+export function defaultConfigFile(): ConfigFile {
+	return {
+		instances: [{ id: "anysearch", preset: "anysearch", mode: "sdk", keys: [], priority: 999 }],
+	};
+}
+
 /** 校验并解析配置，纯函数，便于测试与面板复用。 */
 export function resolveConfig(
 	file: ConfigFile,
@@ -480,8 +487,9 @@ export class ConfigStore {
 	}
 
 	load(env: NodeJS.ProcessEnv = process.env, options?: ResolveConfigOptions): LoadedConfig {
-		const { text } = this.read();
-		return resolveConfig(parseConfigText(text, this.path), env, options);
+		const { text, exists } = this.read();
+		const file = exists ? parseConfigText(text, this.path) : defaultConfigFile();
+		return resolveConfig(file, env, options);
 	}
 
 	/** 读入、修改、校验后原子写回；任一步失败都不改动原文件。 */
@@ -491,7 +499,7 @@ export class ConfigStore {
 		options?: ResolveConfigOptions,
 	): LoadedConfig {
 		const { raw, text, exists } = this.read();
-		const file = parseConfigText(text, this.path);
+		const file = exists ? parseConfigText(text, this.path) : defaultConfigFile();
 		mutate(file);
 		const loaded = resolveConfig(file, env, options);
 		this.write(file, raw, exists);

@@ -1,5 +1,7 @@
+import { randomBytes } from "node:crypto";
 import type { ExtensionCommandContext, KeybindingsManager, Theme } from "@earendil-works/pi-coding-agent";
 import { Container, hyperlink, Input, Spacer, Text, type Component, type TUI } from "@earendil-works/pi-tui";
+import { DEFAULT_XAI_MODEL } from "./adapters/xai.ts";
 import {
 	callableInstance,
 	type ConfigFile,
@@ -68,8 +70,16 @@ export const PANEL_CHOICES = {
 	test: "测试连接",
 	remove: "删除",
 	back: "返回",
-	keys: "替换凭据",
+	keys: "管理凭据",
+	keyAdd: "＋ 添加凭据",
+	keyRemove: "－ 移除凭据",
+	keyReplace: "替换全部凭据",
+	keyReplacePool: "替换网关凭据",
+	keyClear: "清空全部凭据",
+	keysDone: "完成，继续下一步",
+	keysAddMore: "＋ 继续添加下一组凭据",
 	token: "修改临时 token（X-TC-Token）",
+	model: "修改模型（model）",
 	baseUrl: "修改 baseUrl",
 	accountId: "修改 accountId",
 	xSearch: "x_search 开关",
@@ -236,11 +246,12 @@ async function createInstance(ctx: ExtensionCommandContext, deps: Deps): Promise
 	if (mode === undefined) return;
 
 	const preset = PRESETS[presetId];
-	const id = (await ctx.ui.input(
-		`实例 id（${presetId}）`,
-		suggestId(presetId, instanceIds(deps.source)),
-	))?.trim();
-	if (!id) return;
+	const rawId = await ctx.ui.input(
+		`实例名称（直接回车自动生成 ${presetId}-随机后缀；按 Esc 取消）`,
+		"",
+	);
+	if (rawId === undefined) return;
+	const id = rawId.trim() || randomInstanceId(presetId, instanceIds(deps.source));
 
 	// Cloudflare sdk 模式支持浏览器 OAuth 登录，先让用户选认证方式，避免直接落进空白密钥输入框。
 	let useCloudflareOAuth = false;
@@ -255,12 +266,9 @@ async function createInstance(ctx: ExtensionCommandContext, deps: Deps): Promise
 
 	let keys: string[] = [];
 	if (!useCloudflareOAuth) {
-		const credentials = await ctx.ui.input(
-			createCredentialPrompt(presetId),
-			KEY_PLACEHOLDER[presetId],
-		);
-		if (credentials === undefined) return;
-		keys = splitKeys(credentials);
+		const collected = await collectCredentials(ctx, presetId, mode);
+		if (collected === undefined) return;
+		keys = collected;
 	}
 
 	let token: string | undefined;
@@ -273,9 +281,19 @@ async function createInstance(ctx: ExtensionCommandContext, deps: Deps): Promise
 		token = rawToken.trim() || undefined;
 	}
 
+	let model: string | undefined;
+	if (presetId === "xai") {
+		const rawModel = await ctx.ui.input(
+			`xAI 模型名（留空使用默认 ${DEFAULT_XAI_MODEL}，例如 grok-4.7）`,
+			DEFAULT_XAI_MODEL,
+		);
+		if (rawModel === undefined) return;
+		model = rawModel.trim() || undefined;
+	}
+
 	let baseUrl: string | undefined;
 	if (mode !== "sdk") {
-		baseUrl = (await ctx.ui.input(`baseUrl（${mode} 模式必填，示例：${preset.baseUrl}）`, preset.baseUrl))?.trim();
+		baseUrl = (await ctx.ui.input(baseUrlPrompt(presetId, "create", mode), preset.baseUrl))?.trim();
 		if (!baseUrl) return;
 	}
 
@@ -289,6 +307,7 @@ async function createInstance(ctx: ExtensionCommandContext, deps: Deps): Promise
 
 	const draft: Record<string, unknown> = { id, preset: presetId, mode, keys };
 	if (token) draft.token = token;
+	if (model) draft.model = model;
 	if (baseUrl) draft.baseUrl = baseUrl;
 	if (accountId) draft.accountId = accountId;
 
@@ -324,7 +343,7 @@ async function editInstance(ctx: ExtensionCommandContext, deps: Deps, id: string
 		...(instance.preset.id === "tencent" ? [PANEL_CHOICES.token] : []),
 		PANEL_CHOICES.baseUrl,
 		...(instance.preset.requiresAccountId ? [PANEL_CHOICES.accountId] : []),
-		...(instance.preset.id === "xai" ? [PANEL_CHOICES.xSearch] : []),
+		...(instance.preset.id === "xai" ? [PANEL_CHOICES.model, PANEL_CHOICES.xSearch] : []),
 		PANEL_CHOICES.enabled,
 		PANEL_CHOICES.back,
 	];
@@ -332,14 +351,7 @@ async function editInstance(ctx: ExtensionCommandContext, deps: Deps, id: string
 	if (field === undefined || field === PANEL_CHOICES.back) return;
 
 	if (field === PANEL_CHOICES.keys) {
-		const text = await ctx.ui.input(
-			editCredentialPrompt(instance.preset.id, masked),
-			KEY_PLACEHOLDER[instance.preset.id],
-		);
-		if (text === undefined) return;
-		commit(ctx, deps, `已更新 ${id} 的凭证`, (file) => {
-			rawInstance(file, id).keys = splitKeys(text);
-		});
+		await manageKeys(ctx, deps, id);
 		return;
 	}
 
@@ -358,8 +370,27 @@ async function editInstance(ctx: ExtensionCommandContext, deps: Deps, id: string
 		return;
 	}
 
+	if (field === PANEL_CHOICES.model) {
+		const current = instance.model ?? `${DEFAULT_XAI_MODEL}（默认）`;
+		const text = await ctx.ui.input(
+			`xAI 模型名（当前：${current}；留空恢复默认 ${DEFAULT_XAI_MODEL}）`,
+			instance.model ?? DEFAULT_XAI_MODEL,
+		);
+		if (text === undefined) return;
+		commit(ctx, deps, `已更新 ${id} 的模型`, (file) => {
+			const raw = rawInstance(file, id);
+			const value = text.trim();
+			if (value) raw.model = value;
+			else delete raw.model;
+		});
+		return;
+	}
+
 	if (field === PANEL_CHOICES.baseUrl) {
-		const text = await ctx.ui.input("新 baseUrl（留空恢复供应商默认地址）", instance.baseUrl);
+		const text = await ctx.ui.input(
+			baseUrlPrompt(instance.preset.id, "edit", instance.mode, instance.baseUrl),
+			instance.baseUrl,
+		);
 		if (text === undefined) return;
 		commit(ctx, deps, `已更新 ${id} 的 baseUrl`, (file) => {
 			const raw = rawInstance(file, id);
@@ -484,13 +515,14 @@ function commit(
 	deps: Deps,
 	done: string,
 	mutate: (file: ConfigFile) => void,
-): void {
+): boolean {
 	const result = write(deps, mutate);
 	if (!result.ok) {
 		ctx.ui.notify(`未写入：${result.error}。原文件未改动。`, "error");
-		return;
+		return false;
 	}
-	ctx.ui.notify(done, "info");
+	if (done) ctx.ui.notify(done, "info");
+	return true;
 }
 
 /** 新建后的提示：缺什么就提示变量名，不把未配置当成失败。 */
@@ -516,9 +548,13 @@ async function chooseMode(ctx: ExtensionCommandContext): Promise<InstanceMode | 
 	return mode;
 }
 
-/** 建议的实例 id：供应商名加序号，跳过已占用的。 */
-function suggestId(presetId: PresetId, used: readonly string[]): string {
+/** 随机生成实例 id：供应商名加 4 位随机十六进制后缀，避免碰撞已有实例。 */
+function randomInstanceId(presetId: PresetId, used: readonly string[]): string {
 	const taken = new Set(used);
+	for (let attempt = 0; attempt < 32; attempt += 1) {
+		const candidate = `${presetId}-${randomBytes(2).toString("hex")}`;
+		if (!taken.has(candidate)) return candidate;
+	}
 	let index = 1;
 	while (taken.has(`${presetId}-${index}`)) index += 1;
 	return `${presetId}-${index}`;
@@ -529,6 +565,33 @@ function instanceIds(source: PanelSource): string[] {
 	return loaded.ok ? loaded.config.instances.map((instance) => instance.id) : [];
 }
 
+/** 各供应商 baseUrl 需要填写到的路径层级说明；与 base-url.ts 的 canonicalBase/joinUrl 一致。 */
+const BASE_URL_GUIDE: Readonly<Record<PresetId, string>> = {
+	tavily: "只需填到域名或反代前缀（如 https://proxy.example.com），不要包含 /search 或 /extract",
+	exa: "只需填到域名或反代前缀（如 https://proxy.example.com），不要包含 /search 或 /contents",
+	firecrawl: "只需填到域名或反代前缀（如 https://proxy.example.com），结尾 /v2 会自动处理，不要包含 /search 或 /scrape",
+	deepseek: "只需填到域名或反代前缀（如 https://proxy.example.com），结尾 /v1 会自动处理，不要包含 /tools/search",
+	xai: "只需填到域名或反代前缀（如 https://proxy.example.com 或 .../v1），结尾 /v1 会自动处理，不要包含 /responses",
+	cloudflare: "只需填到域名或 /client 前缀（如 https://proxy.example.com/client，结尾 /v4 会自动处理），不要包含 /accounts/...",
+	anysearch: "只需填到域名或反代前缀（如 https://proxy.example.com），结尾 /v1 会自动处理，不要包含 /search",
+	tencent: "只需填到域名或反代前缀（如 https://wsa.tencentcloudapi.com），根路径 / 会自动拼接",
+};
+
+function baseUrlPrompt(
+	presetId: PresetId,
+	kind: "create" | "edit",
+	mode: InstanceMode,
+	currentBaseUrl?: string,
+): string {
+	const preset = PRESETS[presetId];
+	const guide = BASE_URL_GUIDE[presetId];
+	if (kind === "create") {
+		return `baseUrl（${mode} 模式必填；官方默认：${preset.baseUrl}）\n${guide}`;
+	}
+	const tail = mode === "sdk" ? `留空恢复官方默认 ${preset.baseUrl}` : `${mode} 模式必填`;
+	return `新 baseUrl（当前：${currentBaseUrl ?? preset.baseUrl}；${tail}）\n${guide}`;
+}
+
 function isCloudflareOAuthInstance(instance: ResolvedInstance): boolean {
 	return instance.preset.id === "cloudflare"
 		&& instance.mode === "sdk"
@@ -536,28 +599,188 @@ function isCloudflareOAuthInstance(instance: ResolvedInstance): boolean {
 		&& instance.keys.length === 0;
 }
 
+/** 新建时采集凭证：pool 模式只填单个网关密钥，sdk/proxy 支持逗号批量或逐组连续添加。 */
+async function collectCredentials(
+	ctx: ExtensionCommandContext,
+	presetId: PresetId,
+	mode: InstanceMode,
+): Promise<string[] | undefined> {
+	const first = await ctx.ui.input(
+		createCredentialPrompt(presetId, mode, 1),
+		KEY_PLACEHOLDER[presetId],
+	);
+	if (first === undefined) return undefined;
+	const keys = uniqueKeys(splitKeys(first));
+	if (mode === "pool" || keys.length === 0) return keys;
+
+	for (;;) {
+		const summary = keys.map(maskedKey).join(", ");
+		const next = await ctx.ui.select(
+			`已添加 ${keys.length} 组凭证（${summary}），${mode} 模式支持多密钥轮换`,
+			[PANEL_CHOICES.keysDone, PANEL_CHOICES.keysAddMore],
+		);
+		if (next === undefined) return undefined;
+		if (next === PANEL_CHOICES.keysDone) return keys;
+
+		const extra = await ctx.ui.input(
+			createCredentialPrompt(presetId, mode, keys.length + 1),
+			KEY_PLACEHOLDER[presetId],
+		);
+		if (extra === undefined) return undefined;
+		const added = splitKeys(extra);
+		if (added.length === 0) return keys;
+		for (const key of added) {
+			if (!keys.includes(key)) keys.push(key);
+		}
+	}
+}
+
+/** 编辑页凭据管理：sdk/proxy 支持添加、逐条移除、替换与清空；pool 模式支持替换与清空。 */
+async function manageKeys(ctx: ExtensionCommandContext, deps: Deps, id: string): Promise<void> {
+	for (;;) {
+		const loaded = loadPanel(deps.source);
+		if (!loaded.ok) {
+			ctx.ui.notify(`读取配置失败：${loaded.error}`, "error");
+			return;
+		}
+		const instance = loaded.config.instances.find((item) => item.id === id);
+		if (instance === undefined) return;
+
+		const maskedList = instance.keys.map(maskedKey).join(", ") || "无";
+		const title = `实例 ${id} 凭据管理（共 ${instance.keys.length} 组：${maskedList}）`;
+		const actions = instance.mode === "pool"
+			? [
+					PANEL_CHOICES.keyReplacePool,
+					...(instance.keys.length > 0 ? [PANEL_CHOICES.keyClear] : []),
+					PANEL_CHOICES.back,
+				]
+			: [
+					PANEL_CHOICES.keyAdd,
+					...(instance.keys.length > 0 ? [PANEL_CHOICES.keyRemove] : []),
+					PANEL_CHOICES.keyReplace,
+					...(instance.keys.length > 0 ? [PANEL_CHOICES.keyClear] : []),
+					PANEL_CHOICES.back,
+				];
+
+		const action = await ctx.ui.select(title, actions);
+		if (action === undefined || action === PANEL_CHOICES.back) return;
+
+		if (action === PANEL_CHOICES.keyAdd) {
+			const text = await ctx.ui.input(
+				addCredentialPrompt(instance.preset.id),
+				KEY_PLACEHOLDER[instance.preset.id],
+			);
+			if (text === undefined) continue;
+			const added = splitKeys(text);
+			if (added.length === 0) continue;
+			let count = 0;
+			let total = instance.keys.length;
+			const saved = commit(ctx, deps, "", (file) => {
+				const raw = rawInstance(file, id);
+				const current = Array.isArray(raw.keys)
+					? raw.keys.filter((item): item is string => typeof item === "string")
+					: [];
+				for (const key of added) {
+					if (!current.includes(key)) {
+						current.push(key);
+						count += 1;
+					}
+				}
+				raw.keys = current;
+				total = current.length;
+			});
+			if (!saved) continue;
+			if (count > 0) ctx.ui.notify(`已添加 ${count} 组凭证（当前共 ${total} 组）`, "info");
+			else ctx.ui.notify("输入的凭证已存在，未重复添加", "info");
+			continue;
+		}
+
+		if (action === PANEL_CHOICES.keyRemove) {
+			const items = instance.keys.map((key, index) => `#${index + 1} ${maskedKey(key)}`);
+			const picked = await ctx.ui.select(`选择要从 ${id} 移除的凭证`, [...items, PANEL_CHOICES.back]);
+			if (picked === undefined || picked === PANEL_CHOICES.back) continue;
+			const index = items.indexOf(picked);
+			if (index < 0) continue;
+			const remaining = instance.keys.length - 1;
+			commit(ctx, deps, `已移除第 ${index + 1} 组凭证（剩余 ${remaining} 组）`, (file) => {
+				const raw = rawInstance(file, id);
+				const current = Array.isArray(raw.keys)
+					? raw.keys.filter((item): item is string => typeof item === "string")
+					: [];
+				current.splice(index, 1);
+				raw.keys = current;
+			});
+			continue;
+		}
+
+		if (action === PANEL_CHOICES.keyReplace || action === PANEL_CHOICES.keyReplacePool) {
+			const text = await ctx.ui.input(
+				editCredentialPrompt(instance.preset.id, maskedList, instance.mode),
+				KEY_PLACEHOLDER[instance.preset.id],
+			);
+			if (text === undefined) continue;
+			commit(ctx, deps, `已更新 ${id} 的凭证`, (file) => {
+				rawInstance(file, id).keys = uniqueKeys(splitKeys(text));
+			});
+			continue;
+		}
+
+		if (action === PANEL_CHOICES.keyClear) {
+			commit(ctx, deps, `已清空 ${id} 的全部凭证`, (file) => {
+				rawInstance(file, id).keys = [];
+			});
+		}
+	}
+}
+
+function uniqueKeys(keys: string[]): string[] {
+	return [...new Set(keys)];
+}
+
 /** pi 的 ExtensionInputComponent 忽略 placeholder 参数，因此各供应商的格式说明必须写进标题。 */
-function createCredentialPrompt(presetId: PresetId): string {
+function createCredentialPrompt(presetId: PresetId, mode: InstanceMode, index: number): string {
+	const nth = index > 1 ? `第 ${index} 组` : "";
+	const multiHint = mode === "pool"
+		? "pool 模式只需填写 1 个上游网关密钥；留空稍后填写"
+		: index > 1
+			? "可继续填 1 组或逗号分隔多组；留空结束添加"
+			: "支持环境变量 ${VAR}，多组可用逗号分隔或下一步继续添加；留空稍后填写";
 	if (presetId === "tencent") {
 		return (
-			"腾讯云密钥（格式：SecretId:SecretKey，用英文冒号连接）\n"
-			+ "支持环境变量 ${TENCENTCLOUD_SECRET_ID}:${TENCENTCLOUD_SECRET_KEY}，多组密钥用逗号分隔；留空稍后填写"
+			`腾讯云${nth}密钥（格式：SecretId:SecretKey，用英文冒号连接）\n`
+			+ `示例：\${TENCENTCLOUD_SECRET_ID}:\${TENCENTCLOUD_SECRET_KEY}；${multiHint}`
 		);
 	}
 	if (presetId === "cloudflare") {
-		return "Cloudflare API Token（示例：${CF_API_TOKEN}，多个用逗号分隔；留空可改用 OAuth 登录）";
+		return `Cloudflare ${nth}API Token（示例：\${CF_API_TOKEN}；${multiHint}）`;
 	}
 	if (presetId === "anysearch") {
-		return "AnySearch 凭证（免 Key 可直接匿名使用，回车留空即可；如有 Key 可逗号分隔填写）";
+		return index > 1
+			? `AnySearch ${nth}凭证（逗号分隔可填多组；留空结束添加）`
+			: "AnySearch 凭证（免 Key 可直接匿名使用，回车留空即可；如有 Key 可填写）";
 	}
-	return `${presetId} API Key（示例：${KEY_PLACEHOLDER[presetId]}，多个用逗号分隔；留空稍后填写）`;
+	return `${presetId} ${nth}API Key（示例：${KEY_PLACEHOLDER[presetId]}；${multiHint}）`;
 }
 
-function editCredentialPrompt(presetId: PresetId, masked: string): string {
+function addCredentialPrompt(presetId: PresetId): string {
+	if (presetId === "tencent") {
+		return (
+			"添加腾讯云密钥（格式：SecretId:SecretKey，用英文冒号连接；可逗号分隔多组）\n"
+			+ "示例：${TENCENTCLOUD_SECRET_ID}:${TENCENTCLOUD_SECRET_KEY}"
+		);
+	}
+	if (presetId === "cloudflare") {
+		return "添加 Cloudflare API Token（示例：${CF_API_TOKEN}；可逗号分隔多组）";
+	}
+	return `添加 ${presetId} API Key（示例：${KEY_PLACEHOLDER[presetId]}；可逗号分隔多组）`;
+}
+
+function editCredentialPrompt(presetId: PresetId, masked: string, mode: InstanceMode): string {
+	const scope = mode === "pool" ? "单个网关密钥" : "多组密钥用逗号分隔";
 	if (presetId === "tencent") {
 		return (
 			`腾讯云新密钥（当前 ${masked}；格式：SecretId:SecretKey，用英文冒号连接；留空清空）\n`
-			+ "示例：${TENCENTCLOUD_SECRET_ID}:${TENCENTCLOUD_SECRET_KEY}，多组密钥用逗号分隔"
+			+ `示例：\${TENCENTCLOUD_SECRET_ID}:\${TENCENTCLOUD_SECRET_KEY}，${scope}`
 		);
 	}
 	if (presetId === "cloudflare") {
@@ -566,7 +789,7 @@ function editCredentialPrompt(presetId: PresetId, masked: string): string {
 	if (presetId === "anysearch") {
 		return `AnySearch 新凭证（当前 ${masked}；留空即匿名调用）`;
 	}
-	return `新凭证（当前 ${masked}；示例：${KEY_PLACEHOLDER[presetId]}，多个用逗号分隔；留空清空）`;
+	return `新凭证（当前 ${masked}；示例：${KEY_PLACEHOLDER[presetId]}，${scope}；留空清空）`;
 }
 
 type OAuthDialogOutcome =

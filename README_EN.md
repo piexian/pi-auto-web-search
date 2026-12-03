@@ -58,6 +58,8 @@ Requires Node.js `>=22.19.0` and the pi coding agent.
 
 The default configuration file is `~/.pi/agent/search.json`. Set `PI_SEARCH_CONFIG` to override its path. It is parsed as JSONC, preserving comments, BOM, and line endings on save.
 
+When no configuration file exists yet, the extension includes an anonymous `anysearch` instance (`priority: 999`) by default and shows it directly in `/search`, acting as a fallback after your configured providers. Once you remove `anysearch` from the configuration or settings panel, it is no longer used as a fallback.
+
 ### Minimal anonymous configuration
 
 ```jsonc
@@ -94,11 +96,12 @@ The default configuration file is `~/.pi/agent/search.json`. Set `PI_SEARCH_CONF
 ```
 
 - **Connection modes (`mode`)**:
-  - `sdk`: Connects directly to the vendor's official endpoint with local multi-key rotation and cooldowns.
+  - `sdk`: Connects directly to the vendor's official endpoint with local multi-key rotation and cooldowns (supports adding and removing multiple keys in `/search`).
   - `pool`: Connects to an upstream key-pool gateway (`baseUrl` required); the extension sends a single gateway key and delegates rotation upstream.
-  - `proxy`: Routes requests through a custom proxy (`baseUrl` required) while keeping local multi-key rotation and cooldowns.
-- **Provider credentials**: Tencent expects `SecretId:SecretKey` in `keys` and optionally `token` for temporary sessions. Instances with missing environment variables are marked as unconfigured and skipped automatically.
-- **Advanced options**: Set `defaultChain` and `fetchChain` to customize fallback order, or configure `limits`, `failover`, `priority`, `concurrency`, `cooldownSeconds`, and `enabled`. An xAI instance can set `xSearch: true` to always include `x_search` (disabled by default, independent of `quality`).
+  - `proxy`: Routes requests through a custom proxy (`baseUrl` required) while keeping local multi-key rotation and cooldowns (supports adding and removing multiple keys in `/search`).
+- **`baseUrl` path level**: Provide only the origin or proxy prefix (for example `https://proxy.example.com`) without endpoint paths such as `/search`, `/extract`, or `/responses`; trailing version segments (`/v1`, `/v2`, `/v4`) are normalized automatically. For Cloudflare, point to the origin or `/client` (or `/client/v4`).
+- **Provider credentials**: Tencent expects `SecretId:SecretKey` in `keys` and optionally `token` (`X-TC-Token`) for temporary sessions. Instances with missing environment variables are marked as unconfigured and skipped automatically.
+- **Advanced options**: Set `defaultChain` and `fetchChain` to customize fallback order, or configure `limits`, `failover`, `priority`, `concurrency`, `cooldownSeconds`, and `enabled`. An xAI instance supports setting `model` (default `grok-4.7`) and `xSearch: true` to always include `x_search` (disabled by default, independent of `quality`).
 
 ## Tools
 

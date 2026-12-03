@@ -58,6 +58,8 @@ pi -e .
 
 默认配置文件路径为 `~/.pi/agent/search.json`，可通过环境变量 `PI_SEARCH_CONFIG` 指定其他路径。文件按 JSONC 解析，保存时保留注释、BOM 和原有换行符。
 
+首次使用且配置文件尚不存在时，插件会默认内置匿名 `anysearch` 实例（`priority: 999`）并直接显示在 `/search` 实例列表中，用于开箱体验和在自配供应商之后兜底；只要你从配置或面板中移除了 `anysearch`，插件就不会再隐式用它兜底。
+
 ### 最小配置（免 Key 体验）
 
 ```jsonc
@@ -94,11 +96,12 @@ pi -e .
 ```
 
 - **接入模式（`mode`）**：
-  - `sdk`：直连供应商官方地址，插件本地负责多 Key 轮换与冷却。
+  - `sdk`：直连供应商官方地址，插件本地负责多 Key 轮换与冷却（支持在 `/search` 面板新建与编辑时添加或逐条移除多个 Key）。
   - `pool`：接入自带 Key 池的上游中转网关（需填写 `baseUrl`），插件侧只发一把网关 Key，轮换交给上游。
-  - `proxy`：通过自定义代理转发请求（需填写 `baseUrl`），仍由插件本地做多 Key 轮换与冷却。
-- **特殊凭证说明**：腾讯云的 `keys` 需填写 `SecretId:SecretKey`；使用临时凭证时再补充 `token`。当环境变量缺失时，对应实例会被标记为“未配置”并自动跳过，不影响其他实例。
-- **高级选项**：可通过 `defaultChain` / `fetchChain` 指定搜索与抓取的回退顺序，也可配置 `limits`、`failover`、`priority`、`concurrency`、`cooldownSeconds` 与 `enabled`。xAI 实例支持设置 `xSearch: true` 固定启用 `x_search`（默认关闭，不受 `quality` 影响）。
+  - `proxy`：通过自定义代理转发请求（需填写 `baseUrl`），仍由插件本地做多 Key 轮换与冷却（支持添加或逐条移除多个 Key）。
+- **`baseUrl` 填写层级**：只需填到域名或反代前缀（例如 `https://proxy.example.com`），不要包含 `/search`、`/extract`、`/responses` 等具体接口路径；结尾的 `/v1`、`/v2`、`/v4` 版本段会自动归一化处理。Cloudflare 可填到 `/client` 或 `/client/v4`。
+- **特殊凭证说明**：腾讯云的 `keys` 需填写 `SecretId:SecretKey`；使用临时凭证时再补充 `token`（`X-TC-Token`）。当环境变量缺失时，对应实例会被标记为“未配置”并自动跳过，不影响其他实例。
+- **高级选项**：可通过 `defaultChain` / `fetchChain` 指定搜索与抓取的回退顺序，也可配置 `limits`、`failover`、`priority`、`concurrency`、`cooldownSeconds` 与 `enabled`。xAI 实例支持配置 `model`（默认 `grok-4.7`）以及 `xSearch: true` 固定启用 `x_search`（默认关闭，不受 `quality` 影响）。
 
 ## 工具说明
 

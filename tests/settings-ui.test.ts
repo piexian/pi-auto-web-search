@@ -107,6 +107,7 @@ test("面板三步新建：供应商、接入模式、凭据，写入保留 JSON
 		{ kind: "select", value: "sdk" },
 		{ kind: "input", value: "tavily-main" },
 		{ kind: "input", value: "${TAVILY_API_KEY}" },
+		{ kind: "select", value: PANEL_CHOICES.keysDone },
 		{ kind: "select", value: undefined },
 	]);
 	await openSearchPanel(fake.ctx, { source: runtime });
@@ -141,6 +142,7 @@ test("面板新建和编辑 tencent 实例时在标题给出 SecretId:SecretKey 
 		{ kind: "select", value: "sdk" },
 		{ kind: "input", value: "tc" },
 		{ kind: "input", value: "${TENCENTCLOUD_SECRET_ID}:${TENCENTCLOUD_SECRET_KEY}" },
+		{ kind: "select", value: PANEL_CHOICES.keysDone },
 		{ kind: "input", value: "" },
 		{ kind: "select", value: undefined },
 	]);
@@ -188,7 +190,9 @@ test("面板编辑凭据后列表打码，提示里不出现真实值", async (t
 		{ kind: "select", value: labelOf(h, "tavily-main") },
 		{ kind: "select", value: PANEL_CHOICES.edit },
 		{ kind: "select", value: PANEL_CHOICES.keys },
+		{ kind: "select", value: PANEL_CHOICES.keyReplace },
 		{ kind: "input", value: "sk-test-abcd1234" },
+		{ kind: "select", value: PANEL_CHOICES.back },
 		{ kind: "select", value: undefined },
 	]);
 	await openSearchPanel(fake.ctx, { source: h.runtime });
@@ -616,4 +620,95 @@ test("面板新建 cloudflare 实例走 OAuth 登录页、自动回填 accountId
 	assert.match(renderedLines.join("\n"), /oauth2\/auth/);
 	assert.match(cmdNotices.at(-1)?.message ?? "", /Cloudflare OAuth 登录成功/);
 	assert.equal(runtime.oauthToken()?.account_id, "acct-cf-01");
+});
+
+test("留空实例名自动生成随机后缀，xai proxy 支持多密钥、模型配置与 baseUrl 层级说明", async (t) => {
+	const dir = mkdtempSync(join(tmpdir(), "pi-search-xai-ui-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const configPath = join(dir, "search.json");
+	writeFileSync(configPath, '{ "instances": [] }\n', "utf8");
+	const runtime = new SearchRuntime({ configPath, env: {} });
+
+	const createFake = fakeContext([
+		{ kind: "select", value: PANEL_CHOICES.create },
+		{ kind: "select", value: "xai" },
+		{ kind: "select", value: "proxy" },
+		{ kind: "input", value: "" },
+		{ kind: "input", value: "sk-xai-first-1111" },
+		{ kind: "select", value: PANEL_CHOICES.keysAddMore },
+		{ kind: "input", value: "sk-xai-second-2222" },
+		{ kind: "select", value: PANEL_CHOICES.keysDone },
+		{ kind: "input", value: "grok-4.7-fast" },
+		{ kind: "input", value: "https://xai-proxy.example.com/v1" },
+		{ kind: "select", value: undefined },
+	]);
+	await openSearchPanel(createFake.ctx, { source: runtime });
+
+	assert.equal(createFake.remaining(), 0);
+	const baseCall = createFake.calls.find((call) => call.startsWith("input:baseUrl"));
+	assert.ok(baseCall, `缺少 baseUrl 提示：${createFake.calls.join(" | ")}`);
+	assert.match(baseCall, /不要包含 \/responses/);
+	assert.match(baseCall, /\/v1 会自动处理/);
+
+	const created = runtime.snapshot().config.instances[0];
+	assert.ok(created, "留空实例名不应中止新建");
+	assert.match(created.id, /^xai-[0-9a-f]{4}$/);
+	assert.deepEqual(created.keys, ["sk-xai-first-1111", "sk-xai-second-2222"]);
+	assert.equal(created.model, "grok-4.7-fast");
+	assert.equal(created.baseUrl, "https://xai-proxy.example.com");
+
+	// 编辑页可修改 xAI 模型，也可在凭据管理中追加与逐条移除密钥且全程打码。
+	const h: Harness = { dir, configPath, runtime };
+	const editModel = fakeContext([
+		{ kind: "select", value: labelOf(h, created.id) },
+		{ kind: "select", value: PANEL_CHOICES.edit },
+		{ kind: "select", value: PANEL_CHOICES.model },
+		{ kind: "input", value: "" },
+		{ kind: "select", value: undefined },
+	]);
+	await openSearchPanel(editModel.ctx, { source: runtime });
+	assert.equal(editModel.remaining(), 0);
+	assert.equal(runtime.snapshot().config.instances[0]?.model, undefined);
+
+	const editKeys = fakeContext([
+		{ kind: "select", value: labelOf(h, created.id) },
+		{ kind: "select", value: PANEL_CHOICES.edit },
+		{ kind: "select", value: PANEL_CHOICES.keys },
+		{ kind: "select", value: PANEL_CHOICES.keyAdd },
+		{ kind: "input", value: "sk-xai-third-3333" },
+		{ kind: "select", value: PANEL_CHOICES.keyRemove },
+		{ kind: "select", value: `#2 ${maskedKey("sk-xai-second-2222")}` },
+		{ kind: "select", value: PANEL_CHOICES.back },
+		{ kind: "select", value: undefined },
+	]);
+	await openSearchPanel(editKeys.ctx, { source: runtime });
+	assert.equal(editKeys.remaining(), 0);
+	assert.deepEqual(runtime.snapshot().config.instances[0]?.keys, ["sk-xai-first-1111", "sk-xai-third-3333"]);
+	assert.doesNotMatch(editKeys.menus.flat().join("\n"), /second-2222|first-1111|third-3333/);
+	assert.doesNotMatch(editKeys.notices.map((n) => n.message).join("\n"), /second-2222|first-1111|third-3333/);
+});
+
+test("首次无配置文件时面板直接显示 anysearch 兜底，移除后不再兜底", async (t) => {
+	const dir = mkdtempSync(join(tmpdir(), "pi-search-default-anysearch-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const configPath = join(dir, "search.json");
+	const runtime = new SearchRuntime({ configPath, env: {} });
+
+	const h: Harness = { dir, configPath, runtime };
+	const defaultRow = labelOf(h, "anysearch");
+	assert.match(defaultRow, /anysearch · anysearch · sdk · 已配置/);
+
+	const removeFake = fakeContext([
+		{ kind: "select", value: defaultRow },
+		{ kind: "select", value: PANEL_CHOICES.remove },
+		{ kind: "confirm", value: true },
+		{ kind: "select", value: undefined },
+	]);
+	await openSearchPanel(removeFake.ctx, { source: runtime });
+	assert.equal(removeFake.remaining(), 0);
+
+	const after = runtime.snapshot().config;
+	assert.deepEqual(after.instances, []);
+	assert.deepEqual(after.searchChain, []);
+	assert.deepEqual(after.fetchChain, []);
 });

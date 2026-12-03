@@ -362,13 +362,41 @@ test("解析失败时报错含文件路径且文件未被改动", () => {
 	assert.equal(readFileSync(path, "utf8"), broken);
 });
 
-test("配置文件不存在时返回默认配置", () => {
-	const store = new ConfigStore(tempPath("missing.json"));
-	const loaded = store.load({});
-	assert.deepEqual(loaded.instances, []);
-	assert.deepEqual(loaded.searchChain, []);
-	assert.equal(loaded.limits.maxResults, 20);
-	assert.equal(loaded.failover.maxAttempts, 1);
+test("配置文件不存在时返回默认 anysearch 兜底，移除后不再兜底", () => {
+	const path = tempPath("missing.json");
+	const store = new ConfigStore(path);
+	const initial = store.load({});
+	assert.deepEqual(initial.instances.map((item) => item.id), ["anysearch"]);
+	assert.equal(initial.instances[0]?.priority, 999);
+	assert.deepEqual(initial.searchChain, ["anysearch"]);
+	assert.deepEqual(initial.fetchChain, ["anysearch"]);
+	assert.equal(initial.limits.maxResults, 20);
+	assert.equal(initial.failover.maxAttempts, 1);
+
+	// 首次添加其他供应商时保留 anysearch 在链尾兜底。
+	const withTavily = store.update((file) => {
+		(file.instances as unknown[]).push({ id: "tavily", preset: "tavily", mode: "sdk", keys: ["test-key"] });
+	}, {});
+	assert.deepEqual(withTavily.searchChain, ["tavily", "anysearch"]);
+	assert.deepEqual(withTavily.fetchChain, ["tavily", "anysearch"]);
+
+	// 从配置移除 anysearch 后，后续加载不再隐式兜底。
+	store.update((file) => {
+		file.instances = (file.instances as { id?: string }[]).filter((item) => item.id !== "anysearch");
+	}, {});
+	const removed = store.load({});
+	assert.deepEqual(removed.instances.map((item) => item.id), ["tavily"]);
+	assert.deepEqual(removed.searchChain, ["tavily"]);
+	assert.deepEqual(removed.fetchChain, ["tavily"]);
+
+	// 全部删空后保持空链，不会再恢复 anysearch。
+	store.update((file) => {
+		file.instances = [];
+	}, {});
+	const empty = store.load({});
+	assert.deepEqual(empty.instances, []);
+	assert.deepEqual(empty.searchChain, []);
+	assert.deepEqual(empty.fetchChain, []);
 });
 
 test("cloudflare sdk 实例在无静态 key 时按 OAuth 令牌判定就绪并回退 accountId", () => {
