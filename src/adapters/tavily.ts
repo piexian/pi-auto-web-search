@@ -2,13 +2,14 @@ import type { ResolvedInstance } from "../config.ts";
 import type { ProviderResponse, RequestSpec } from "../http.ts";
 import type {
 	ExtractOutput,
+	ExtractParams,
 	SearchAdapter,
 	SearchHit,
 	SearchOutput,
 	SearchParams,
 	SearchQuality,
 } from "./types.ts";
-import { asArray, asNumber, asRecord, asString, businessFailure, qualityDowngradeNote, sourceModeGapNote } from "./util.ts";
+import { asArray, asNumber, asRecord, asString, businessFailure, markdownOnlyExtract, qualityDowngradeNote, sourceModeGapNote } from "./util.ts";
 
 const MAX_RESULTS = 20;
 
@@ -90,8 +91,8 @@ export const tavilyAdapter: SearchAdapter = {
 		return { hits, answer, notes, rateLimit: response.rateLimit };
 	},
 
-	buildExtract(instance: ResolvedInstance, url: string): RequestSpec {
-		return { instance, path: "extract", method: "POST", body: { urls: [url] } };
+	buildExtract(instance: ResolvedInstance, params: ExtractParams): RequestSpec {
+		return { instance, path: "extract", method: "POST", body: { urls: [params.url] } };
 	},
 
 	checkExtract(response: ProviderResponse): void {
@@ -114,4 +115,6 @@ export const tavilyAdapter: SearchAdapter = {
 		const content = asString(asRecord(asArray(data.results)[0])?.raw_content) ?? "";
 		return { content };
 	},
+
+	unsupportedExtract: markdownOnlyExtract,
 };

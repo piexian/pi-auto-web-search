@@ -1,7 +1,7 @@
 import type { ResolvedInstance } from "../config.ts";
 import { ProviderError, type ProviderResponse, type RequestSpec } from "../http.ts";
-import type { ExtractOutput, SearchAdapter, SearchHit, SearchOutput, SearchParams } from "./types.ts";
-import { asArray, asRecord, asString, businessFailure, qualityGapNote, rejectUnsupported, sourceModeGapNote } from "./util.ts";
+import type { ExtractOutput, ExtractParams, SearchAdapter, SearchHit, SearchOutput, SearchParams } from "./types.ts";
+import { asArray, asRecord, asString, businessFailure, markdownOnlyExtract, qualityGapNote, rejectUnsupported, sourceModeGapNote } from "./util.ts";
 
 const MAX_RESULTS = 100;
 
@@ -104,9 +104,9 @@ export const firecrawlAdapter: SearchAdapter = {
 		return { hits, notes, rateLimit: response.rateLimit };
 	},
 
-	buildExtract(instance: ResolvedInstance, url: string): RequestSpec {
+	buildExtract(instance: ResolvedInstance, params: ExtractParams): RequestSpec {
 		// maxAge: 0 同样让单页抓取始终实时，不用缓存正文。
-		return { instance, path: "scrape", method: "POST", body: { url, formats: ["markdown"], maxAge: 0 } };
+		return { instance, path: "scrape", method: "POST", body: { url: params.url, formats: ["markdown"], maxAge: 0 } };
 	},
 
 	checkExtract(response: ProviderResponse): void {
@@ -121,4 +121,6 @@ export const firecrawlAdapter: SearchAdapter = {
 		const metadata = asRecord(data.metadata) ?? {};
 		return { title: asString(metadata.title), content: asString(data.markdown) ?? "" };
 	},
+
+	unsupportedExtract: markdownOnlyExtract,
 };

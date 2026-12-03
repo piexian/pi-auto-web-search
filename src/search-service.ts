@@ -6,6 +6,8 @@ import { ADAPTERS } from "./adapters/index.ts";
 import { SEARCH_QUALITIES, SOURCE_MODES, TOPICS } from "./adapters/types.ts";
 import type {
 	ContentsMode,
+	ExtractParams,
+	FetchOutputFormat,
 	Freshness,
 	SearchAdapter,
 	SearchHit,
@@ -53,6 +55,8 @@ export interface SearchResponse {
 
 export interface ExtractRequest {
 	url: string;
+	format?: FetchOutputFormat;
+	schema?: Record<string, unknown>;
 	instance?: string;
 	chain?: string[];
 	signal?: AbortSignal;
@@ -224,17 +228,31 @@ export class SearchService {
 
 	async extract(request: ExtractRequest): Promise<ExtractResponse> {
 		const url = normalizeUrl(request.url);
+		const format: FetchOutputFormat =
+			request.schema !== undefined && request.format === undefined
+				? "json"
+				: (request.format ?? "markdown");
+		if (format === "json" && request.schema === undefined) {
+			throw requestError("format json 需要 schema");
+		}
+		if (request.schema !== undefined && format !== "json") {
+			throw requestError("schema 只能与 format=json 一起使用");
+		}
+
+		const params: ExtractParams = { url, format };
+		if (request.schema !== undefined) params.schema = request.schema;
+
 		const { chain, notes } = this.resolveChain(request, this.config.fetchChain, (instance) =>
-			this.fetchGap(instance),
+			this.fetchGap(instance, params),
 		);
 		const response = await this.client.execute(
 			chain,
-			(instance) => this.adapterFor(instance).buildExtract(instance, url),
+			(instance) => this.adapterFor(instance).buildExtract(instance, params),
 			{ signal: request.signal },
-			(result) => this.adapterFor(this.instanceOf(result.instance)).checkExtract?.(result),
+			(result) => this.adapterFor(this.instanceOf(result.instance)).checkExtract?.(result, params),
 		);
 		const instance = this.instanceOf(response.instance);
-		const output = this.adapterFor(instance).mapExtract(response);
+		const output = this.adapterFor(instance).mapExtract(response, params);
 		return {
 			url,
 			title: output.title,
@@ -311,9 +329,12 @@ export class SearchService {
 		return adapter;
 	}
 
-	/** 供应商没有抓取接口时返回缺失的能力名，供 resolveChain 跳过或报错。 */
-	private fetchGap(instance: ResolvedInstance): string[] {
-		return this.adapterFor(instance).capabilities.fetch ? [] : ["抓取"];
+	/** 没有抓取接口时返回「抓取」，再叠加上游兑现不了的 format。 */
+	private fetchGap(instance: ResolvedInstance, params: ExtractParams): string[] {
+		const adapter = this.adapterFor(instance);
+		const gaps = adapter.capabilities.fetch ? [] : ["抓取"];
+		gaps.push(...(adapter.unsupportedExtract?.(params) ?? []));
+		return gaps;
 	}
 
 	private unavailableReason(instance: ResolvedInstance): string | undefined {

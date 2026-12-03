@@ -128,6 +128,122 @@ test("extract 在 failed_results 后换到下一个适配器", async (t) => {
 	assert.equal(response.degraded, true);
 });
 
+test("html 格式在默认抓取链上全部跳过，不发请求", async (t) => {
+	const first = await startMockServer((request, response) => sendJson(response, 200, { code: 0, data: { content: "x" } }));
+	const second = await startMockServer((request, response) =>
+		sendJson(response, 200, { results: [{ raw_content: "x" }] }),
+	);
+	t.after(() => first.close());
+	t.after(() => second.close());
+
+	const loaded = config([anysearch(first.base), tavily("tavily", second.base)], {
+		fetchChain: ["anysearch", "tavily"],
+	});
+	const error = await rejection(service(loaded).extract({ url: "https://example.com/a", format: "html" }));
+
+	assert.equal(error.code, "invalidRequest");
+	assert.match(error.message, /不支持 html/);
+	assert.equal(first.requests.length, 0);
+	assert.equal(second.requests.length, 0);
+});
+
+test("指定实例不支持 html 时直接报错，不发请求", async (t) => {
+	const server = await startMockServer((request, response) => sendJson(response, 200, { code: 0, data: { content: "x" } }));
+	t.after(() => server.close());
+
+	const error = await rejection(
+		service(config([anysearch(server.base)])).extract({
+			url: "https://example.com/a",
+			instance: "anysearch",
+			format: "html",
+		}),
+	);
+	assert.equal(error.code, "invalidRequest");
+	assert.match(error.message, /实例 anysearch 不支持 html/);
+	assert.equal(server.requests.length, 0);
+});
+
+test("format json 缺少 schema 时直接拒绝，不发请求", async (t) => {
+	const first = await startMockServer((request, response) => sendJson(response, 200, { code: 0, data: { content: "x" } }));
+	const second = await startMockServer((request, response) =>
+		sendJson(response, 200, { results: [{ raw_content: "x" }] }),
+	);
+	t.after(() => first.close());
+	t.after(() => second.close());
+
+	const loaded = config([anysearch(first.base), tavily("tavily", second.base)], {
+		fetchChain: ["anysearch", "tavily"],
+	});
+	const error = await rejection(service(loaded).extract({ url: "https://example.com/a", format: "json" }));
+
+	assert.equal(error.code, "invalidRequest");
+	assert.match(error.message, /format json 需要 schema/);
+	assert.equal(first.requests.length, 0);
+	assert.equal(second.requests.length, 0);
+});
+
+test("schema 只能与 format=json 一起使用", async (t) => {
+	const first = await startMockServer((request, response) => sendJson(response, 200, { code: 0, data: { content: "x" } }));
+	const second = await startMockServer((request, response) =>
+		sendJson(response, 200, { results: [{ raw_content: "x" }] }),
+	);
+	t.after(() => first.close());
+	t.after(() => second.close());
+
+	const loaded = config([anysearch(first.base), tavily("tavily", second.base)], {
+		fetchChain: ["anysearch", "tavily"],
+	});
+	const error = await rejection(
+		service(loaded).extract({
+			url: "https://example.com/a",
+			format: "markdown",
+			schema: { type: "object" },
+		}),
+	);
+	assert.equal(error.code, "invalidRequest");
+	assert.match(error.message, /schema 只能与 format=json 一起使用/);
+	assert.equal(first.requests.length, 0);
+	assert.equal(second.requests.length, 0);
+});
+
+test("只传 schema 时按 json 跳过链上实例，不发请求", async (t) => {
+	const first = await startMockServer((request, response) => sendJson(response, 200, { code: 0, data: { content: "x" } }));
+	const second = await startMockServer((request, response) =>
+		sendJson(response, 200, { results: [{ raw_content: "x" }] }),
+	);
+	t.after(() => first.close());
+	t.after(() => second.close());
+
+	const loaded = config([anysearch(first.base), tavily("tavily", second.base)], {
+		fetchChain: ["anysearch", "tavily"],
+	});
+	const error = await rejection(
+		service(loaded).extract({ url: "https://example.com/a", schema: { type: "object" } }),
+	);
+	assert.equal(error.code, "invalidRequest");
+	assert.match(error.message, /不支持 json/);
+	assert.equal(first.requests.length, 0);
+	assert.equal(second.requests.length, 0);
+});
+
+test("不传 format 时默认按 markdown 抓取", async (t) => {
+	const server = await startMockServer((request, response) =>
+		sendJson(response, 200, {
+			results: [{ url: "https://example.com/a", raw_content: "Extracted body." }],
+			failed_results: [],
+			request_id: "req-md",
+		}),
+	);
+	t.after(() => server.close());
+
+	const response = await service(config([tavily("tavily", server.base)])).extract({
+		url: "https://example.com/a",
+	});
+	assert.equal(server.requests.length, 1);
+	assert.equal(response.content, "Extracted body.");
+	assert.equal(response.instance, "tavily");
+});
+
 test("未知实例直接报错，不发请求", async (t) => {
 	const server = await startMockServer((request, response) => sendJson(response, 200, OK_SEARCH));
 	t.after(() => server.close());

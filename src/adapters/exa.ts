@@ -2,13 +2,14 @@ import type { ResolvedInstance } from "../config.ts";
 import type { ProviderResponse, RequestSpec } from "../http.ts";
 import type {
 	ExtractOutput,
+	ExtractParams,
 	SearchAdapter,
 	SearchHit,
 	SearchOutput,
 	SearchParams,
 	SearchQuality,
 } from "./types.ts";
-import { asArray, asNumber, asRecord, asString, businessFailure, rejectUnsupported, sourceModeGapNote } from "./util.ts";
+import { asArray, asNumber, asRecord, asString, businessFailure, markdownOnlyExtract, rejectUnsupported, sourceModeGapNote } from "./util.ts";
 
 const MAX_RESULTS = 100;
 
@@ -120,10 +121,10 @@ export const exaAdapter: SearchAdapter = {
 		return { hits, notes, rateLimit: response.rateLimit };
 	},
 
-	buildExtract(instance: ResolvedInstance, url: string): RequestSpec {
+	buildExtract(instance: ResolvedInstance, params: ExtractParams): RequestSpec {
 		// Contents 的 HTTP 请求体用 ids 传 URL 或搜索结果里的文档 id。
 		// maxAgeHours: 0 让 /contents 始终抓取最新正文，不走缓存。
-		const body = { ids: [url], text: true, maxAgeHours: 0 };
+		const body = { ids: [params.url], text: true, maxAgeHours: 0 };
 		return { instance, path: "contents", method: "POST", body };
 	},
 
@@ -147,4 +148,6 @@ export const exaAdapter: SearchAdapter = {
 		const first = asRecord(asArray(data.results)[0]) ?? {};
 		return { title: asString(first.title), content: asString(first.text) ?? "" };
 	},
+
+	unsupportedExtract: markdownOnlyExtract,
 };
