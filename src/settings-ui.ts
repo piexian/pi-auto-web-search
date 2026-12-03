@@ -86,7 +86,6 @@ export const PANEL_CHOICES = {
 	keyClear: "清空全部凭据",
 	keysDone: "完成，继续下一步",
 	keysAddMore: "＋ 继续添加下一组凭据",
-	token: "修改临时 token（X-TC-Token）",
 	model: "修改模型（model）",
 	baseUrl: "修改 baseUrl",
 	accountId: "修改 accountId",
@@ -120,7 +119,7 @@ const KEY_PLACEHOLDER: Readonly<Record<PresetId, string>> = {
 	xai: "${XAI_API_KEY}",
 	cloudflare: "${CF_API_TOKEN}",
 	anysearch: "anysearch 可匿名，留空即可",
-	tencent: "${TENCENTCLOUD_SECRET_ID}:${TENCENTCLOUD_SECRET_KEY}",
+	tencent: "${TENCENTCLOUD_WSA_APIKEY}",
 };
 
 /** 面板里显示的一行。 */
@@ -281,16 +280,6 @@ async function createInstance(ctx: ExtensionCommandContext, deps: Deps): Promise
 		keys = collected;
 	}
 
-	let token: string | undefined;
-	if (presetId === "tencent") {
-		const rawToken = await ctx.ui.input(
-			"腾讯云临时凭证 token（X-TC-Token，仅 STS 临时密钥需要；长期密钥直接回车留空）\n支持环境变量 ${TENCENTCLOUD_SESSION_TOKEN}",
-			"${TENCENTCLOUD_SESSION_TOKEN}",
-		);
-		if (rawToken === undefined) return;
-		token = rawToken.trim() || undefined;
-	}
-
 	let model: string | undefined;
 	if (presetId === "xai") {
 		const rawModel = await ctx.ui.input(
@@ -316,7 +305,6 @@ async function createInstance(ctx: ExtensionCommandContext, deps: Deps): Promise
 	}
 
 	const draft: Record<string, unknown> = { id, preset: presetId, mode, keys };
-	if (token) draft.token = token;
 	if (model) draft.model = model;
 	if (baseUrl) draft.baseUrl = baseUrl;
 	if (accountId) draft.accountId = accountId;
@@ -350,7 +338,6 @@ async function editInstance(ctx: ExtensionCommandContext, deps: Deps, id: string
 	const masked = instance.keys.map(maskedKey).join(", ") || (isCloudflareOAuthInstance(instance) ? "OAuth" : "无");
 	const fields = [
 		PANEL_CHOICES.keys,
-		...(instance.preset.id === "tencent" ? [PANEL_CHOICES.token] : []),
 		PANEL_CHOICES.baseUrl,
 		...(instance.preset.requiresAccountId ? [PANEL_CHOICES.accountId] : []),
 		...(instance.preset.id === "xai" ? [PANEL_CHOICES.model, PANEL_CHOICES.xSearch] : []),
@@ -362,21 +349,6 @@ async function editInstance(ctx: ExtensionCommandContext, deps: Deps, id: string
 
 	if (field === PANEL_CHOICES.keys) {
 		await manageKeys(ctx, deps, id);
-		return;
-	}
-
-	if (field === PANEL_CHOICES.token) {
-		const text = await ctx.ui.input(
-			"腾讯云临时凭证 token（X-TC-Token，仅 STS 临时密钥需要；留空清除并恢复长期密钥）\n支持环境变量 ${TENCENTCLOUD_SESSION_TOKEN}",
-			"${TENCENTCLOUD_SESSION_TOKEN}",
-		);
-		if (text === undefined) return;
-		commit(ctx, deps, `已更新 ${id} 的临时 token`, (file) => {
-			const raw = rawInstance(file, id);
-			const value = text.trim();
-			if (value) raw.token = value;
-			else delete raw.token;
-		});
 		return;
 	}
 
@@ -596,7 +568,7 @@ const BASE_URL_GUIDE: Readonly<Record<PresetId, string>> = {
 	xai: "只需填到域名或反代前缀（如 https://proxy.example.com 或 .../v1），结尾 /v1 会自动处理，不要包含 /responses",
 	cloudflare: "只需填到域名或 /client 前缀（如 https://proxy.example.com/client，结尾 /v4 会自动处理），不要包含 /accounts/...",
 	anysearch: "只需填到域名或反代前缀（如 https://proxy.example.com），结尾 /v1 会自动处理，不要包含 /search",
-	tencent: "只需填到域名或反代前缀（如 https://wsa.tencentcloudapi.com），根路径 / 会自动拼接",
+	tencent: "只需填到域名或反代前缀（如 https://api.wsa.cloud.tencent.com），不要包含 /SearchPro",
 };
 
 function baseUrlPrompt(
@@ -769,8 +741,8 @@ function createCredentialPrompt(presetId: PresetId, mode: InstanceMode, index: n
 			: "支持环境变量 ${VAR}，多组可用逗号分隔或下一步继续添加；留空稍后填写";
 	if (presetId === "tencent") {
 		return (
-			`腾讯云${nth}密钥（格式：SecretId:SecretKey，用英文冒号连接）\n`
-			+ `示例：\${TENCENTCLOUD_SECRET_ID}:\${TENCENTCLOUD_SECRET_KEY}；${multiHint}`
+			`腾讯云元宝搜索${nth}服务 API Key（在控制台「概览 > 服务 API KEY 方式」创建，格式如 sk-...）\n`
+			+ `示例：\${TENCENTCLOUD_WSA_APIKEY}；${multiHint}`
 		);
 	}
 	if (presetId === "cloudflare") {
@@ -787,8 +759,8 @@ function createCredentialPrompt(presetId: PresetId, mode: InstanceMode, index: n
 function addCredentialPrompt(presetId: PresetId): string {
 	if (presetId === "tencent") {
 		return (
-			"添加腾讯云密钥（格式：SecretId:SecretKey，用英文冒号连接；可逗号分隔多组）\n"
-			+ "示例：${TENCENTCLOUD_SECRET_ID}:${TENCENTCLOUD_SECRET_KEY}"
+			"添加腾讯云元宝搜索服务 API Key（格式如 sk-...；可逗号分隔多组）\n"
+			+ "示例：${TENCENTCLOUD_WSA_APIKEY}"
 		);
 	}
 	if (presetId === "cloudflare") {
@@ -801,8 +773,8 @@ function editCredentialPrompt(presetId: PresetId, masked: string, mode: Instance
 	const scope = mode === "pool" ? "单个网关密钥" : "多组密钥用逗号分隔";
 	if (presetId === "tencent") {
 		return (
-			`腾讯云新密钥（当前 ${masked}；格式：SecretId:SecretKey，用英文冒号连接；留空清空）\n`
-			+ `示例：\${TENCENTCLOUD_SECRET_ID}:\${TENCENTCLOUD_SECRET_KEY}，${scope}`
+			`腾讯云元宝搜索新服务 API Key（当前 ${masked}；留空清空）\n`
+			+ `示例：\${TENCENTCLOUD_WSA_APIKEY}，${scope}`
 		);
 	}
 	if (presetId === "cloudflare") {

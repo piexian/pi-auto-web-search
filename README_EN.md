@@ -25,7 +25,7 @@ Connect multiple search and scraping services behind one interface with automati
 | Exa | `exa` | Yes | Yes | Quality tiers, news category, regional bias, and live content extraction |
 | Firecrawl | `firecrawl` | Yes | Yes | Web and news search, regional bias, and live page scraping |
 | AnySearch | `anysearch` | Yes | Yes | Works anonymously with no API key; easy zero-config start or fallback |
-| Tencent Yuanbao | `tencent` | Yes | No | SearchPro with built-in TC3 signing, `sourceMode`, and 10/20 result tiers |
+| Tencent Yuanbao | `tencent` | Yes | No | SearchPro Service API KEY (Bearer) mode, `sourceMode`, and 10/20 result tiers |
 | Tavily | `tavily` | Yes | Yes | Search depth, news topic, and live content extraction |
 | Cloudflare | `cloudflare` | Yes | Yes | Web Search and Browser Rendering via API token or OAuth login |
 | DeepSeek | `deepseek` | Yes | Yes | Official Search and Fetch endpoints |
@@ -77,13 +77,7 @@ When no configuration file exists yet, the extension includes an anonymous `anys
   "instances": [
     { "id": "tavily", "preset": "tavily", "mode": "sdk", "keys": ["${TAVILY_API_KEY}"] },
     { "id": "xai", "preset": "xai", "mode": "sdk", "keys": ["${XAI_API_KEY}"], "model": "grok-4.7" },
-    {
-      "id": "tencent",
-      "preset": "tencent",
-      "mode": "sdk",
-      "keys": ["${TENCENTCLOUD_SECRET_ID}:${TENCENTCLOUD_SECRET_KEY}"],
-      "token": "${TENCENTCLOUD_SESSION_TOKEN}"
-    },
+    { "id": "tencent", "preset": "tencent", "mode": "sdk", "keys": ["${TENCENTCLOUD_WSA_APIKEY}"] },
     {
       "id": "cloudflare",
       "preset": "cloudflare",
@@ -100,7 +94,7 @@ When no configuration file exists yet, the extension includes an anonymous `anys
   - `pool`: Connects to an upstream key-pool gateway (`baseUrl` required); the extension sends a single gateway key and delegates rotation upstream.
   - `proxy`: Routes requests through a custom proxy (`baseUrl` required) while keeping local multi-key rotation and cooldowns (supports adding and removing multiple keys in `/search`).
 - **`baseUrl` path level**: Provide only the origin or proxy prefix (for example `https://proxy.example.com`) without endpoint paths such as `/search`, `/extract`, or `/responses`; trailing version segments (`/v1`, `/v2`, `/v4`) are normalized automatically. For Cloudflare, point to the origin or `/client` (or `/client/v4`).
-- **Provider credentials**: Tencent expects `SecretId:SecretKey` in `keys` and optionally `token` (`X-TC-Token`) for temporary sessions. Instances with missing environment variables are marked as unconfigured and skipped automatically.
+- **Credentials & environment variables**: Tencent Yuanbao uses the Service API KEY compatibility mode (`api.wsa.cloud.tencent.com/SearchPro`, Bearer `sk-...` key created under Console → Overview → Service API KEY, e.g. `${TENCENTCLOUD_WSA_APIKEY}`). Instances with missing environment variables are marked as unconfigured and skipped automatically.
 - **Advanced options**: Set `defaultChain` and `fetchChain` to customize fallback order, or configure `limits`, `failover`, `priority`, `concurrency`, `cooldownSeconds`, and `enabled`. An xAI instance supports setting `model` (default `grok-4.7`) and `xSearch: true` to always include `x_search` (disabled by default, independent of `quality`).
 
 ## Tools

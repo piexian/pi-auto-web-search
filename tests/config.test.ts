@@ -21,7 +21,7 @@ function instance(preset: string, id = preset, extra: Record<string, unknown> = 
 	return {
 		id,
 		preset,
-		keys: preset === "anysearch" ? [] : preset === "tencent" ? ["test-id:test-key"] : ["test-key"],
+		keys: preset === "anysearch" ? [] : ["test-key"],
 		...extra,
 	};
 }
@@ -168,43 +168,31 @@ test("凭证变量缺失时标记未配置并列出变量名", () => {
 	assert.equal(ready.instances[0]?.status, "ready");
 });
 
-test("tencent 凭证按 SecretId:SecretKey 解析，格式或 token 缺失时标记未配置", () => {
+test("tencent 使用服务 API KEY（Bearer）鉴权与 api.wsa.cloud.tencent.com 默认地址", () => {
 	const loaded = resolveConfig(
 		{
 			instances: [
 				{
 					id: "tc",
 					preset: "tencent",
-					keys: ["${TENCENTCLOUD_SECRET_ID}:${TENCENTCLOUD_SECRET_KEY}"],
-					token: "${TENCENTCLOUD_SESSION_TOKEN}",
+					keys: ["${TENCENTCLOUD_WSA_APIKEY}"],
 				},
 			],
 		},
-		{
-			TENCENTCLOUD_SECRET_ID: "id-1",
-			TENCENTCLOUD_SECRET_KEY: "secret-1",
-			TENCENTCLOUD_SESSION_TOKEN: "token-1",
-		},
+		{ TENCENTCLOUD_WSA_APIKEY: "sk-wsa-1" },
 	);
-	assert.equal(loaded.instances[0]?.status, "ready");
-	assert.equal(loaded.instances[0]?.token, "token-1");
+	const tc = loaded.instances[0];
+	assert.equal(tc?.status, "ready");
+	assert.equal(tc?.baseUrl, "https://api.wsa.cloud.tencent.com");
+	assert.deepEqual(tc?.auth, { type: "bearer" });
+	assert.equal(tc?.paths.search, "/SearchPro");
 
-	const badFormat = resolveConfig({ instances: [{ id: "tc", preset: "tencent", keys: ["only-key"] }] }, {});
-	const badWarning = badFormat.instances[0]?.warnings.join(" ") ?? "";
-	assert.equal(badFormat.instances[0]?.status, "unconfigured");
-	assert.match(badWarning, /SecretId:SecretKey/);
-	assert.doesNotMatch(badWarning, /only-key/);
-
-	const missingToken = resolveConfig(
-		{
-			instances: [{ id: "tc", preset: "tencent", keys: ["id-1:secret-1"], token: "${TENCENTCLOUD_SESSION_TOKEN}" }],
-		},
+	const missing = resolveConfig(
+		{ instances: [{ id: "tc", preset: "tencent", keys: ["${TENCENTCLOUD_WSA_APIKEY}"] }] },
 		{},
 	);
-	const tokenWarning = missingToken.instances[0]?.warnings.join(" ") ?? "";
-	assert.equal(missingToken.instances[0]?.status, "unconfigured");
-	assert.match(tokenWarning, /TENCENTCLOUD_SESSION_TOKEN/);
-	assert.doesNotMatch(tokenWarning, /secret-1/);
+	assert.equal(missing.instances[0]?.status, "unconfigured");
+	assert.match(missing.instances[0]?.warnings.join(" ") ?? "", /TENCENTCLOUD_WSA_APIKEY/);
 });
 
 test("pool 多凭据给出警告并只取第一个", () => {

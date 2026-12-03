@@ -129,7 +129,7 @@ test("面板三步新建：供应商、接入模式、凭据，写入保留 JSON
 	assert.match(fake.notices.at(-1)?.message ?? "", /TAVILY_API_KEY/);
 });
 
-test("面板新建和编辑 tencent 实例时在标题给出 SecretId:SecretKey 与临时 token 说明", async (t) => {
+test("面板新建 tencent 实例时在标题给出服务 API Key 说明与环境变量示例", async (t) => {
 	const dir = mkdtempSync(join(tmpdir(), "pi-search-settings-"));
 	const configPath = join(dir, "search.json");
 	writeFileSync(configPath, '{ "instances": [] }\n', "utf8");
@@ -141,40 +141,23 @@ test("面板新建和编辑 tencent 实例时在标题给出 SecretId:SecretKey 
 		{ kind: "select", value: "tencent" },
 		{ kind: "select", value: "sdk" },
 		{ kind: "input", value: "tc" },
-		{ kind: "input", value: "${TENCENTCLOUD_SECRET_ID}:${TENCENTCLOUD_SECRET_KEY}" },
+		{ kind: "input", value: "${TENCENTCLOUD_WSA_APIKEY}" },
 		{ kind: "select", value: PANEL_CHOICES.keysDone },
-		{ kind: "input", value: "" },
 		{ kind: "select", value: undefined },
 	]);
 	await openSearchPanel(fake.ctx, { source: runtime });
 
 	assert.equal(fake.remaining(), 0);
-	const keyCall = fake.calls.find((call) => call.includes("腾讯云密钥"));
-	assert.ok(keyCall, `新建 tencent 缺少专属密钥说明标题：${fake.calls.join(" | ")}`);
-	assert.match(keyCall, /SecretId:SecretKey/);
-	assert.match(keyCall, /\$\{TENCENTCLOUD_SECRET_ID\}:\$\{TENCENTCLOUD_SECRET_KEY\}/);
-	const tokenCall = fake.calls.find((call) => call.includes("X-TC-Token"));
-	assert.ok(tokenCall, `新建 tencent 缺少临时 token 步骤：${fake.calls.join(" | ")}`);
+	const keyCall = fake.calls.find((call) => call.includes("腾讯云元宝搜索"));
+	assert.ok(keyCall, `新建 tencent 缺少专属服务 API Key 说明标题：${fake.calls.join(" | ")}`);
+	assert.match(keyCall, /服务 API KEY 方式/);
+	assert.match(keyCall, /\$\{TENCENTCLOUD_WSA_APIKEY\}/);
 
 	const created = runtime.snapshot().config.instances.find((instance) => instance.id === "tc");
 	assert.ok(created);
-	assert.equal(created.baseUrl, "https://wsa.tencentcloudapi.com");
+	assert.equal(created.baseUrl, "https://api.wsa.cloud.tencent.com");
 	assert.equal(created.status, "unconfigured");
-	assert.match(fake.notices.at(-1)?.message ?? "", /TENCENTCLOUD_SECRET_ID/);
-
-	// 编辑 tencent 实例时能看到专属密钥提示和临时 token 菜单项。
-	const h: Harness = { dir, configPath, runtime };
-	const editFake = fakeContext([
-		{ kind: "select", value: labelOf(h, "tc") },
-		{ kind: "select", value: PANEL_CHOICES.edit },
-		{ kind: "select", value: PANEL_CHOICES.token },
-		{ kind: "input", value: "${TENCENTCLOUD_SESSION_TOKEN}" },
-		{ kind: "select", value: undefined },
-	]);
-	await openSearchPanel(editFake.ctx, { source: runtime });
-	assert.equal(editFake.remaining(), 0);
-	assert.ok(editFake.menus.some((items) => items.includes(PANEL_CHOICES.token)));
-	assert.match(readFileSync(configPath, "utf8"), /"token": "\$\{TENCENTCLOUD_SESSION_TOKEN\}"/);
+	assert.match(fake.notices.at(-1)?.message ?? "", /TENCENTCLOUD_WSA_APIKEY/);
 });
 
 test("面板编辑凭据后列表打码，提示里不出现真实值", async (t) => {

@@ -8,8 +8,7 @@ import { sendJson, startMockServer } from "./mock-server.ts";
 const ENV: NodeJS.ProcessEnv = {
 	KEY_A: "key-a",
 	CF_ACCOUNT_ID: "acct-1",
-	TENCENTCLOUD_SECRET_ID: "id-env",
-	TENCENTCLOUD_SECRET_KEY: "key-env",
+	TENCENTCLOUD_WSA_APIKEY: "sk-wsa-env",
 };
 
 /** 各供应商的最小成功响应，用来确认地区参数不改变结果映射。 */
@@ -81,7 +80,7 @@ const PROVIDERS = [
 			preset: "tencent",
 			mode: "sdk",
 			baseUrl: base,
-			keys: ["${TENCENTCLOUD_SECRET_ID}:${TENCENTCLOUD_SECRET_KEY}"],
+			keys: ["${TENCENTCLOUD_WSA_APIKEY}"],
 		}),
 		response: {
 			Response: {

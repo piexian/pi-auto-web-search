@@ -5,7 +5,6 @@ import { parse, stringify } from "comment-json";
 import { assertBaseUrl } from "./base-url.ts";
 import { resolveSecret, secretVariables } from "./secrets.ts";
 import { PRESETS, isPresetId, type AuthSetting, type AuthType, type ChainKind, type Preset } from "./presets.ts";
-import { parseTencentCredential } from "./tencent-sign.ts";
 
 export type InstanceMode = "sdk" | "pool" | "proxy";
 
@@ -56,8 +55,6 @@ export interface ResolvedInstance {
 	keys: string[];
 	auth: AuthSetting;
 	accountId?: string;
-	/** 腾讯云临时凭证的会话令牌，只随请求头 X-TC-Token 发送。 */
-	token?: string;
 	/** 模型名，仅 xai 这类按模型调用的供应商使用。 */
 	model?: string;
 	/** 仅 xai 实例使用：固定是否把 x_search 加入工具列表，与 quality 无关。 */
@@ -104,7 +101,7 @@ export interface LoadedConfig {
 
 const MODES: readonly InstanceMode[] = ["sdk", "pool", "proxy"];
 
-const AUTH_TYPES: readonly AuthType[] = ["bearer", "header", "query", "body", "tencent", "none"];
+const AUTH_TYPES: readonly AuthType[] = ["bearer", "header", "query", "body", "none"];
 
 const DEFAULT_LIMITS: Limits = {
 	maxResults: 20,
@@ -198,7 +195,7 @@ function resolveAuth(value: unknown, preset: Preset, label: string): AuthSetting
 	if (!(AUTH_TYPES as readonly string[]).includes(type)) {
 		invalid(`${label}.auth.type 未知鉴权类型：${type}`);
 	}
-	if (type === "bearer" || type === "tencent" || type === "none") return { type: type as AuthType };
+	if (type === "bearer" || type === "none") return { type: type as AuthType };
 	const name = raw.name === undefined ? preset.auth.name : requiredString(raw.name, `${label}.auth.name`);
 	if (!name) invalid(`${label}.auth.name 在 ${type} 类型下必填`);
 	return { type: type as AuthType, name };
@@ -270,26 +267,6 @@ function resolveInstance(
 		} else {
 			warnings.push(missing.length ? `凭证变量未设置：${missing.join(", ")}` : "没有可用凭证");
 		}
-	} else if (auth.type === "tencent" && resolvedKeys.some((key) => parseTencentCredential(key) === undefined)) {
-		status = "unconfigured";
-		warnings.push("keys 需要 SecretId:SecretKey 格式");
-	}
-
-	// token 只用于腾讯云临时凭证；值为字面量时不回显，避免写进提示与日志。
-	let token: string | undefined;
-	if (raw.token !== undefined) {
-		const value = requiredString(raw.token, `${label}.token`);
-		// `!` 前缀与 keys 一致，表示显式不提供 token。
-		if (!value.startsWith("!")) {
-			const resolved = resolveSecret(value, env);
-			if (resolved === undefined) {
-				const missing = missingVariables([value], env);
-				warnings.push(missing.length ? `token 变量未设置：${missing.join(", ")}` : "token 未解析，检查环境变量");
-				if (auth.type === "tencent") status = "unconfigured";
-			} else {
-				token = resolved;
-			}
-		}
 	}
 
 	let accountId: string | undefined;
@@ -316,7 +293,6 @@ function resolveInstance(
 		keys,
 		auth,
 		accountId,
-		token,
 		model: raw.model === undefined ? undefined : requiredString(raw.model, `${label}.model`),
 		xSearch: booleanValue(raw.xSearch, `${label}.xSearch`, false),
 		paths: resolvePaths(raw.paths, preset, label),

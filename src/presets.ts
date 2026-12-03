@@ -1,7 +1,7 @@
 /** 供应商预设：描述一家供应商的默认接口形态，实例只声明差异项。 */
 export type PresetId = "tavily" | "exa" | "firecrawl" | "deepseek" | "xai" | "cloudflare" | "anysearch" | "tencent";
 
-export type AuthType = "bearer" | "header" | "query" | "body" | "tencent" | "none";
+export type AuthType = "bearer" | "header" | "query" | "body" | "none";
 
 export type ChainKind = "search" | "fetch";
 
@@ -106,12 +106,12 @@ export const PRESETS: Readonly<Record<PresetId, Preset>> = {
 		anonymous: true,
 		requiresAccountId: false,
 	},
-	// 腾讯云元宝搜索只提供 SearchPro 搜索接口，凭证是 SecretId:SecretKey。
+	// 腾讯云元宝搜索服务 API KEY 兼容模式，只提供 SearchPro 搜索接口。
 	tencent: {
 		id: "tencent",
-		baseUrl: "https://wsa.tencentcloudapi.com",
-		auth: { type: "tencent" },
-		paths: { search: "/" },
+		baseUrl: "https://api.wsa.cloud.tencent.com",
+		auth: { type: "bearer" },
+		paths: { search: "/SearchPro" },
 		defaultPriority: { search: 35 },
 		...NO_ACCOUNT,
 	},

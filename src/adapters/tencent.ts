@@ -1,6 +1,5 @@
 import type { ErrorClass, ResolvedInstance } from "../config.ts";
 import { ProviderError, type ProviderResponse, type RequestSpec } from "../http.ts";
-import { TENCENT_ACTION, TENCENT_VERSION } from "../tencent-sign.ts";
 import type {
 	ExtractOutput,
 	SearchAdapter,
@@ -52,8 +51,9 @@ function siteOf(params: SearchParams): string | undefined {
 /** 腾讯云业务错误码到重试分类的映射。 */
 function errorClassOf(code: string): ErrorClass {
 	if (code === "RequestLimitExceeded") return "rateLimit";
-	if (code === "UnauthorizedOperation" || code.startsWith("AuthFailure")) return "auth";
-	if (code === "ResourceUnavailable" || code.startsWith("InternalError")) return "server";
+	if (code === "UnauthorizedOperation" || code === "ResourceNotFound" || code.startsWith("AuthFailure")) return "auth";
+	if (code === "ResourceUnavailable") return "quota";
+	if (code.startsWith("InternalError")) return "server";
 	return "invalidRequest";
 }
 
@@ -105,7 +105,7 @@ function hitOf(value: unknown, params: SearchParams): SearchHit | undefined {
 	return hit;
 }
 
-/** 腾讯云元宝搜索：SecretId:SecretKey 走 TC3 签名，只提供搜索。 */
+/** 腾讯云元宝搜索：使用服务 API KEY（Bearer）调用 SearchPro，只提供搜索。 */
 export const tencentAdapter: SearchAdapter = {
 	preset: "tencent",
 	capabilities: { search: true, fetch: false },
@@ -131,7 +131,6 @@ export const tencentAdapter: SearchAdapter = {
 			path: "search",
 			method: "POST",
 			body,
-			tc: { action: TENCENT_ACTION, version: TENCENT_VERSION },
 		};
 	},
 

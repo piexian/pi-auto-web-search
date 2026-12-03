@@ -25,7 +25,7 @@
 | Exa | `exa` | 支持 | 支持 | 支持搜索质量档位、新闻分类、地区偏好与实时正文提取 |
 | Firecrawl | `firecrawl` | 支持 | 支持 | 支持网页与新闻搜索、地区偏好与实时单页抓取 |
 | AnySearch | `anysearch` | 支持 | 支持 | 可免 Key 匿名调用，适合快速上手或兜底 |
-| 腾讯云元宝搜索 | `tencent` | 支持 | 不支持 | SearchPro，内置 TC3 签名，支持信源范围（`sourceMode`）与 10/20 条档位 |
+| 腾讯云元宝搜索 | `tencent` | 支持 | 不支持 | SearchPro 服务 API KEY（Bearer）模式，支持信源范围（`sourceMode`）与 10/20 条档位 |
 | Tavily | `tavily` | 支持 | 支持 | 支持搜索深度、新闻主题与实时正文提取 |
 | Cloudflare | `cloudflare` | 支持 | 支持 | Web Search 与 Browser Rendering，支持 API Token 或 OAuth 登录 |
 | DeepSeek | `deepseek` | 支持 | 支持 | 支持官方 Search 与 Fetch 接口 |
@@ -77,13 +77,7 @@ pi -e .
   "instances": [
     { "id": "tavily", "preset": "tavily", "mode": "sdk", "keys": ["${TAVILY_API_KEY}"] },
     { "id": "xai", "preset": "xai", "mode": "sdk", "keys": ["${XAI_API_KEY}"], "model": "grok-4.7" },
-    {
-      "id": "tencent",
-      "preset": "tencent",
-      "mode": "sdk",
-      "keys": ["${TENCENTCLOUD_SECRET_ID}:${TENCENTCLOUD_SECRET_KEY}"],
-      "token": "${TENCENTCLOUD_SESSION_TOKEN}"
-    },
+    { "id": "tencent", "preset": "tencent", "mode": "sdk", "keys": ["${TENCENTCLOUD_WSA_APIKEY}"] },
     {
       "id": "cloudflare",
       "preset": "cloudflare",
@@ -100,7 +94,7 @@ pi -e .
   - `pool`：接入自带 Key 池的上游中转网关（需填写 `baseUrl`），插件侧只发一把网关 Key，轮换交给上游。
   - `proxy`：通过自定义代理转发请求（需填写 `baseUrl`），仍由插件本地做多 Key 轮换与冷却（支持添加或逐条移除多个 Key）。
 - **`baseUrl` 填写层级**：只需填到域名或反代前缀（例如 `https://proxy.example.com`），不要包含 `/search`、`/extract`、`/responses` 等具体接口路径；结尾的 `/v1`、`/v2`、`/v4` 版本段会自动归一化处理。Cloudflare 可填到 `/client` 或 `/client/v4`。
-- **特殊凭证说明**：腾讯云的 `keys` 需填写 `SecretId:SecretKey`；使用临时凭证时再补充 `token`（`X-TC-Token`）。当环境变量缺失时，对应实例会被标记为“未配置”并自动跳过，不影响其他实例。
+- **凭证与环境变量**：腾讯云元宝搜索采用服务 API KEY 兼容模式（`api.wsa.cloud.tencent.com/SearchPro`，在控制台「概览 > 服务 API KEY 方式」创建 `sk-...` 密钥，推荐使用 `${TENCENTCLOUD_WSA_APIKEY}`）。当环境变量缺失时，对应实例会被标记为“未配置”并自动跳过，不影响其他实例。
 - **高级选项**：可通过 `defaultChain` / `fetchChain` 指定搜索与抓取的回退顺序，也可配置 `limits`、`failover`、`priority`、`concurrency`、`cooldownSeconds` 与 `enabled`。xAI 实例支持配置 `model`（默认 `grok-4.7`）以及 `xSearch: true` 固定启用 `x_search`（默认关闭，不受 `quality` 影响）。
 
 ## 工具说明
