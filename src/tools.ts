@@ -729,6 +729,8 @@ export function createSearchCommand(runtime: SearchRuntime): {
 	};
 }
 
+const TEST_FETCH_URL = "https://example.com/";
+
 async function testConnection(
 	runtime: SearchRuntime,
 	instance: string | undefined,
@@ -736,12 +738,33 @@ async function testConnection(
 ): Promise<void> {
 	const started = Date.now();
 	try {
-		const { service } = runtime.snapshot();
+		const { config, service } = runtime.snapshot();
+		const target = instance === undefined
+			? config.searchChain.length === 0 && config.fetchChain.length > 0
+				? config.instances.find((item) => item.id === config.fetchChain[0])
+				: undefined
+			: config.instances.find((item) => item.id === instance);
+
+		if (target?.preset.id === "cloudflare") {
+			const response = await service.extract({
+				url: TEST_FETCH_URL,
+				...(instance === undefined ? {} : { instance }),
+			});
+			runtime.clearFailure(response.instance);
+			const lines = [
+				`连接正常：${response.instance}（${response.providerUsed}）`,
+				`抓取 ${TEST_FETCH_URL} 返回 ${response.content.length} 字符，耗时 ${formatDuration(Date.now() - started)}${response.degraded ? "，已降级" : ""}`,
+			];
+			ctx.ui.notify(lines.join("\n"), "info");
+			return;
+		}
+
 		const response = await service.search({
 			query: "pi coding agent",
 			limit: 3,
 			...(instance === undefined ? {} : { instance }),
 		});
+		runtime.clearFailure(response.instance);
 		const lines = [
 			`连接正常：${response.instance}（${response.providerUsed}）`,
 			`返回 ${response.results.length} 条，耗时 ${formatDuration(Date.now() - started)}${response.degraded ? "，已降级" : ""}`,

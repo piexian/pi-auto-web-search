@@ -712,3 +712,55 @@ test("首次无配置文件时面板直接显示 anysearch 兜底，移除后不
 	assert.deepEqual(after.searchChain, []);
 	assert.deepEqual(after.fetchChain, []);
 });
+
+test("cloudflare 连通性测试走抓取 https://example.com/，面板与 /search test 行为一致", async (t) => {
+	const server = await startMockServer((_request, response) =>
+		sendJson(response, 200, { success: true, result: "# Example Domain\n\nThis domain is for use in examples." }),
+	);
+	t.after(() => server.close());
+
+	const h = harness([
+		{
+			id: "cf-main",
+			preset: "cloudflare",
+			mode: "sdk",
+			baseUrl: server.base,
+			keys: ["cf-test-token"],
+			accountId: "acct-99",
+		},
+	]);
+	t.after(() => rmSync(h.dir, { recursive: true, force: true }));
+
+	// 1. 面板点击测试连接。
+	const uiFake = fakeContext([
+		{ kind: "select", value: labelOf(h, "cf-main") },
+		{ kind: "select", value: PANEL_CHOICES.test },
+		{ kind: "select", value: undefined },
+	]);
+	await openSearchPanel(uiFake.ctx, { source: h.runtime });
+	assert.equal(uiFake.remaining(), 0);
+	assert.equal(server.requests.length, 1);
+	assert.equal(server.requests[0]?.url.pathname, "/v4/accounts/acct-99/browser-rendering/markdown");
+	assert.deepEqual(JSON.parse(server.requests[0]?.body ?? "{}"), { url: "https://example.com/" });
+	assert.match(uiFake.notices.at(-1)?.message ?? "", /连接正常：cf-main（cloudflare）/);
+	assert.match(uiFake.notices.at(-1)?.message ?? "", /抓取 https:\/\/example\.com\//);
+
+	// 2. /search test cf-main 以及无参 /search test（仅有 cloudflare 抓取链时）同样走抓取。
+	const cmdNotices: { message: string; type?: string }[] = [];
+	const cmdCtx = {
+		mode: "tui",
+		hasUI: true,
+		ui: { notify: (message: string, type?: string) => cmdNotices.push({ message, type }) },
+	} as unknown as ExtensionCommandContext;
+	const cmd = createSearchCommand(h.runtime);
+
+	await cmd.handler("test cf-main", cmdCtx);
+	assert.equal(server.requests.length, 2);
+	assert.equal(server.requests[1]?.url.pathname, "/v4/accounts/acct-99/browser-rendering/markdown");
+	assert.match(cmdNotices.at(-1)?.message ?? "", /抓取 https:\/\/example\.com\//);
+
+	await cmd.handler("test", cmdCtx);
+	assert.equal(server.requests.length, 3);
+	assert.equal(server.requests[2]?.url.pathname, "/v4/accounts/acct-99/browser-rendering/markdown");
+	assert.match(cmdNotices.at(-1)?.message ?? "", /抓取 https:\/\/example\.com\//);
+});

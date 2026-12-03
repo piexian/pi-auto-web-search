@@ -37,6 +37,14 @@ export interface PanelService {
 		degraded: boolean;
 		results: readonly { title: string; url: string }[];
 	}>;
+	extract(request: { url: string; instance?: string }): Promise<{
+		url: string;
+		title?: string;
+		content: string;
+		instance: string;
+		providerUsed: string;
+		degraded: boolean;
+	}>;
 	poolState(instanceId: string): KeyState[];
 }
 
@@ -98,6 +106,8 @@ export const PANEL_CHOICES = {
 const PANEL_TITLE = "搜索实例";
 
 const TEST_QUERY = "pi coding agent";
+
+const TEST_FETCH_URL = "https://example.com/";
 
 const MODES: readonly InstanceMode[] = ["sdk", "pool", "proxy"];
 
@@ -471,7 +481,19 @@ async function testInstance(ctx: ExtensionCommandContext, deps: Deps, id: string
 
 	const started = Date.now();
 	try {
-		const response = await deps.source.snapshot().service.search({
+		const { service } = deps.source.snapshot();
+		if (instance.preset.id === "cloudflare") {
+			const response = await service.extract({ url: TEST_FETCH_URL, instance: id });
+			deps.source.clearFailure(id);
+			const degraded = response.degraded ? "，已降级" : "";
+			const lines = [
+				`连接正常：${response.instance}（${response.providerUsed}）`,
+				`抓取 ${TEST_FETCH_URL} 返回 ${response.content.length} 字符，耗时 ${formatDuration(Date.now() - started)}${degraded}`,
+			];
+			ctx.ui.notify(lines.join("\n"), "info");
+			return;
+		}
+		const response = await service.search({
 			query: TEST_QUERY,
 			limit: 3,
 			instance: id,
