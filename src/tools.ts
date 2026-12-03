@@ -125,8 +125,8 @@ const fetchParameters = Type.Object({
 	instance: Type.Optional(Type.String({ description: "指定实例 id，跳过默认抓取链" })),
 });
 
-/** 搜索工具的结构化输出。 */
-const searchOutput = Type.Object({
+/** 搜索成功的结构化输出。 */
+const searchSuccessOutput = Type.Object({
 	query: Type.String(),
 	instance: Type.String(),
 	providerUsed: Type.String(),
@@ -149,8 +149,8 @@ const searchOutput = Type.Object({
 	),
 });
 
-/** 抓取工具的结构化输出。 */
-const fetchOutput = Type.Object({
+/** 抓取成功的结构化输出。 */
+const fetchSuccessOutput = Type.Object({
 	url: Type.String(),
 	instance: Type.String(),
 	providerUsed: Type.String(),
@@ -163,6 +163,32 @@ const fetchOutput = Type.Object({
 	title: Type.Optional(Type.String()),
 	content: Type.String(),
 });
+
+/** 失败时的结构化输出：错误摘要、按顺序排列的尝试链与未尝试实例。 */
+const failureOutput = Type.Object({
+	error: Type.String(),
+	attempts: Type.Array(
+		Type.Object({
+			instance: Type.String(),
+			provider: Type.String(),
+			code: Type.String(),
+			status: Type.Optional(Type.Number()),
+			message: Type.String(),
+		}),
+	),
+	unattempted: Type.Array(
+		Type.Object({
+			instance: Type.String(),
+			provider: Type.String(),
+		}),
+	),
+});
+
+/** 搜索工具的结构化输出，覆盖成功结果与失败尝试链。 */
+const searchOutput = Type.Union([searchSuccessOutput, failureOutput]);
+
+/** 抓取工具的结构化输出，覆盖成功正文与失败尝试链。 */
+const fetchOutput = Type.Union([fetchSuccessOutput, failureOutput]);
 
 type SearchParams = Static<typeof searchParameters>;
 
@@ -239,11 +265,13 @@ function attemptJson(attempt: ProviderAttempt): JsonValue {
 	};
 }
 
-/** 把链上每个失败实例的原因记到运行期状态，面板按实例显示。 */
+/** 把链上每个失败实例的原因记到运行期状态，面板按实例显示；取消本身不算实例失败。 */
 function rememberFailures(runtime: SearchRuntime, error: unknown): void {
 	if (!(error instanceof ProviderError)) return;
 	if (error.attempts.length === 0) {
-		runtime.recordFailure(error.instance, failureLabel(error.code, error.status));
+		if (error.code !== "aborted") {
+			runtime.recordFailure(error.instance, failureLabel(error.code, error.status));
+		}
 		return;
 	}
 	for (const failure of error.attempts) {

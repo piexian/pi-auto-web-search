@@ -102,6 +102,17 @@ test("工具参数按计划暴露必填项与 limit 范围", () => {
 	}
 	assert.ok(search.outputSchema, "web-search 应声明 outputSchema");
 	assert.ok(fetch.outputSchema, "web-fetch 应声明 outputSchema");
+	// outputSchema 同时覆盖成功结构与失败尝试链，避免 codemode 调用方拿到的错误结构与声明脱节。
+	for (const [label, schema] of [
+		["web-search", search.outputSchema],
+		["web-fetch", fetch.outputSchema],
+	] as const) {
+		const variants = (schema as { anyOf?: { properties?: Record<string, unknown> }[] }).anyOf;
+		assert.equal(variants?.length, 2, `${label} outputSchema 应包含成功与失败两个分支`);
+		assert.ok(variants?.[0]?.properties && "providerUsed" in variants[0].properties, `${label} 成功分支应声明 providerUsed`);
+		assert.ok(variants?.[1]?.properties && "attempts" in variants[1].properties, `${label} 失败分支应声明 attempts`);
+		assert.ok(variants?.[1]?.properties && "unattempted" in variants[1].properties, `${label} 失败分支应声明 unattempted`);
+	}
 });
 
 test("真实本地服务上搜索返回统一结果与渲染摘要", async (t) => {
@@ -223,6 +234,60 @@ test("全部实例失败时返回错误与逐项原因，不返回空结果", as
 	assert.match(render(tool.renderResult!(result, renderOptions(false), theme, {} as never)), /失败/);
 });
 
+test("单实例失败与提前终止 failover 都在工具输出保留尝试链与未尝试实例", async (t) => {
+	const first = await startMockServer((_request, response) => sendJson(response, 500, { detail: "boom" }));
+	const second = await startMockServer((_request, response) =>
+		sendJson(response, 200, searchBody([{ title: "unused", url: "https://example.com/unused" }])),
+	);
+	t.after(() => first.close());
+	t.after(() => second.close());
+
+	const single = harness([anysearchInstance("only", first.base)]);
+	t.after(() => rmSync(single.dir, { recursive: true, force: true }));
+	const singleResult = await createSearchTool(single.runtime).execute(
+		"call-single",
+		{ query: "q" },
+		undefined,
+		undefined,
+		TOOL_CONTEXT,
+	);
+	assert.equal(singleResult.isError, true);
+	const singleStructured = singleResult.structuredContent as {
+		attempts: { instance: string; provider: string; code: string; status?: number }[];
+		unattempted: { instance: string; provider: string }[];
+	};
+	assert.deepEqual(
+		singleStructured.attempts.map((item) => `${item.instance}:${item.provider}:${item.code}:${item.status}`),
+		["only:anysearch:server:500"],
+	);
+	assert.deepEqual(singleStructured.unattempted, []);
+	assert.match(textOf(singleResult.content), /尝试链：only（anysearch）server 500/);
+
+	const stopped = harness([anysearchInstance("a", first.base), anysearchInstance("b", second.base)], {
+		defaultChain: ["a", "b"],
+		failover: { enabled: false },
+	});
+	t.after(() => rmSync(stopped.dir, { recursive: true, force: true }));
+	const stoppedResult = await createSearchTool(stopped.runtime).execute(
+		"call-stopped",
+		{ query: "q" },
+		undefined,
+		undefined,
+		TOOL_CONTEXT,
+	);
+	assert.equal(stoppedResult.isError, true);
+	const stoppedStructured = stoppedResult.structuredContent as {
+		attempts: { instance: string; provider: string }[];
+		unattempted: { instance: string; provider: string }[];
+	};
+	assert.deepEqual(
+		stoppedStructured.attempts.map((item) => `${item.instance}:${item.provider}`),
+		["a:anysearch"],
+	);
+	assert.deepEqual(stoppedStructured.unattempted, [{ instance: "b", provider: "anysearch" }]);
+	assert.equal(second.requests.length, 0);
+});
+
 test("没有可用实例时提示去 /search 配置", async (t) => {
 	const { dir, runtime } = harness([]);
 	t.after(() => rmSync(dir, { recursive: true, force: true }));
@@ -266,6 +331,7 @@ test("取消后请求停止并返回取消提示", async (t) => {
 	assert.equal(textOf(result.content), "请求已取消");
 	const cancelled = result.structuredContent as { attempts: unknown[] };
 	assert.deepEqual(cancelled.attempts, []);
+	assert.equal(runtime.lastFailure("slow"), undefined);
 	assert.equal(server.requests.length, 1);
 	assert.equal(await waitFor(() => closed), true);
 });
