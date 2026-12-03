@@ -1,4 +1,4 @@
-/** 结尾的版本段，如 /v1、/v2、/v1beta；预制板路径自己带着版本段，base 里重复会拼出双份。 */
+/** 结尾的版本段，如 /v1、/v2、/v1beta；预设路径本身带版本段，base 里重复会拼出双份。 */
 const VERSION_SEGMENT_RE = /\/v\d+[a-z0-9]*$/i;
 
 /** 解析 base 地址，只接受 http(s)、无内嵌凭据、无查询串与 fragment。 */
@@ -32,7 +32,7 @@ export function assertBaseUrl(value: string, label: string): string {
 	return canonicalBase(value);
 }
 
-/** 拼接 base 与预制板路径，路径以预制板为准。 */
+/** 拼接 base 与预设路径，路径以预设为准。 */
 export function joinUrl(base: string, path: string): string {
 	const normalized = canonicalBase(base);
 	const suffix = path.startsWith("/") ? path : `/${path}`;

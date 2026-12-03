@@ -94,19 +94,19 @@ const searchParameters = Type.Object({
 	chain: Type.Optional(Type.Array(Type.String(), { description: "临时覆盖实例顺序" })),
 	limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 20, description: "结果条数，默认 10，上限 20" })),
 	quality: Type.Optional(
-		stringEnum(["basic", "advanced", "deep"] as const, "搜索质量档位，默认 basic，各供应商按自身能力映射"),
+		stringEnum(["basic", "advanced", "deep"] as const, "搜索深度或推理档位，默认 basic，各供应商按自身能力映射"),
 	),
 	sourceMode: Type.Optional(
 		stringEnum(
 			["public", "authoritative", "mixed"] as const,
-			"信源范围，默认不传按供应商默认信源；腾讯映射官方 Mode 0/1/2",
+			"信源范围，默认按供应商默认信源；腾讯云对应官方 Mode（0 公开 / 1 权威 / 2 混合）",
 		),
 	),
 	topic: Type.Optional(
 		stringEnum(["general", "news"] as const, "搜索主题，默认不传；news 映射各供应商的新闻入口"),
 	),
 	country: Type.Optional(
-		Type.String({ description: "结果地区偏好，ISO 3166-1 alpha-2 两字母代码，如 US、JP；只影响排序偏置" }),
+		Type.String({ description: "地区偏好，ISO 3166-1 alpha-2 两字母代码（如 US、JP），仅影响结果排序偏置" }),
 	),
 	domains: Type.Optional(Type.Array(Type.String(), { description: "只保留这些域名" })),
 	excludeDomains: Type.Optional(Type.Array(Type.String(), { description: "排除这些域名" })),
@@ -379,7 +379,7 @@ export function createSearchTool(runtime: SearchRuntime): ToolDefinition<typeof 
 	return {
 		name: "web-search",
 		label: "Web Search",
-		description: "搜索互联网，结果是带实例来源的统一格式；失败会说明原因，不会返回空结果。",
+		description: "搜索互联网并返回带供应商来源的统一结果；支持多实例自动故障切换，失败时返回尝试链与原因。",
 		promptSnippet: "Search the web through the configured provider chain",
 		promptGuidelines: [
 			"Use web-search for internet searches and cite the returned urls.",
@@ -467,7 +467,7 @@ export function createFetchTool(runtime: SearchRuntime): ToolDefinition<typeof f
 	return {
 		name: "web-fetch",
 		label: "Web Fetch",
-		description: "抓取单个网页的正文；默认返回 markdown，可转纯文本。",
+		description: "抓取单个网页正文，默认返回实时 Markdown，可转换为纯文本；支持多实例自动故障切换。",
 		promptSnippet: "Fetch a web page as markdown or plain text",
 		parameters: fetchParameters,
 		outputSchema: fetchOutput,

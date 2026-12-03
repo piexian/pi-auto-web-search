@@ -2,34 +2,36 @@
 
 [English](./README_EN.md) | 中文
 
-pi 编码代理的搜索扩展，注册 `web-search`、`web-fetch` 和 `/search`。
+面向 pi 编码代理的多供应商联网搜索与网页正文抓取扩展，注册 `web-search`、`web-fetch` 工具与 `/search` 配置命令。
 
-## 功能
+支持把多家搜索与抓取服务接成统一入口：请求失败时自动切换到下一个实例，单个实例支持多 Key 轮换与冷却，既可以直连官方 API，也可以接入自建中转或代理。
 
-| 功能 | 支持 |
+## 核心能力
+
+| 能力 | 说明 |
 | --- | --- |
-| 多供应商搜索 | 支持 |
-| 搜索链与抓取链 | 支持 |
-| 凭证池、冷却与故障切换 | 支持 |
-| 直连、池、代理模式 | 支持 |
-| JSONC 配置与环境变量 | 支持 |
-| TUI 设置面板 | 支持 |
-| Cloudflare OAuth PKCE | 支持 |
+| 统一搜索与抓取 | 提供 `web-search`（联网搜索）和 `web-fetch`（单页正文提取，支持 Markdown 与纯文本） |
+| 多实例自动故障切换 | 按默认优先级或自定义顺序依次尝试，遇到限流、额度不足、超时或服务异常自动切到下一个实例 |
+| 多 Key 轮换与冷却 | 单实例可配置多个 API Key，失败自动冷却并切换，同时限制并发请求数 |
+| 多种接入方式 | 支持直连官方（`sdk`）、上游密钥池网关（`pool`）和自定义代理转发（`proxy`） |
+| 实时正文策略 | 搜索和抓取正文默认优先获取最新页面内容，避免返回过时缓存 |
+| JSONC 配置与面板 | 使用 `~/.pi/agent/search.json`（保留注释与 `${VAR}` 环境变量），并提供交互式 `/search` TUI 面板 |
+| Cloudflare OAuth | 支持 Cloudflare 授权码 + PKCE 登录、自动刷新与登出撤销，令牌文件权限 `0600` |
 
-## 供应商
+## 支持的供应商
 
-| 供应商 | 预制板 | `web-search` | `web-fetch` | 备注 |
+| 供应商 | `preset` 值 | `web-search` | `web-fetch` | 说明 |
 | --- | --- | --- | --- | --- |
-| Exa | `exa` | 支持 | 支持 | `/search`、`/contents` |
-| Firecrawl | `firecrawl` | 支持 | 支持 | `/v2/search`、`/v2/scrape` |
-| AnySearch | `anysearch` | 支持 | 支持 | 可匿名调用 |
-| Tencent Yuanbao | `tencent` | 支持 | 不支持 | SearchPro；10/20 条档位 |
-| Tavily | `tavily` | 支持 | 支持 | `/search`、`/extract` |
-| Cloudflare | `cloudflare` | 支持 | 支持 | Web Search、Browser Rendering |
-| DeepSeek | `deepseek` | 支持 | 支持 | Search、Fetch |
-| xAI | `xai` | 支持 | 不支持 | Responses API 的 `web_search` |
+| Exa | `exa` | 支持 | 支持 | 支持搜索质量档位、新闻分类、地区偏好与实时正文提取 |
+| Firecrawl | `firecrawl` | 支持 | 支持 | 支持网页与新闻搜索、地区偏好与实时单页抓取 |
+| AnySearch | `anysearch` | 支持 | 支持 | 可免 Key 匿名调用，适合快速上手或兜底 |
+| 腾讯云元宝搜索 | `tencent` | 支持 | 不支持 | SearchPro，内置 TC3 签名，支持信源范围（`sourceMode`）与 10/20 条档位 |
+| Tavily | `tavily` | 支持 | 支持 | 支持搜索深度、新闻主题与实时正文提取 |
+| Cloudflare | `cloudflare` | 支持 | 支持 | Web Search 与 Browser Rendering，支持 API Token 或 OAuth 登录 |
+| DeepSeek | `deepseek` | 支持 | 支持 | 支持官方 Search 与 Fetch 接口 |
+| xAI | `xai` | 支持 | 不支持 | 基于 Responses API `web_search`，实例配置 `xSearch: true` 时固定附加 `x_search` |
 
-`web-fetch` 支持 `markdown` 和 `text`。xAI 使用 Responses API 的 `web_search`，实例设置 `xSearch: true` 时固定追加 `x_search`，与 `quality` 无关。
+`web-fetch` 支持输出 `markdown`（默认）和 `text`；超过 12,000 字符的正文会自动截断并附带提示。
 
 ## 安装
 
@@ -37,13 +39,13 @@ pi 编码代理的搜索扩展，注册 `web-search`、`web-fetch` 和 `/search`
 pi install npm:pi-auto-web-search
 ```
 
-或从 git 安装：
+或从 GitHub 安装：
 
 ```bash
 pi install git:github.com/piexian/pi-auto-web-search
 ```
 
-本地开发或直接加载：
+本地开发或临时加载：
 
 ```bash
 pi install ./pi-auto-web-search
@@ -54,11 +56,11 @@ pi -e .
 
 ## 配置
 
-默认配置文件：`~/.pi/agent/search.json`。使用 `PI_SEARCH_CONFIG` 可指定其他路径。配置使用 JSONC，注释、BOM 和换行符会保留。
+默认配置文件路径为 `~/.pi/agent/search.json`，可通过环境变量 `PI_SEARCH_CONFIG` 指定其他路径。文件按 JSONC 解析，保存时保留注释、BOM 和原有换行符。
 
-最小匿名配置：
+### 最小配置（免 Key 体验）
 
-```json
+```jsonc
 {
   "instances": [
     { "id": "anysearch", "preset": "anysearch", "mode": "sdk", "keys": [] }
@@ -66,9 +68,9 @@ pi -e .
 }
 ```
 
-带凭证的实例使用环境变量：
+### 多供应商配置示例
 
-```json
+```jsonc
 {
   "instances": [
     { "id": "tavily", "preset": "tavily", "mode": "sdk", "keys": ["${TAVILY_API_KEY}"] },
@@ -91,107 +93,85 @@ pi -e .
 }
 ```
 
-腾讯云的 `keys` 必须是 `SecretId:SecretKey`；临时凭证可使用 `token`。凭证缺失时实例会标记为未配置。
+- **接入模式（`mode`）**：
+  - `sdk`：直连供应商官方地址，插件本地负责多 Key 轮换与冷却。
+  - `pool`：接入自带 Key 池的上游中转网关（需填写 `baseUrl`），插件侧只发一把网关 Key，轮换交给上游。
+  - `proxy`：通过自定义代理转发请求（需填写 `baseUrl`），仍由插件本地做多 Key 轮换与冷却。
+- **特殊凭证说明**：腾讯云的 `keys` 需填写 `SecretId:SecretKey`；使用临时凭证时再补充 `token`。当环境变量缺失时，对应实例会被标记为“未配置”并自动跳过，不影响其他实例。
+- **高级选项**：可通过 `defaultChain` / `fetchChain` 指定搜索与抓取的回退顺序，也可配置 `limits`、`failover`、`priority`、`concurrency`、`cooldownSeconds` 与 `enabled`。xAI 实例支持设置 `xSearch: true` 固定启用 `x_search`（默认关闭，不受 `quality` 影响）。
 
-`mode` 可选 `sdk`、`pool`、`proxy`。`pool` 和 `proxy` 需要配置 `baseUrl`。可以用 `defaultChain` 和 `fetchChain` 指定链顺序，也可以设置 `limits`、`failover`、`priority`、`concurrency`、`cooldownSeconds` 和 `enabled`。xAI 实例可用 `xSearch: true` 固定启用 `x_search`，默认 `false`。
-
-## 工具参数
+## 工具说明
 
 ### `web-search`
 
 | 参数 | 说明 |
 | --- | --- |
 | `query` | 必填，搜索关键词 |
-| `instance` | 指定实例 |
-| `chain` | 临时指定实例顺序 |
-| `limit` | 1–20，默认 10 |
-| `domains` | 域名白名单 |
-| `excludeDomains` | 域名黑名单 |
-| `freshness` | `day`、`week`、`month`、`year` |
-| `contents` | `none`、`summary`、`markdown` |
-| `answer` | 请求供应商整理答案 |
-| `quality` | `basic`、`advanced`、`deep`，默认 `basic`；各供应商按自身字段映射 |
-| `sourceMode` | `public`、`authoritative`、`mixed`，默认不传；腾讯映射官方 `Mode`，其余供应商没有原生字段 |
-| `topic` | `general`、`news`，默认不传；`news` 映射各供应商的新闻入口 |
-| `country` | ISO 3166-1 alpha-2 两字母代码，默认不传；只做结果地区偏好，不做硬地域过滤 |
+| `instance` | 指定单个实例 ID，跳过默认回退顺序 |
+| `chain` | 仅本次调用覆盖实例尝试顺序 |
+| `limit` | 结果条数，范围 1–20，默认 10 |
+| `domains` | 仅保留指定域名下的结果 |
+| `excludeDomains` | 排除指定域名下的结果 |
+| `freshness` | 时间范围：`day`、`week`、`month`、`year` |
+| `contents` | 正文返回形式：`none`、`summary`、`markdown` |
+| `answer` | 请求供应商附带整理后的答案（仅部分供应商支持） |
+| `quality` | 搜索深度或推理档位：`basic`（默认）、`advanced`、`deep` |
+| `sourceMode` | 信源范围：`public`、`authoritative`、`mixed`（默认不传） |
+| `topic` | 搜索主题：`general`、`news`（默认不传） |
+| `country` | 地区偏好，ISO 3166-1 alpha-2 两字母代码（如 `US`、`JP`），只影响排序偏置 |
 
-质量档位映射：
+#### 跨供应商参数映射
 
-| `quality` | Exa `type` | Tavily `search_depth` | xAI `reasoning.effort` |
-| --- | --- | --- | --- |
-| `basic` | `lite` | `basic` | `low` |
-| `advanced` | `auto` | `advanced` | `medium` |
-| `deep` | `deep` | `advanced` | `high` |
+- **搜索质量（`quality`）**：
 
-Firecrawl、DeepSeek、Cloudflare、AnySearch、Tencent 没有质量字段，请求不带该参数；`advanced` 与 `deep` 会在 `notes` 里说明降级。Exa 的 `lite` 不接受 `contents.maxAgeHours`，请求正文时省掉 `type` 并按 `auto` 请求，同样写入 `notes`。
+  | `quality` | Exa `type` | Tavily `search_depth` | xAI `reasoning.effort` |
+  | --- | --- | --- | --- |
+  | `basic` | `lite` | `basic` | `low` |
+  | `advanced` | `auto` | `advanced` | `medium` |
+  | `deep` | `deep` | `advanced` | `high` |
 
-信源范围映射：
+  Firecrawl、DeepSeek、Cloudflare、AnySearch 与腾讯云没有原生质量参数，请求时不发送该字段，在 `advanced` / `deep` 下会在 `notes` 中注明降级。Exa `lite` 不支持同时指定实时正文参数，请求正文时自动按 `auto` 发起并在 `notes` 说明。
 
-| `sourceMode` | Tencent `Mode` |
-| --- | --- |
-| 不传 | `0` |
-| `public` | `0` |
-| `authoritative` | `1` |
-| `mixed` | `2` |
+- **信源范围（`sourceMode`）**：腾讯云映射官方 `Mode`（不传或 `public` → `0` 公开网页、`authoritative` → `1` 权威垂直信源、`mixed` → `2` 混合）。其余供应商无原生字段，照常执行并在 `notes` 说明降级；xAI 将其写入提示词作为软约束，不额外写 `notes`。
 
-腾讯按官方语义映射 `Mode`：`0` 公开网页、`1` 优质权威垂直信源、`2` 混合，不传时仍请求 `0`。其余供应商没有信源范围字段，请求不带该参数，结果照常返回并在 `notes` 说明降级；xAI 把信源范围写进提示词作为软约束，不写 `notes`。
+- **搜索主题（`topic`）**：`general` 与不传等价；`news` 分别映射到 Tavily `topic: "news"`、Exa `category: "news"`、Firecrawl `sources: ["news"]`（解析 `data.news`）以及腾讯云 `Industry: "news"`。DeepSeek、Cloudflare、AnySearch 在 `notes` 说明降级；xAI 走提示词软约束。
 
-主题映射：
+- **地区偏好（`country`）**：按 ISO 3166-1 alpha-2 校验并统一为大写，非法值直接拒绝且不发请求。原生映射到 Exa `userLocation.country` 与 Firecrawl `country`（两者均为排序偏置，非硬地域过滤）；Tavily 仅接受国家全名枚举，不发该字段并在 `notes` 说明降级；DeepSeek、Cloudflare、AnySearch、腾讯云在 `notes` 说明降级；xAI 走提示词软约束。
 
-| `topic` | Tavily `topic` | Exa `category` | Firecrawl `sources` | Tencent `Industry` |
-| --- | --- | --- | --- | --- |
-| 不传 | 不带 | 不带 | `["web"]` | 不带 |
-| `general` | 不带 | 不带 | `["web"]` | 不带 |
-| `news` | `news` | `news` | `["news"]` | `news` |
-
-`general` 与不传等价，各供应商都按自己的默认主题请求，不额外发字段。Firecrawl 的 `news` 源把结果放在 `data.news`，摘要取 `snippet`，时间取 `date`。DeepSeek、Cloudflare、AnySearch 没有主题字段，请求不带该参数也不改 `query`，`news` 在 `notes` 说明降级；xAI 把新闻主题写进提示词作为软约束，不写 `notes`。
-
-地区映射：
-
-| `country` | Exa `userLocation` | Firecrawl `country` | Tavily `country` |
-| --- | --- | --- | --- |
-| 不传 | 不带 | 不带 | 不带 |
-| `JP` | `{ "country": "JP" }` | `JP` | 不带，只接受国家全名 |
-
-`country` 统一按 ISO 3166-1 alpha-2 校验并规范为大写，非法值直接拒绝、不发请求。它只表达结果地区偏好：Exa 的 `userLocation.country` 本地化结果，Firecrawl 的 `country` 做地域加权，都不构成硬地域过滤；Exa 的 `lite` 也接受 `userLocation`。Tavily 的 `country` 只接受国家全名枚举（如 `united states`）且仅在 `topic=general` 生效，因此不发该字段，在 `notes` 说明降级。DeepSeek、Cloudflare、AnySearch、腾讯没有地区字段，请求不带该参数也不改 `query`，在 `notes` 说明降级；xAI 把地区写进提示词作为软约束，不写 `notes`。
-
-### 实时正文
-
-正文默认按实时抓取，缓存年龄不开放成工具参数。Tavily 固定发送 `max_age_hours: 0`；Exa 请求正文时固定发送 `contents.maxAgeHours: 0`，`/contents` 抓取同样如此；Firecrawl 的搜索 `scrapeOptions` 与单页 `scrape` 都固定发送 `maxAge: 0`（毫秒，官方默认缓存 2 天）。xAI 没有发布时间字段，`freshness` 和优先当前来源的要求都写进提示词，不跳过实例也不写 `notes`。
+- **实时正文**：正文默认按实时抓取，不对外暴露缓存时长参数。Tavily 固定传 `max_age_hours: 0`；Exa 在请求正文与 `/contents` 时固定传 `contents.maxAgeHours: 0`；Firecrawl 搜索与单页抓取固定传 `maxAge: 0`；xAI 通过提示词要求优先最新来源并传递 `freshness` 时间窗口。
 
 ### `web-fetch`
 
 | 参数 | 说明 |
 | --- | --- |
-| `url` | 必填，HTTP(S) 地址 |
-| `format` | `markdown` 或 `text`，默认 `markdown` |
-| `instance` | 指定实例 |
+| `url` | 必填，要抓取的 HTTP(S) 地址 |
+| `format` | 输出格式：`markdown`（默认）或 `text` |
+| `instance` | 指定单个实例 ID，跳过默认抓取顺序 |
 
-正文超过 12000 个字符时会截断并附加说明。
+## 返回格式与失败排查
 
-## 输出
+两个工具都返回 `content`（模型可读文本）、`details`（TUI 摘要）和 `structuredContent`（结构化数据）：
 
-两个工具都返回 `content`、`details` 与 `structuredContent`。`structuredContent` 里的 `instance` 与 `providerUsed` 是实际响应的实例与供应商，搜索的每条结果同样带这两个字段；`details` 供 TUI 摘要使用，显示实例与供应商；`degraded` 表示链上换过实例，`notes` 记录参数降级的原因。
-
-失败时返回 `isError`：文本以“尝试链”列出每次尝试的实例、供应商与错误分类，`structuredContent` 给出 `error`、按顺序排列的 `attempts`（`instance`、`provider`、`code`、`status`、`message`）与未尝试的 `unattempted`（`instance`、`provider`）。配置或参数错误没有发出请求，`attempts` 为空且不编造供应商；请求取消只报“请求已取消”，不计入尝试链。
+- **成功时**：`structuredContent` 与 `details` 都包含实际响应的 `instance` 与 `providerUsed`，每条搜索结果同样带有这两个字段；`degraded` 标明是否发生过实例切换，`notes` 记录参数降级说明。
+- **失败时**：返回 `isError: true`，文本以“尝试链”按顺序展示每次尝试的实例、供应商与错误分类，`structuredContent` 提供 `error`、`attempts`（`instance`、`provider`、`code`、`status`、`message`）与未尝试的 `unattempted`（`instance`、`provider`）。配置或参数错误不会发出请求，`attempts` 为空；取消请求仅返回“请求已取消”，不计入尝试链。
 
 ## 命令
 
 ```text
-/search               打开设置面板
-/search status        查看实例状态和搜索、抓取链
-/search test [实例]   发起一次真实请求
+/search               打开交互式设置面板
+/search status        查看实例状态以及搜索、抓取顺序
+/search test [实例]   发起一次连通性测试请求
 ```
 
-## 文件
+## 相关文件
 
-| 文件 | 用途 |
+| 路径 / 变量 | 用途 |
 | --- | --- |
-| `~/.pi/agent/search.json` | 搜索配置 |
-| `PI_SEARCH_CONFIG` | 覆盖配置路径 |
-| `~/.pi/agent/search-oauth.json` | Cloudflare OAuth 令牌，权限 0600 |
+| `~/.pi/agent/search.json` | 默认配置文件 |
+| `PI_SEARCH_CONFIG` | 覆盖配置文件路径的环境变量 |
+| `~/.pi/agent/search-oauth.json` | Cloudflare OAuth 令牌存储文件（权限 `0600`） |
 
-## 检查
+## 开发检查
 
 ```bash
 npm ci

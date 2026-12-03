@@ -58,7 +58,7 @@ export interface ResolvedInstance {
 	accountId?: string;
 	/** 腾讯云临时凭证的会话令牌，只随请求头 X-TC-Token 发送。 */
 	token?: string;
-	/** 模型名，仅 xai 这类按模型调用的预制板使用。 */
+	/** 模型名，仅 xai 这类按模型调用的供应商使用。 */
 	model?: string;
 	/** 仅 xai 实例使用：固定是否把 x_search 加入工具列表，与 quality 无关。 */
 	xSearch: boolean;
@@ -233,7 +233,7 @@ function resolveInstance(value: unknown, index: number, env: NodeJS.ProcessEnv):
 	const id = requiredString(raw.id, `${label}.id`);
 	if (!/^[A-Za-z0-9_-]+$/.test(id)) invalid(`${label}.id 只能包含字母、数字、下划线和短横线：${id}`);
 	const presetId = requiredString(raw.preset, `${label}.preset`);
-	if (!isPresetId(presetId)) invalid(`${label}.preset 未知预制板：${presetId}`);
+	if (!isPresetId(presetId)) invalid(`${label}.preset 未知供应商预设：${presetId}`);
 	const preset = PRESETS[presetId];
 	const mode = resolveMode(raw.mode, label);
 	const explicitBase = raw.baseUrl === undefined ? undefined : requiredString(raw.baseUrl, `${label}.baseUrl`);

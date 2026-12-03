@@ -1,4 +1,4 @@
-/** 预制板：一家供应商的固定形状，实例只声明差异项。 */
+/** 供应商预设：描述一家供应商的默认接口形态，实例只声明差异项。 */
 export type PresetId = "tavily" | "exa" | "firecrawl" | "deepseek" | "xai" | "cloudflare" | "anysearch" | "tencent";
 
 export type AuthType = "bearer" | "header" | "query" | "body" | "tencent" | "none";
@@ -15,17 +15,17 @@ export interface Preset {
 	baseUrl: string;
 	auth: AuthSetting;
 	paths: Record<string, string>;
-	/** 预制板在默认链上的位置；缺一条表示该链默认不参与。 */
+	/** 供应商在默认链上的位置；缺一条表示该链默认不参与。 */
 	defaultPriority: Partial<Record<ChainKind, number>>;
-	/** 预制板允许零凭证（匿名额度）。 */
+	/** 供应商允许零凭证（匿名额度）。 */
 	anonymous: boolean;
-	/** 预制板要求账号 id，缺失时先标记待回填。 */
+	/** 供应商要求账号 id，缺失时先标记待回填。 */
 	requiresAccountId: boolean;
 }
 
 const NO_ACCOUNT = { anonymous: false, requiresAccountId: false };
 
-/** 八个预制板的默认地址、鉴权、端点与默认链位置。 */
+/** 八家内置供应商预设的默认地址、鉴权、端点与默认链位置。 */
 export const PRESETS: Readonly<Record<PresetId, Preset>> = {
 	tavily: {
 		id: "tavily",

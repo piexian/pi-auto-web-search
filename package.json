@@ -1,7 +1,7 @@
 {
   "name": "pi-auto-web-search",
   "version": "0.1.0",
-  "description": "pi 编码代理的通用搜索扩展：多供应商、多实例、可直连或走代理",
+  "description": "Multi-provider web search and page fetch extension for pi coding agent — failover, key pools, proxy support, and TUI settings",
   "keywords": [
     "pi-package",
     "pi-extension",

@@ -34,13 +34,13 @@ function tempPath(name = "search.json"): string {
 	return join(mkdtempSync(join(tmpdir(), "pi-search-config-")), name);
 }
 
-test("默认搜索链与抓取链按预制板位置排序", () => {
+test("默认搜索链与抓取链按供应商预设位置排序", () => {
 	const loaded = resolveConfig({ instances: allPresetInstances() }, {});
 	assert.deepEqual(loaded.searchChain, ["exa", "firecrawl", "anysearch", "tencent", "tavily", "deepseek", "xai"]);
 	assert.deepEqual(loaded.fetchChain, ["exa", "cloudflare", "firecrawl", "anysearch", "tavily", "deepseek"]);
 });
 
-test("预制板默认不参与的链被跳过", () => {
+test("供应商默认不参与的链被跳过", () => {
 	const loaded = resolveConfig({ instances: allPresetInstances() }, {});
 	assert.ok(!loaded.searchChain.includes("cloudflare"));
 	assert.ok(!loaded.fetchChain.includes("xai"));
@@ -104,7 +104,7 @@ test("显式链只保留已配置且已启用的实例", () => {
 	assert.deepEqual(loaded.fetchChain, []);
 });
 
-test("实例 priority 覆盖预制板位置，同一预制板仍按配置顺序", () => {
+test("实例 priority 覆盖预设位置，同一供应商仍按配置顺序", () => {
 	const loaded = resolveConfig(
 		{
 			instances: [
@@ -233,7 +233,7 @@ test("校验 id 重复、未知 preset、未知 mode、pool 缺 baseUrl", () => 
 	);
 	assert.throws(
 		() => resolveConfig({ instances: [{ id: "x", preset: "brave", keys: ["k"] }] }, {}),
-		/未知预制板：brave/,
+		/未知供应商预设：brave/,
 	);
 	assert.throws(
 		() => resolveConfig({ instances: [instance("tavily", "x", { mode: "grpc" })] }, {}),

@@ -186,7 +186,7 @@ async function manageInstance(ctx: ExtensionCommandContext, deps: Deps, id: stri
 	else if (action === PANEL_CHOICES.remove) await removeInstance(ctx, deps, id);
 }
 
-/** 三步新建：预制板 → 模式 → 凭据与相关字段。 */
+/** 三步新建：供应商 → 接入模式 → 凭据与相关字段。 */
 async function createInstance(ctx: ExtensionCommandContext, deps: Deps): Promise<void> {
 	const presetId = await choosePreset(ctx);
 	if (presetId === undefined) return;
@@ -268,7 +268,7 @@ async function editInstance(ctx: ExtensionCommandContext, deps: Deps, id: string
 	}
 
 	if (field === PANEL_CHOICES.baseUrl) {
-		const text = await ctx.ui.input("新 baseUrl（留空恢复预制板默认地址）", instance.baseUrl);
+		const text = await ctx.ui.input("新 baseUrl（留空恢复供应商默认地址）", instance.baseUrl);
 		if (text === undefined) return;
 		commit(ctx, deps, `已更新 ${id} 的 baseUrl`, (file) => {
 			const raw = rawInstance(file, id);
@@ -412,20 +412,20 @@ function createdSummary(instance: ResolvedInstance | undefined): string {
 
 async function choosePreset(ctx: ExtensionCommandContext): Promise<PresetId | undefined> {
 	const ids = Object.keys(PRESETS);
-	const choice = await ctx.ui.select("预制板", ids);
+	const choice = await ctx.ui.select("供应商", ids);
 	return choice !== undefined && isPresetId(choice) ? choice : undefined;
 }
 
 async function chooseMode(ctx: ExtensionCommandContext): Promise<InstanceMode | undefined> {
 	const choice = await ctx.ui.select(
-		"模式（sdk 用预制板默认地址；pool / proxy 需要 baseUrl）",
+		"接入模式（sdk 直连官方；pool 上游密钥池需 baseUrl；proxy 自定义代理需 baseUrl）",
 		[...MODES],
 	);
 	const mode = MODES.find((item) => item === choice);
 	return mode;
 }
 
-/** 建议的实例 id：预制板加序号，跳过已占用的。 */
+/** 建议的实例 id：供应商名加序号，跳过已占用的。 */
 function suggestId(presetId: PresetId, used: readonly string[]): string {
 	const taken = new Set(used);
 	let index = 1;

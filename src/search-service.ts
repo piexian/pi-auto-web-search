@@ -311,7 +311,7 @@ export class SearchService {
 		return adapter;
 	}
 
-	/** 预制板没有抓取接口时返回缺失的能力名，供 resolveChain 跳过或报错。 */
+	/** 供应商没有抓取接口时返回缺失的能力名，供 resolveChain 跳过或报错。 */
 	private fetchGap(instance: ResolvedInstance): string[] {
 		return this.adapterFor(instance).capabilities.fetch ? [] : ["抓取"];
 	}

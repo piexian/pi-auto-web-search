@@ -2,34 +2,36 @@
 
 [中文](./README.md) | English
 
-A search extension for the pi coding agent. It registers `web-search`, `web-fetch`, and `/search`.
+A multi-provider web search and page fetch extension for the pi coding agent. It registers `web-search`, `web-fetch`, and the `/search` configuration command.
 
-## Features
+Connect multiple search and scraping services behind one interface with automatic instance failover, per-instance API key rotation and cooldowns, and support for direct APIs, upstream key-pool gateways, or custom proxies.
 
-| Feature | Support |
+## Highlights
+
+| Capability | Description |
 | --- | --- |
-| Multi-provider search | Yes |
-| Search and fetch chains | Yes |
-| Credential pools, cooldowns, and failover | Yes |
-| Direct, pool, and proxy modes | Yes |
-| JSONC configuration and environment variables | Yes |
-| TUI settings panel | Yes |
-| Cloudflare OAuth PKCE | Yes |
+| Unified search & fetch | Provides `web-search` for web queries and `web-fetch` for single-page Markdown or plain text extraction |
+| Automatic failover | Tries configured instances in priority or custom order and switches on rate limits, quota errors, timeouts, or server failures |
+| Key rotation & cooldowns | Supports multiple API keys per instance with automatic failure cooldowns and per-instance concurrency limits |
+| Flexible connection modes | Supports direct vendor APIs (`sdk`), upstream key-pool gateways (`pool`), and custom proxies (`proxy`) |
+| Live content by default | Requests fresh page content instead of stale cached copies whenever providers expose freshness controls |
+| JSONC config & TUI panel | Reads `~/.pi/agent/search.json` (preserving comments and `${VAR}` placeholders) with an interactive `/search` settings panel |
+| Cloudflare OAuth | Built-in authorization code + PKCE login, token refresh, and revoke stored with `0600` permissions |
 
-## Providers
+## Supported Providers
 
-| Provider | Preset | `web-search` | `web-fetch` | Notes |
+| Provider | `preset` | `web-search` | `web-fetch` | Notes |
 | --- | --- | --- | --- | --- |
-| Exa | `exa` | Yes | Yes | `/search`, `/contents` |
-| Firecrawl | `firecrawl` | Yes | Yes | `/v2/search`, `/v2/scrape` |
-| AnySearch | `anysearch` | Yes | Yes | Anonymous access available |
-| Tencent Yuanbao | `tencent` | Yes | No | SearchPro; 10/20 result tiers |
-| Tavily | `tavily` | Yes | Yes | `/search`, `/extract` |
-| Cloudflare | `cloudflare` | Yes | Yes | Web Search, Browser Rendering |
-| DeepSeek | `deepseek` | Yes | Yes | Search, Fetch |
-| xAI | `xai` | Yes | No | Responses API `web_search` |
+| Exa | `exa` | Yes | Yes | Quality tiers, news category, regional bias, and live content extraction |
+| Firecrawl | `firecrawl` | Yes | Yes | Web and news search, regional bias, and live page scraping |
+| AnySearch | `anysearch` | Yes | Yes | Works anonymously with no API key; easy zero-config start or fallback |
+| Tencent Yuanbao | `tencent` | Yes | No | SearchPro with built-in TC3 signing, `sourceMode`, and 10/20 result tiers |
+| Tavily | `tavily` | Yes | Yes | Search depth, news topic, and live content extraction |
+| Cloudflare | `cloudflare` | Yes | Yes | Web Search and Browser Rendering via API token or OAuth login |
+| DeepSeek | `deepseek` | Yes | Yes | Official Search and Fetch endpoints |
+| xAI | `xai` | Yes | No | Responses API `web_search`; set `xSearch: true` on an instance to also enable `x_search` |
 
-`web-fetch` supports `markdown` and `text`. xAI uses Responses API `web_search`; an instance with `xSearch: true` also adds `x_search`, regardless of `quality`.
+`web-fetch` supports `markdown` (default) and `text`. Responses longer than 12,000 characters are truncated with a marker.
 
 ## Installation
 
@@ -37,7 +39,7 @@ A search extension for the pi coding agent. It registers `web-search`, `web-fetc
 pi install npm:pi-auto-web-search
 ```
 
-Or install from git:
+Or install from GitHub:
 
 ```bash
 pi install git:github.com/piexian/pi-auto-web-search
@@ -54,11 +56,11 @@ Requires Node.js `>=22.19.0` and the pi coding agent.
 
 ## Configuration
 
-The default configuration file is `~/.pi/agent/search.json`. Set `PI_SEARCH_CONFIG` to use another path. The file uses JSONC; comments, BOM, and line endings are preserved when it is written.
+The default configuration file is `~/.pi/agent/search.json`. Set `PI_SEARCH_CONFIG` to override its path. It is parsed as JSONC, preserving comments, BOM, and line endings on save.
 
-Minimal anonymous configuration:
+### Minimal anonymous configuration
 
-```json
+```jsonc
 {
   "instances": [
     { "id": "anysearch", "preset": "anysearch", "mode": "sdk", "keys": [] }
@@ -66,9 +68,9 @@ Minimal anonymous configuration:
 }
 ```
 
-Credential-based instances use environment variables:
+### Multi-provider example
 
-```json
+```jsonc
 {
   "instances": [
     { "id": "tavily", "preset": "tavily", "mode": "sdk", "keys": ["${TAVILY_API_KEY}"] },
@@ -91,107 +93,85 @@ Credential-based instances use environment variables:
 }
 ```
 
-Tencent credentials use one `SecretId:SecretKey` entry. Temporary credentials may add `token`. Missing credentials mark an instance as unconfigured.
+- **Connection modes (`mode`)**:
+  - `sdk`: Connects directly to the vendor's official endpoint with local multi-key rotation and cooldowns.
+  - `pool`: Connects to an upstream key-pool gateway (`baseUrl` required); the extension sends a single gateway key and delegates rotation upstream.
+  - `proxy`: Routes requests through a custom proxy (`baseUrl` required) while keeping local multi-key rotation and cooldowns.
+- **Provider credentials**: Tencent expects `SecretId:SecretKey` in `keys` and optionally `token` for temporary sessions. Instances with missing environment variables are marked as unconfigured and skipped automatically.
+- **Advanced options**: Set `defaultChain` and `fetchChain` to customize fallback order, or configure `limits`, `failover`, `priority`, `concurrency`, `cooldownSeconds`, and `enabled`. An xAI instance can set `xSearch: true` to always include `x_search` (disabled by default, independent of `quality`).
 
-Use `sdk`, `pool`, or `proxy` for `mode`. `pool` and `proxy` require `baseUrl`. `defaultChain` and `fetchChain` set chain order. Other options include `limits`, `failover`, `priority`, `concurrency`, `cooldownSeconds`, and `enabled`. An xAI instance can set `xSearch: true` to always add `x_search`; the default is `false`.
-
-## Tool Parameters
+## Tools
 
 ### `web-search`
 
 | Parameter | Description |
 | --- | --- |
 | `query` | Required search query |
-| `instance` | Select an instance |
-| `chain` | Override the instance order for one call |
-| `limit` | 1–20, default 10 |
-| `domains` | Allowed domains |
-| `excludeDomains` | Excluded domains |
-| `freshness` | `day`, `week`, `month`, `year` |
-| `contents` | `none`, `summary`, `markdown` |
-| `answer` | Request a provider-generated answer |
-| `quality` | `basic`, `advanced`, or `deep`, default `basic`; each provider maps it to its own field |
-| `sourceMode` | `public`, `authoritative`, or `mixed`, unset by default; Tencent maps it to the official `Mode`, other providers have no native field |
-| `topic` | `general` or `news`, unset by default; `news` maps to each provider's news entry |
-| `country` | ISO 3166-1 alpha-2 code, unset by default; a regional preference for results, not a hard filter |
+| `instance` | Target a single instance ID and bypass the default chain |
+| `chain` | Override the fallback instance order for one call |
+| `limit` | Number of results, 1–20, default `10` |
+| `domains` | Restrict results to these domains |
+| `excludeDomains` | Exclude results from these domains |
+| `freshness` | Time window: `day`, `week`, `month`, `year` |
+| `contents` | Page content mode: `none`, `summary`, `markdown` |
+| `answer` | Ask the provider for a synthesized answer (supported by select providers) |
+| `quality` | Search depth or reasoning tier: `basic` (default), `advanced`, `deep` |
+| `sourceMode` | Source scope: `public`, `authoritative`, `mixed` (unset by default) |
+| `topic` | Search topic: `general`, `news` (unset by default) |
+| `country` | Regional preference as an ISO 3166-1 alpha-2 code (e.g. `US`, `JP`); biases ranking only |
 
-Quality mapping:
+#### Cross-provider parameter mapping
 
-| `quality` | Exa `type` | Tavily `search_depth` | xAI `reasoning.effort` |
-| --- | --- | --- | --- |
-| `basic` | `lite` | `basic` | `low` |
-| `advanced` | `auto` | `advanced` | `medium` |
-| `deep` | `deep` | `advanced` | `high` |
+- **Quality (`quality`)**:
 
-Firecrawl, DeepSeek, Cloudflare, AnySearch, and Tencent have no quality field: the parameter is omitted from the request, and `advanced` or `deep` is reported as a downgrade in `notes`. Exa `lite` rejects `contents.maxAgeHours`, so requesting content omits `type` and uses `auto`, with the downgrade noted as well.
+  | `quality` | Exa `type` | Tavily `search_depth` | xAI `reasoning.effort` |
+  | --- | --- | --- | --- |
+  | `basic` | `lite` | `basic` | `low` |
+  | `advanced` | `auto` | `advanced` | `medium` |
+  | `deep` | `deep` | `advanced` | `high` |
 
-Source-mode mapping:
+  Firecrawl, DeepSeek, Cloudflare, AnySearch, and Tencent do not expose a native quality parameter; the field is omitted and `advanced`/`deep` requests record a downgrade note in `notes`. Exa `lite` rejects live content parameters, so content requests automatically fall back to `auto` with a note.
 
-| `sourceMode` | Tencent `Mode` |
-| --- | --- |
-| unset | `0` |
-| `public` | `0` |
-| `authoritative` | `1` |
-| `mixed` | `2` |
+- **Source scope (`sourceMode`)**: Tencent maps to its official `Mode` (`0` public web when unset or `public`, `1` authoritative vertical sources, `2` mixed). Other providers omit the field and add a downgrade note in `notes`; xAI injects it into the prompt as a soft constraint without adding `notes`.
 
-Tencent maps `Mode` with the official meaning: `0` public web, `1` authoritative vertical sources, `2` mixed; unset still requests `0`. Other providers have no source-mode field, so the parameter is omitted, results are returned as usual, and the downgrade is reported in `notes`; xAI only writes the source mode into the prompt as a soft constraint and adds no `notes` entry.
+- **Topic (`topic`)**: `general` behaves identically to unset; `news` maps to Tavily `topic: "news"`, Exa `category: "news"`, Firecrawl `sources: ["news"]` (reading `data.news`), and Tencent `Industry: "news"`. DeepSeek, Cloudflare, and AnySearch record a downgrade note; xAI applies a soft prompt constraint.
 
-Topic mapping:
+- **Regional preference (`country`)**: Validated as ISO 3166-1 alpha-2 and uppercased; invalid codes are rejected before sending any request. Maps natively to Exa `userLocation.country` and Firecrawl `country` (both bias ranking rather than hard-filtering). Tavily accepts only full country name enums, so the field is omitted with a downgrade note; DeepSeek, Cloudflare, AnySearch, and Tencent record a downgrade note; xAI applies a soft prompt constraint.
 
-| `topic` | Tavily `topic` | Exa `category` | Firecrawl `sources` | Tencent `Industry` |
-| --- | --- | --- | --- | --- |
-| unset | omitted | omitted | `["web"]` | omitted |
-| `general` | omitted | omitted | `["web"]` | omitted |
-| `news` | `news` | `news` | `["news"]` | `news` |
-
-`general` is the same as unset: every provider keeps its own default topic and no extra field is sent. The Firecrawl `news` source returns results in `data.news`, with the summary in `snippet` and the publish date in `date`. DeepSeek, Cloudflare, and AnySearch have no topic field, so the parameter is omitted and `query` is left untouched, with `news` reported as a downgrade in `notes`; xAI only writes the news topic into the prompt as a soft constraint and adds no `notes` entry.
-
-Country mapping:
-
-| `country` | Exa `userLocation` | Firecrawl `country` | Tavily `country` |
-| --- | --- | --- | --- |
-| unset | omitted | omitted | omitted |
-| `JP` | `{ "country": "JP" }` | `JP` | omitted, full country names only |
-
-`country` is validated as an ISO 3166-1 alpha-2 code and normalized to upper case; an invalid value is rejected without sending a request. It only expresses a regional preference: Exa `userLocation.country` localizes results and Firecrawl `country` geo-weights them, neither is a hard regional filter, and Exa `lite` accepts `userLocation` as well. Tavily `country` only accepts an enum of full country names (for example `united states`) and only applies when `topic=general`, so the field is omitted and the downgrade is reported in `notes`. DeepSeek, Cloudflare, AnySearch, and Tencent have no country field: the parameter is omitted, `query` is left untouched, and the downgrade is reported in `notes`; xAI only writes the country into the prompt as a soft constraint and adds no `notes` entry.
-
-### Live content
-
-Content is fetched live by default and the cache age is not exposed as a tool parameter. Tavily always sends `max_age_hours: 0`; Exa sends `contents.maxAgeHours: 0` whenever content is requested, including `/contents` fetches; Firecrawl sends `maxAge: 0` (milliseconds) in search `scrapeOptions` and in single-page `scrape`, overriding the 2-day default cache. xAI has no publish-date field, so `freshness` and the preference for current sources go into the prompt; the instance is not skipped and no `notes` entry is added.
+- **Live content**: Content is fetched live by default and cache age is not exposed as a tool argument. Tavily always sends `max_age_hours: 0`; Exa sends `contents.maxAgeHours: 0` for content and `/contents` calls; Firecrawl sends `maxAge: 0` for search scrapes and single-page scrapes; xAI steers toward current sources and applies `freshness` via prompt instructions.
 
 ### `web-fetch`
 
 | Parameter | Description |
 | --- | --- |
-| `url` | Required HTTP(S) URL |
-| `format` | `markdown` or `text`, default `markdown` |
-| `instance` | Select an instance |
+| `url` | Required HTTP(S) URL to fetch |
+| `format` | Output format: `markdown` (default) or `text` |
+| `instance` | Target a single instance ID and bypass the default fetch chain |
 
-Bodies longer than 12,000 characters are truncated with a marker.
+## Output & Failure Diagnostics
 
-## Output
+Both tools return `content` (model-facing text), `details` (TUI summary), and `structuredContent` (typed payload):
 
-Both tools return `content`, `details`, and `structuredContent`. In `structuredContent`, `instance` and `providerUsed` name the instance and provider that actually answered, and every search result carries the same two fields; `details` drives the TUI summary and shows the instance and provider; `degraded` means the chain switched instances and `notes` records why a parameter was downgraded.
-
-A failure returns `isError`: the text lists each attempt as an attempt chain with instance, provider, and error class, and `structuredContent` carries `error`, the ordered `attempts` (`instance`, `provider`, `code`, `status`, `message`), and `unattempted` (`instance`, `provider`). Configuration or parameter errors send no request, so `attempts` stays empty and no provider is invented; a cancelled request reports only a cancellation message and never appears in the attempt chain.
+- **On success**: `structuredContent` and `details` report the actual `instance` and `providerUsed`, and every search result carries both fields. `degraded` indicates that failover occurred; `notes` records parameter downgrades.
+- **On failure**: Returns `isError: true`. The text includes an ordered attempt chain with instance, provider, and error class, while `structuredContent` returns `error`, ordered `attempts` (`instance`, `provider`, `code`, `status`, `message`), and `unattempted` (`instance`, `provider`). Config or parameter validation errors send no network request and keep `attempts` empty; cancelled requests report cancellation only and never appear in the attempt chain.
 
 ## Commands
 
 ```text
-/search               Open the settings panel
-/search status        Show instance status and both chains
-/search test [instance]  Send one real request
+/search               Open the interactive settings panel
+/search status        Show instance status and search/fetch chains
+/search test [id]     Run a live connectivity test request
 ```
 
 ## Files
 
-| File | Purpose |
+| Path / Env Var | Purpose |
 | --- | --- |
-| `~/.pi/agent/search.json` | Search configuration |
-| `PI_SEARCH_CONFIG` | Overrides the configuration path |
-| `~/.pi/agent/search-oauth.json` | Cloudflare OAuth tokens, mode 0600 |
+| `~/.pi/agent/search.json` | Default search configuration |
+| `PI_SEARCH_CONFIG` | Overrides the configuration file path |
+| `~/.pi/agent/search-oauth.json` | Cloudflare OAuth token store (`0600` permissions) |
 
-## Checks
+## Development Checks
 
 ```bash
 npm ci

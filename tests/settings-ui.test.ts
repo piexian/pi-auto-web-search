@@ -92,7 +92,7 @@ function labelOf(harness: Harness, id: string): string {
 	return row.label;
 }
 
-test("面板三步新建：预制板、模式、凭据，写入保留 JSONC 注释", async (t) => {
+test("面板三步新建：供应商、接入模式、凭据，写入保留 JSONC 注释", async (t) => {
 	const dir = mkdtempSync(join(tmpdir(), "pi-search-settings-"));
 	const configPath = join(dir, "search.json");
 	const original =
@@ -112,8 +112,8 @@ test("面板三步新建：预制板、模式、凭据，写入保留 JSONC 注�
 	await openSearchPanel(fake.ctx, { source: runtime });
 
 	assert.equal(fake.remaining(), 0);
-	assert.match(fake.calls[1] ?? "", /^select:预制板$/);
-	assert.match(fake.calls[2] ?? "", /^select:模式/);
+	assert.match(fake.calls[1] ?? "", /^select:供应商$/);
+	assert.match(fake.calls[2] ?? "", /^select:接入模式/);
 
 	const written = readFileSync(configPath, "utf8");
 	assert.match(written, /\/\/ 说明/);
