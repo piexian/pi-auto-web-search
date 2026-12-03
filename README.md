@@ -34,6 +34,18 @@ pi 编码代理的搜索扩展，注册 `web-search`、`web-fetch` 和 `/search`
 ## 安装
 
 ```bash
+pi install npm:pi-auto-web-search
+```
+
+或从 git 安装：
+
+```bash
+pi install git:github.com/piexian/pi-auto-web-search
+```
+
+本地开发或直接加载：
+
+```bash
 pi install ./pi-auto-web-search
 pi -e .
 ```

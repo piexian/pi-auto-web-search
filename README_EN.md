@@ -34,6 +34,18 @@ A search extension for the pi coding agent. It registers `web-search`, `web-fetc
 ## Installation
 
 ```bash
+pi install npm:pi-auto-web-search
+```
+
+Or install from git:
+
+```bash
+pi install git:github.com/piexian/pi-auto-web-search
+```
+
+For local development or direct loading:
+
+```bash
 pi install ./pi-auto-web-search
 pi -e .
 ```

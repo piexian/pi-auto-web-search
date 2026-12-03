@@ -3,9 +3,11 @@
 ## 0.1.0
 
 - 首个版本：`web-search`、`web-fetch` 两个工具与 `/search` 命令
-- 八个预制板 tavily、exa、firecrawl、deepseek、xai、cloudflare、anysearch、tencent，三档模式 sdk / pool / proxy
+- 八个预制板 tavily、exa、firecrawl、deepseek、xai、cloudflare、anysearch、tencent，支持 sdk / pool / proxy 三档模式
 - 配置层：JSONC 保留注释、`${VAR}` 插值、默认链按优先级排序、显式链完全覆盖
 - 传输层：凭证池与冷却、并发闸门、超时与取消、错误分类后换链上下一个实例
+- 统一搜索参数与实时策略：`quality`、`sourceMode`、`topic`、`country` 跨供应商映射与降级说明，正文默认按实时抓取，xAI 支持实例级 `xSearch` 开关与提示词软约束
+- 结果来源与失败尝试链：成功响应、TUI 摘要与每条搜索结果带出 `providerUsed`，失败响应返回按顺序排列的尝试链与未尝试实例
 - 腾讯云元宝搜索：内置 TC3-HMAC-SHA256 签名，凭证写 `SecretId:SecretKey`，临时凭证加可选 token；SearchPro 只做搜索，按 10 条或 20 条档位返回
 - Cloudflare OAuth：授权码加 PKCE、令牌刷新与 revoke，令牌文件权限 0600
 - 设置面板：实例列表与状态、新建、编辑、删除、测试连接，凭证全程打码
