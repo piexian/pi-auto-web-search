@@ -9,7 +9,7 @@ import type {
 	SearchParams,
 	SearchQuality,
 } from "./types.ts";
-import { asArray, asNumber, asRecord, asString, businessFailure, markdownOnlyExtract, qualityDowngradeNote, sourceModeGapNote } from "./util.ts";
+import { asArray, asNumber, asRecord, asString, businessFailure, qualityDowngradeNote, sourceModeGapNote } from "./util.ts";
 
 const MAX_RESULTS = 20;
 
@@ -92,7 +92,9 @@ export const tavilyAdapter: SearchAdapter = {
 	},
 
 	buildExtract(instance: ResolvedInstance, params: ExtractParams): RequestSpec {
-		return { instance, path: "extract", method: "POST", body: { urls: [params.url] } };
+		const body: Record<string, unknown> = { urls: [params.url] };
+		if (params.format === "text") body.format = "text";
+		return { instance, path: "extract", method: "POST", body };
 	},
 
 	checkExtract(response: ProviderResponse): void {
@@ -116,5 +118,7 @@ export const tavilyAdapter: SearchAdapter = {
 		return { content };
 	},
 
-	unsupportedExtract: markdownOnlyExtract,
+	unsupportedExtract(params) {
+		return params.format === "markdown" || params.format === "text" ? [] : [params.format];
+	},
 };

@@ -143,7 +143,7 @@ pi -e .
 | 参数 | 说明 |
 | --- | --- |
 | `url` | 必填，要抓取的 HTTP(S) 地址 |
-| `format` | `markdown`（默认）、`text`、`html`、`json`、`links`。`text` 由 markdown 本地转换；`html` / `json` / `links` 仅 Firecrawl 与 Cloudflare 兑现，链上其余实例跳过 |
+| `format` | `markdown`（默认）、`text`、`html`、`json`、`links`。`text` 由 Tavily 原生 `format=text` 兑现，其余实例抓 markdown 再本地转换；`html` / `json` / `links` 仅 Firecrawl 与 Cloudflare 兑现，链上其余实例跳过 |
 | `schema` | JSON 抓取结构；单独出现时当作 `json`。仅 Firecrawl、Cloudflare |
 | `instance` | 指定单个实例 ID，跳过默认抓取顺序 |
 

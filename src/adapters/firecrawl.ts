@@ -122,7 +122,7 @@ export const firecrawlAdapter: SearchAdapter = {
 		const formats =
 			params.format === "json"
 				? [{ type: "json", schema: params.schema }]
-				: [params.format];
+				: [params.format === "text" ? "markdown" : params.format];
 		return { instance, path: "scrape", method: "POST", body: { url: params.url, formats, maxAge: 0 } };
 	},
 

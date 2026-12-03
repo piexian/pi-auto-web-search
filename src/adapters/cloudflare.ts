@@ -10,6 +10,7 @@ const GATEWAY_ID = "default";
 
 const EXTRACT_PATH = {
 	markdown: "markdown",
+	text: "markdown",
 	html: "content",
 	json: "json",
 	links: "links",

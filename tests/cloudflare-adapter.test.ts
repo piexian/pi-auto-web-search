@@ -124,6 +124,23 @@ test("markdown 抓取走默认抓取链，正文取 result", async (t) => {
 	assert.equal(response.providerUsed, "cloudflare");
 });
 
+test("text 抓取走 markdown 端点，正文取 result", async (t) => {
+	const server = await startMockServer((request, response) =>
+		sendJson(response, 200, { result: "Plain from markdown path.", success: true, errors: [], messages: [] }),
+	);
+	t.after(() => server.close());
+
+	const response = await service(config([cloudflare(server.base)])).extract({
+		url: "https://example.com/a",
+		format: "text",
+	});
+	const request = server.requests[0];
+	assert.ok(request);
+	assert.equal(request.path, "/client/v4/accounts/acct-1/browser-rendering/markdown");
+	assert.deepEqual(request.json, { url: "https://example.com/a" });
+	assert.equal(response.content, "Plain from markdown path.");
+});
+
 test("html 抓取走 content 端点，正文取 result", async (t) => {
 	const html = "<html><body><p>Hello</p></body></html>";
 	const server = await startMockServer((request, response) =>

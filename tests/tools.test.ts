@@ -38,6 +38,10 @@ function firecrawlInstance(id: string, base: string): Record<string, unknown> {
 	return { id, preset: "firecrawl", mode: "sdk", baseUrl: base, keys: ["key-a"] };
 }
 
+function tavilyInstance(id: string, base: string): Record<string, unknown> {
+	return { id, preset: "tavily", mode: "sdk", baseUrl: base, keys: ["key-a"] };
+}
+
 function searchBody(results: { title: string; url: string; snippet?: string; content?: string }[]): unknown {
 	return { code: 0, message: "ok", data: { results } };
 }
@@ -424,6 +428,29 @@ test("抓取 text 格式去掉 markdown 标记", async (t) => {
 	);
 	assert.doesNotMatch(textOf(text.content), /^# /);
 	assert.match(textOf(text.content), /加粗/);
+	assert.equal((text.structuredContent as { format: string }).format, "text");
+});
+
+test("tavily 抓取 text 时发出官方 format=text", async (t) => {
+	const server = await startMockServer((_request, response) =>
+		sendJson(response, 200, {
+			results: [{ url: "https://example.com/page", raw_content: "plain body" }],
+			failed_results: [],
+		}),
+	);
+	t.after(() => server.close());
+	const { dir, runtime } = harness([tavilyInstance("tavily", server.base)], { fetchChain: ["tavily"] });
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+	const text = await createFetchTool(runtime).execute(
+		"call-1",
+		{ url: "https://example.com/page", format: "text" },
+		undefined,
+		undefined,
+		TOOL_CONTEXT,
+	);
+	assert.equal(text.isError, undefined);
+	assert.deepEqual(server.requests[0]?.json, { urls: ["https://example.com/page"], format: "text" });
 	assert.equal((text.structuredContent as { format: string }).format, "text");
 });
 

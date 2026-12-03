@@ -12,3 +12,4 @@
 - Cloudflare OAuth：支持 `/search` TUI 授权登录页面与 `/search login|logout cloudflare` 命令，内置 PKCE、令牌自动刷新、Account ID 回填与撤销，令牌文件权限 `0600`
 - 设置面板：实例列表与状态、新建（留空自动生成随机实例名）、编辑、删除、测试连接，支持 `sdk`/`proxy` 多密钥添加与逐条移除、按密钥调用限额配置与用量校准、xAI 模型配置、各供应商 `baseUrl` 路径层级与专属密钥提示，凭证全程打码
 - web-fetch 支持 html / json / links，schema 由 Firecrawl 与 Cloudflare 兑现
+- web-fetch `format=text` 由 Tavily 走官方 `/extract` 纯文本，其余实例抓 markdown 再本地转换

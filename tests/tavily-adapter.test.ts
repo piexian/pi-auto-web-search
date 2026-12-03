@@ -153,6 +153,28 @@ test("extract 请求只发 urls，正文取 raw_content", async (t) => {
 	assert.equal(response.degraded, false);
 });
 
+test("extract format=text 发官方纯文本，正文取 raw_content", async (t) => {
+	const server = await startMockServer((request, response) =>
+		sendJson(response, 200, {
+			results: [{ url: "https://example.com/a", raw_content: "Plain text body." }],
+			failed_results: [],
+			response_time: 0.4,
+			request_id: "req-extract-text",
+		}),
+	);
+	t.after(() => server.close());
+
+	const response = await service(config([tavily(server.base)])).extract({
+		url: "https://example.com/a",
+		format: "text",
+	});
+	const request = server.requests[0];
+	assert.ok(request);
+	assert.equal(request.path, "/extract");
+	assert.deepEqual(request.json, { urls: ["https://example.com/a"], format: "text" });
+	assert.equal(response.content, "Plain text body.");
+});
+
 test("extract HTTP 200 仍检查 failed_results", async (t) => {
 	const server = await startMockServer((request, response) =>
 		sendJson(response, 200, {

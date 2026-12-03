@@ -143,7 +143,7 @@ When no configuration file exists yet, the extension includes an anonymous `anys
 | Parameter | Description |
 | --- | --- |
 | `url` | Required HTTP(S) URL to fetch |
-| `format` | `markdown` (default), `text`, `html`, `json`, `links`. `text` is converted locally from markdown; `html` / `json` / `links` are fulfilled only by Firecrawl and Cloudflare, other instances on the chain are skipped |
+| `format` | `markdown` (default), `text`, `html`, `json`, `links`. `text` is fulfilled by Tavily's native `format=text`; other instances fetch markdown and convert locally; `html` / `json` / `links` are fulfilled only by Firecrawl and Cloudflare, other instances on the chain are skipped |
 | `schema` | JSON scrape schema; treated as `json` when given alone. Firecrawl and Cloudflare only |
 | `instance` | Target a single instance ID and bypass the default fetch chain |
 

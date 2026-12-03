@@ -202,7 +202,7 @@ const fetchParameters = Type.Object({
 	format: Type.Optional(
 		stringEnum(
 			FETCH_FORMATS,
-			"markdown（默认）、text、html、json、links；text 由 markdown 本地转换，html/json/links 仅 Firecrawl 与 Cloudflare 兑现，其余实例跳过",
+			"markdown（默认）、text、html、json、links；text 由 Tavily 原生 format=text 兑现，其余实例抓 markdown 再本地转换；html/json/links 仅 Firecrawl 与 Cloudflare 兑现，其余实例跳过",
 		),
 	),
 	schema: Type.Optional(
@@ -568,16 +568,13 @@ export function createFetchTool(runtime: SearchRuntime): ToolDefinition<typeof f
 
 			try {
 				const { service } = runtime.snapshot();
-				const response =
-					format === "text"
-						? await service.extract({ url: params.url, instance: params.instance, signal })
-						: await service.extract({
-							url: params.url,
-							format,
-							instance: params.instance,
-							signal,
-							...(params.schema === undefined ? {} : { schema: params.schema }),
-						});
+				const response = await service.extract({
+					url: params.url,
+					format,
+					instance: params.instance,
+					signal,
+					...(params.schema === undefined ? {} : { schema: params.schema }),
+				});
 				const body = format === "text" ? toPlainText(response.content) : response.content;
 				const truncated = body.length > FETCH_CHARS;
 				const content = truncated ? body.slice(0, FETCH_CHARS) : body;

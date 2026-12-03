@@ -61,8 +61,8 @@ export interface SearchOutput {
 	rateLimit?: RateLimitInfo;
 }
 
-/** 供应商抓取正文格式；text 由工具层从 markdown 转出。 */
-export type FetchOutputFormat = "markdown" | "html" | "json" | "links";
+/** 供应商抓取正文格式；text 由 Tavily 原生兑现，其余供应商抓 markdown 再由工具层转纯文本。 */
+export type FetchOutputFormat = "markdown" | "text" | "html" | "json" | "links";
 
 /** 与供应商无关的抓取参数；url、format 与 schema 已由 search-service 规范化。 */
 export interface ExtractParams {

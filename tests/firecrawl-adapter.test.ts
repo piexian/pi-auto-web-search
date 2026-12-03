@@ -129,6 +129,26 @@ test("scrape 请求固定 url、markdown 格式与实时 maxAge", async (t) => {
 	assert.equal(response.instance, "firecrawl");
 });
 
+test("scrape text 仍请求 markdown，正文取 data.markdown", async (t) => {
+	const server = await startMockServer((request, response) =>
+		sendJson(response, 200, {
+			success: true,
+			data: { markdown: "Extracted markdown.", metadata: { title: "Example page" } },
+		}),
+	);
+	t.after(() => server.close());
+
+	const response = await service(config([firecrawl(server.base)])).extract({
+		url: "https://example.com/a",
+		format: "text",
+	});
+	const request = server.requests[0];
+	assert.ok(request);
+	assert.equal(request.path, "/v2/scrape");
+	assert.deepEqual(request.json, { url: "https://example.com/a", formats: ["markdown"], maxAge: 0 });
+	assert.equal(response.content, "Extracted markdown.");
+});
+
 test("scrape html 请求 formats 为 html，正文取 data.html", async (t) => {
 	const server = await startMockServer((request, response) =>
 		sendJson(response, 200, {
