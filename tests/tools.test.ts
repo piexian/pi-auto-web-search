@@ -34,6 +34,10 @@ function anysearchInstance(id: string, base: string): Record<string, unknown> {
 	return { id, preset: "anysearch", mode: "sdk", baseUrl: base, keys: [] };
 }
 
+function firecrawlInstance(id: string, base: string): Record<string, unknown> {
+	return { id, preset: "firecrawl", mode: "sdk", baseUrl: base, keys: ["key-a"] };
+}
+
 function searchBody(results: { title: string; url: string; snippet?: string; content?: string }[]): unknown {
 	return { code: 0, message: "ok", data: { results } };
 }
@@ -402,7 +406,7 @@ test("抓取全部失败时返回带供应商的尝试链", async (t) => {
 	assert.match(render(tool.renderResult!(result, renderOptions(false), theme, {} as never)), /失败/);
 });
 
-test("抓取 text 格式去掉 markdown 标记，未支持的格式明确报错", async (t) => {
+test("抓取 text 格式去掉 markdown 标记", async (t) => {
 	const server = await startMockServer((_request, response) =>
 		sendJson(response, 200, extractBody("示例站", "# 标题\n\n**加粗** 与 [链接](https://example.com)")),
 	);
@@ -420,30 +424,114 @@ test("抓取 text 格式去掉 markdown 标记，未支持的格式明确报错"
 	);
 	assert.doesNotMatch(textOf(text.content), /^# /);
 	assert.match(textOf(text.content), /加粗/);
+	assert.equal((text.structuredContent as { format: string }).format, "text");
+});
 
-	const html = await tool.execute(
-		"call-2",
+test("仅 anysearch 时 html 格式明确报错且不发请求", async (t) => {
+	const server = await startMockServer((_request, response) =>
+		sendJson(response, 200, extractBody("示例站", "# 标题")),
+	);
+	t.after(() => server.close());
+	const { dir, runtime } = harness([anysearchInstance("main", server.base)], { fetchChain: ["main"] });
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+	const html = await createFetchTool(runtime).execute(
+		"call-1",
 		{ url: "https://example.com/page", format: "html" },
 		undefined,
 		undefined,
 		TOOL_CONTEXT,
 	);
 	assert.equal(html.isError, true);
-	assert.match(textOf(html.content), /format html 尚未支持/);
+	assert.match(textOf(html.content), /不支持 html/);
 	const rejected = html.structuredContent as { error: string; attempts: unknown[] };
 	assert.deepEqual(rejected.attempts, []);
-	assert.match(rejected.error, /format html 尚未支持/);
+	assert.match(rejected.error, /不支持 html/);
+	assert.equal(server.requests.length, 0);
+});
 
-	const schema = await tool.execute(
-		"call-3",
-		{ url: "https://example.com/page", schema: { fields: ["title"] } },
+test("json 无 schema 时明确报错且不发请求", async (t) => {
+	const server = await startMockServer((_request, response) =>
+		sendJson(response, 200, extractBody("示例站", "# 标题")),
+	);
+	t.after(() => server.close());
+	const { dir, runtime } = harness([anysearchInstance("main", server.base)], { fetchChain: ["main"] });
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+	const json = await createFetchTool(runtime).execute(
+		"call-1",
+		{ url: "https://example.com/page", format: "json" },
 		undefined,
 		undefined,
 		TOOL_CONTEXT,
 	);
-	assert.equal(schema.isError, true);
-	assert.match(textOf(schema.content), /schema 需要 JSON 抓取能力/);
-	assert.equal(server.requests.length, 1);
+	assert.equal(json.isError, true);
+	assert.match(textOf(json.content), /format json 需要 schema/);
+	assert.equal(server.requests.length, 0);
+});
+
+test("schema 配 markdown 时明确报错且不发请求", async (t) => {
+	const server = await startMockServer((_request, response) =>
+		sendJson(response, 200, extractBody("示例站", "# 标题")),
+	);
+	t.after(() => server.close());
+	const { dir, runtime } = harness([anysearchInstance("main", server.base)], { fetchChain: ["main"] });
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+	const result = await createFetchTool(runtime).execute(
+		"call-1",
+		{ url: "https://example.com/page", format: "markdown", schema: { type: "object" } },
+		undefined,
+		undefined,
+		TOOL_CONTEXT,
+	);
+	assert.equal(result.isError, true);
+	assert.match(textOf(result.content), /schema 只能与 format=json 一起使用/);
+	assert.equal(server.requests.length, 0);
+});
+
+test("firecrawl 抓取 html 与带 schema 的 json", async (t) => {
+	const extracted = { title: "Example", tags: ["a", "b"] };
+	const server = await startMockServer((_request, response) =>
+		sendJson(response, 200, {
+			success: true,
+			data: {
+				html: "<p>Hello</p>",
+				json: extracted,
+				metadata: { title: "Example page" },
+			},
+		}),
+	);
+	t.after(() => server.close());
+	const { dir, runtime } = harness([firecrawlInstance("firecrawl", server.base)], { fetchChain: ["firecrawl"] });
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+	const tool = createFetchTool(runtime);
+	const html = await tool.execute(
+		"call-1",
+		{ url: "https://example.com/page", format: "html" },
+		undefined,
+		undefined,
+		TOOL_CONTEXT,
+	);
+	assert.equal(html.isError, undefined);
+	assert.match(textOf(html.content), /<p>Hello<\/p>/);
+
+	const json = await tool.execute(
+		"call-2",
+		{
+			url: "https://example.com/page",
+			format: "json",
+			schema: { type: "object", properties: { title: { type: "string" } } },
+		},
+		undefined,
+		undefined,
+		TOOL_CONTEXT,
+	);
+	assert.equal(json.isError, undefined);
+	const structured = json.structuredContent as { format: string; content: string };
+	assert.equal(structured.format, "json");
+	assert.equal(structured.content, JSON.stringify(extracted));
 });
 
 test("配置未变时复用服务，改动后重建", async (t) => {

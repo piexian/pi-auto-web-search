@@ -10,7 +10,7 @@ Connect multiple search and scraping services behind one interface with automati
 
 | Capability | Description |
 | --- | --- |
-| Unified search & fetch | Provides `web-search` for web queries and `web-fetch` for single-page Markdown or plain text extraction |
+| Unified search & fetch | Provides `web-search` for web queries and `web-fetch` for single-page Markdown, plain text, html, json, or links extraction |
 | Automatic failover | Tries configured instances in priority or custom order and switches on rate limits, quota errors, timeouts, or server failures |
 | Key rotation & quotas | Supports multiple API keys per instance with failure cooldowns, per-key call quota hard limits, and concurrency limits |
 | Flexible connection modes | Supports direct vendor APIs (`sdk`), upstream key-pool gateways (`pool`), and custom proxies (`proxy`) |
@@ -31,7 +31,7 @@ Connect multiple search and scraping services behind one interface with automati
 | DeepSeek | `deepseek` | Yes | Yes | Official Search and Fetch endpoints |
 | xAI | `xai` | Yes | No | Responses API `web_search`; set `xSearch: true` on an instance to also enable `x_search` |
 
-`web-fetch` supports `markdown` (default) and `text`. Responses longer than 12,000 characters are truncated with a marker.
+`web-fetch` supports `markdown` (default), `text`, `html`, `json`, and `links`. Responses longer than 12,000 characters are truncated with a marker.
 
 ## Installation
 
@@ -143,7 +143,8 @@ When no configuration file exists yet, the extension includes an anonymous `anys
 | Parameter | Description |
 | --- | --- |
 | `url` | Required HTTP(S) URL to fetch |
-| `format` | Output format: `markdown` (default) or `text` |
+| `format` | `markdown` (default), `text`, `html`, `json`, `links`. `text` is converted locally from markdown; `html` / `json` / `links` are fulfilled only by Firecrawl and Cloudflare, other instances on the chain are skipped |
+| `schema` | JSON scrape schema; treated as `json` when given alone. Firecrawl and Cloudflare only |
 | `instance` | Target a single instance ID and bypass the default fetch chain |
 
 ## Output & Failure Diagnostics
