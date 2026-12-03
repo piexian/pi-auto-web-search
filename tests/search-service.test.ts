@@ -19,6 +19,10 @@ function anysearch(base: string): Record<string, unknown> {
 	return { id: "anysearch", preset: "anysearch", mode: "sdk", baseUrl: base, keys: [] };
 }
 
+function firecrawl(base: string): Record<string, unknown> {
+	return { id: "firecrawl", preset: "firecrawl", mode: "sdk", baseUrl: base, keys: ["${KEY_A}"] };
+}
+
 function service(loaded: LoadedConfig): SearchService {
 	return new SearchService(loaded, new HttpClient(loaded, { env: ENV }));
 }
@@ -242,6 +246,36 @@ test("不传 format 时默认按 markdown 抓取", async (t) => {
 	assert.equal(server.requests.length, 1);
 	assert.equal(response.content, "Extracted body.");
 	assert.equal(response.instance, "tavily");
+});
+
+test("html 格式跳过 anysearch，由 firecrawl 抓取", async (t) => {
+	const first = await startMockServer((request, response) => sendJson(response, 200, { code: 0, data: { content: "x" } }));
+	const second = await startMockServer((request, response) =>
+		sendJson(response, 200, {
+			success: true,
+			data: { html: "<p>Hello</p>", metadata: { title: "Example page" } },
+		}),
+	);
+	t.after(() => first.close());
+	t.after(() => second.close());
+
+	const loaded = config([anysearch(first.base), firecrawl(second.base)], {
+		fetchChain: ["anysearch", "firecrawl"],
+	});
+	const response = await service(loaded).extract({ url: "https://example.com/a", format: "html" });
+
+	assert.equal(first.requests.length, 0);
+	assert.equal(second.requests.length, 1);
+	assert.equal(second.requests[0]?.path, "/v2/scrape");
+	assert.deepEqual(second.requests[0]?.json, {
+		url: "https://example.com/a",
+		formats: ["html"],
+		maxAge: 0,
+	});
+	assert.equal(response.content, "<p>Hello</p>");
+	assert.equal(response.title, "Example page");
+	assert.equal(response.instance, "firecrawl");
+	assert.equal(response.providerUsed, "firecrawl");
 });
 
 test("未知实例直接报错，不发请求", async (t) => {

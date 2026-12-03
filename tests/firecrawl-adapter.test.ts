@@ -129,6 +129,115 @@ test("scrape 请求固定 url、markdown 格式与实时 maxAge", async (t) => {
 	assert.equal(response.instance, "firecrawl");
 });
 
+test("scrape html 请求 formats 为 html，正文取 data.html", async (t) => {
+	const server = await startMockServer((request, response) =>
+		sendJson(response, 200, {
+			success: true,
+			data: { html: "<p>Hello</p>", metadata: { title: "Example page" } },
+		}),
+	);
+	t.after(() => server.close());
+
+	const response = await service(config([firecrawl(server.base)])).extract({
+		url: "https://example.com/a",
+		format: "html",
+	});
+	const request = server.requests[0];
+	assert.ok(request);
+	assert.equal(request.path, "/v2/scrape");
+	assert.deepEqual(request.json, { url: "https://example.com/a", formats: ["html"], maxAge: 0 });
+	assert.equal(response.title, "Example page");
+	assert.equal(response.content, "<p>Hello</p>");
+});
+
+test("scrape json 请求带 schema 的 json format，正文为紧凑 JSON", async (t) => {
+	const schema = { type: "object", properties: { title: { type: "string" } } };
+	const extracted = { title: "Example", tags: ["a", "b"] };
+	const server = await startMockServer((request, response) =>
+		sendJson(response, 200, {
+			success: true,
+			data: { json: extracted, metadata: { title: "Example page" } },
+		}),
+	);
+	t.after(() => server.close());
+
+	const response = await service(config([firecrawl(server.base)])).extract({
+		url: "https://example.com/a",
+		format: "json",
+		schema,
+	});
+	const request = server.requests[0];
+	assert.ok(request);
+	assert.equal(request.path, "/v2/scrape");
+	assert.deepEqual(request.json, {
+		url: "https://example.com/a",
+		formats: [{ type: "json", schema }],
+		maxAge: 0,
+	});
+	assert.equal(response.title, "Example page");
+	assert.equal(response.content, JSON.stringify(extracted));
+});
+
+test("scrape links 请求 formats 为 links，正文为 JSON 数组", async (t) => {
+	const cases = [
+		{ label: "非空", links: ["https://example.com/a", "https://example.com/b"] },
+		{ label: "空数组", links: [] },
+	];
+	for (const item of cases) {
+		const server = await startMockServer((_request, response) =>
+			sendJson(response, 200, {
+				success: true,
+				data: { links: item.links, metadata: { title: "Example page" } },
+			}),
+		);
+		t.after(() => server.close());
+
+		const response = await service(config([firecrawl(server.base)])).extract({
+			url: "https://example.com/a",
+			format: "links",
+		});
+		const request = server.requests[0];
+		assert.ok(request, item.label);
+		assert.equal(request.path, "/v2/scrape", item.label);
+		assert.deepEqual(request.json, { url: "https://example.com/a", formats: ["links"], maxAge: 0 }, item.label);
+		assert.equal(response.title, "Example page", item.label);
+		assert.equal(response.content, JSON.stringify(item.links), item.label);
+	}
+});
+
+test("scrape 缺对应字段时失败，不返回其它格式正文", async (t) => {
+	const others = {
+		markdown: "Extracted markdown.",
+		html: "<p>Hello</p>",
+		json: { title: "Example" },
+		links: ["https://example.com/a"],
+	};
+	const cases = [
+		{ format: "markdown" as const },
+		{ format: "html" as const },
+		{ format: "json" as const, schema: { type: "object" } },
+		{ format: "links" as const },
+	];
+	for (const item of cases) {
+		const data = { ...others, metadata: { title: "Example page" } } as Record<string, unknown>;
+		delete data[item.format];
+		const server = await startMockServer((_request, response) => sendJson(response, 200, { success: true, data }));
+		t.after(() => server.close());
+
+		const error = await rejection(
+			service(config([firecrawl(server.base)])).extract({
+				url: "https://example.com/a",
+				format: item.format,
+				schema: item.schema,
+			}),
+		);
+		assert.equal(error.code, "network", item.format);
+		assert.equal(error.status, 200, item.format);
+		assert.match(error.message, new RegExp(`firecrawl 抓取未返回 ${item.format}`), item.format);
+		assert.doesNotMatch(error.message, /Extracted markdown|<p>Hello<\/p>/, item.format);
+	}
+});
+
 test("domains 与 excludeDomains 同时给出时不发请求", async (t) => {
 	const server = await startMockServer((request, response) => sendJson(response, 200, SEARCH_RESPONSE));
 	t.after(() => server.close());
