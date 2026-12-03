@@ -5,7 +5,7 @@ import { HttpClient, ProviderError } from "../src/http.ts";
 import { SearchService } from "../src/search-service.ts";
 import { sendJson, startMockServer } from "./mock-server.ts";
 
-const ENV: NodeJS.ProcessEnv = { KEY_A: "key-a", KEY_B: "key-b" };
+const ENV: NodeJS.ProcessEnv = { KEY_A: "key-a", KEY_B: "key-b", CF_ACCOUNT_ID: "acct-1" };
 
 function config(instances: Record<string, unknown>[], extra: Record<string, unknown> = {}): LoadedConfig {
 	return resolveConfig({ instances, ...extra } as ConfigFile, ENV);
@@ -21,6 +21,17 @@ function anysearch(base: string): Record<string, unknown> {
 
 function firecrawl(base: string): Record<string, unknown> {
 	return { id: "firecrawl", preset: "firecrawl", mode: "sdk", baseUrl: base, keys: ["${KEY_A}"] };
+}
+
+function cloudflare(base: string): Record<string, unknown> {
+	return {
+		id: "cloudflare",
+		preset: "cloudflare",
+		mode: "sdk",
+		baseUrl: `${base}/client/v4`,
+		accountId: "${CF_ACCOUNT_ID}",
+		keys: ["${KEY_A}"],
+	};
 }
 
 function service(loaded: LoadedConfig): SearchService {
@@ -276,6 +287,28 @@ test("html 格式跳过 anysearch，由 firecrawl 抓取", async (t) => {
 	assert.equal(response.title, "Example page");
 	assert.equal(response.instance, "firecrawl");
 	assert.equal(response.providerUsed, "firecrawl");
+});
+
+test("html 格式跳过 anysearch，由 cloudflare 抓取", async (t) => {
+	const first = await startMockServer((request, response) => sendJson(response, 200, { code: 0, data: { content: "x" } }));
+	const second = await startMockServer((request, response) =>
+		sendJson(response, 200, { result: "<p>Hello</p>", success: true, errors: [], messages: [] }),
+	);
+	t.after(() => first.close());
+	t.after(() => second.close());
+
+	const loaded = config([anysearch(first.base), cloudflare(second.base)], {
+		fetchChain: ["anysearch", "cloudflare"],
+	});
+	const response = await service(loaded).extract({ url: "https://example.com/a", format: "html" });
+
+	assert.equal(first.requests.length, 0);
+	assert.equal(second.requests.length, 1);
+	assert.ok(second.requests[0]?.path.endsWith("/browser-rendering/content"));
+	assert.deepEqual(second.requests[0]?.json, { url: "https://example.com/a" });
+	assert.equal(response.content, "<p>Hello</p>");
+	assert.equal(response.instance, "cloudflare");
+	assert.equal(response.providerUsed, "cloudflare");
 });
 
 test("未知实例直接报错，不发请求", async (t) => {

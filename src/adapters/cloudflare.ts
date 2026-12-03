@@ -1,12 +1,19 @@
 import type { ResolvedInstance } from "../config.ts";
 import type { ProviderResponse, RequestSpec } from "../http.ts";
 import type { ExtractOutput, ExtractParams, SearchAdapter, SearchHit, SearchOutput, SearchParams } from "./types.ts";
-import { asArray, asRecord, asString, businessFailure, countryGapNote, markdownOnlyExtract, qualityGapNote, rejectUnsupported, sourceModeGapNote, topicGapNote } from "./util.ts";
+import { asArray, asRecord, asString, businessFailure, countryGapNote, qualityGapNote, rejectUnsupported, sourceModeGapNote, topicGapNote } from "./util.ts";
 
 const MAX_RESULTS = 10;
 
 /** 请求体必须带网关 id；每个账号有名为 default 的网关。 */
 const GATEWAY_ID = "default";
+
+const EXTRACT_PATH = {
+	markdown: "markdown",
+	html: "content",
+	json: "json",
+	links: "links",
+} as const;
 
 /** 域名、时间与答案过滤都没有对应请求字段。 */
 function unsupportedParams(params: SearchParams): string[] {
@@ -32,6 +39,19 @@ function resultOf(response: ProviderResponse): unknown {
 	return body.result;
 }
 
+/** 按 format 取 result 正文；缺字段时返回 undefined，由 checkExtract 判失败。 */
+function extractContent(result: unknown, params: ExtractParams): string | undefined {
+	if (params.format === "json") {
+		if (result == null) return undefined;
+		return JSON.stringify(result);
+	}
+	if (params.format === "links") {
+		if (!Array.isArray(result)) return undefined;
+		return JSON.stringify(result);
+	}
+	return asString(result);
+}
+
 function hitOf(value: unknown): SearchHit | undefined {
 	const item = asRecord(value);
 	if (!item) return undefined;
@@ -44,7 +64,7 @@ function hitOf(value: unknown): SearchHit | undefined {
 	return hit;
 }
 
-/** Cloudflare：Bearer 鉴权，Web Search 搜网页，Browser Rendering 取 markdown 正文。 */
+/** Cloudflare：Bearer 鉴权，Web Search 搜网页，Browser Rendering 按 format 取正文。 */
 export const cloudflareAdapter: SearchAdapter = {
 	preset: "cloudflare",
 	capabilities: { search: true, fetch: true },
@@ -86,18 +106,25 @@ export const cloudflareAdapter: SearchAdapter = {
 	},
 
 	buildExtract(instance: ResolvedInstance, params: ExtractParams): RequestSpec {
-		return { instance, path: "markdown", method: "POST", body: { url: params.url } };
+		const body: Record<string, unknown> = { url: params.url };
+		if (params.format === "json") {
+			body.response_format = { type: "json_schema", json_schema: params.schema };
+		}
+		return { instance, path: EXTRACT_PATH[params.format], method: "POST", body };
 	},
 
-	checkExtract(response: ProviderResponse): void {
-		if (!asString(resultOf(response))) {
-			throw businessFailure(response, "cloudflare 抓取未返回 markdown", "network");
+	checkExtract(response: ProviderResponse, params: ExtractParams): void {
+		if (extractContent(resultOf(response), params) === undefined) {
+			throw businessFailure(response, `cloudflare 抓取未返回 ${params.format}`, "network");
 		}
 	},
 
-	mapExtract(response: ProviderResponse): ExtractOutput {
-		return { content: asString(resultOf(response)) ?? "" };
+	mapExtract(response: ProviderResponse, params: ExtractParams): ExtractOutput {
+		return { content: extractContent(resultOf(response), params) ?? "" };
 	},
 
-	unsupportedExtract: markdownOnlyExtract,
+	/** 已兑现 markdown、html、json 与 links，不按格式裁链。 */
+	unsupportedExtract() {
+		return [];
+	},
 };
