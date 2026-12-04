@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.1
+
+- 版本号递增，包内容与 0.1.0 相同
+
 ## 0.1.0
 
 - 首个版本：`web-search`、`web-fetch` 两个工具与 `/search` 命令
