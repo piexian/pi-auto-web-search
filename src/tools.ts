@@ -15,7 +15,8 @@ import { HttpClient, ProviderError, type ProviderAttempt } from "./http.ts";
 import { formatInstanceQuotaSummary, UsageStore } from "./key-quota.ts";
 import { SearchService, type ExtractResponse, type MapResponse, type SearchResponse } from "./search-service.ts";
 import { openSearchPanel, runCloudflareLogin, runCloudflareLogout } from "./settings-ui.ts";
-import type { MapLink, SearchResult } from "./adapters/types.ts";
+import { ADAPTERS } from "./adapters/index.ts";
+import type { AdapterCapabilities, MapLink, SearchResult } from "./adapters/types.ts";
 
 /** 单条摘要在工具输出里的上限，避免把长正文全部塞回模型上下文。 */
 const SNIPPET_CHARS = 400;
@@ -168,11 +169,40 @@ function stringEnum<const T extends readonly string[]>(values: T, description: s
 	return Type.Unsafe<T[number]>({ type: "string", enum: [...values], description });
 }
 
+const PROVIDER_GUIDELINE = "Omit provider by default. Set it only when the user explicitly names a provider.";
+
+/** pi 校验前和直接 execute 时都检查原始路由字段，避免误走默认链。 */
+function providerRouting(operation: keyof AdapterCapabilities) {
+	const providers = Object.values(ADAPTERS)
+		.filter((adapter) => adapter.capabilities[operation])
+		.map((adapter) => adapter.preset);
+	const parameter = Type.Optional(stringEnum(providers, "默认按配置顺序调用；仅在用户点名供应商时传其 preset ID"));
+
+	function prepareArguments<T>(args: unknown): T {
+		if (args !== null && typeof args === "object") {
+			let message: string | undefined;
+			if (Object.hasOwn(args, "instance") || Object.hasOwn(args, "chain")) {
+				message = "不再接受 instance 或 chain；要指定供应商，请使用 provider";
+			} else if ("provider" in args && !providers.some((id) => id === args.provider)) {
+				const supplied = typeof args.provider === "string" ? `「${args.provider}」` : "";
+				message = `web-${operation} 不支持 provider${supplied}，可选值：${providers.join("、")}`;
+			}
+			if (message) throw new ProviderError({ instance: "", code: "invalidRequest", message });
+		}
+		return args as T;
+	}
+
+	return { parameter, prepareArguments };
+}
+
+const searchRouting = providerRouting("search");
+const fetchRouting = providerRouting("fetch");
+const mapRouting = providerRouting("map");
+
 /** 搜索工具参数。 */
 const searchParameters = Type.Object({
 	query: Type.String({ description: "搜索关键词" }),
-	instance: Type.Optional(Type.String({ description: "指定实例 id，跳过默认链" })),
-	chain: Type.Optional(Type.Array(Type.String(), { description: "临时覆盖实例顺序" })),
+	provider: searchRouting.parameter,
 	limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 20, description: "结果条数，默认 10，上限 20" })),
 	quality: Type.Optional(
 		stringEnum(["basic", "advanced", "deep"] as const, "搜索深度或推理档位，默认 basic，各供应商按自身能力映射"),
@@ -194,7 +224,7 @@ const searchParameters = Type.Object({
 	freshness: Type.Optional(stringEnum(["day", "week", "month", "year"] as const, "结果时间范围")),
 	contents: Type.Optional(stringEnum(["none", "summary", "markdown"] as const, "结果正文的形式")),
 	answer: Type.Optional(Type.Boolean({ description: "同时返回整理后的答案，仅部分供应商支持" })),
-});
+}, { additionalProperties: false });
 
 /** 站点地图工具参数。 */
 const mapParameters = Type.Object({
@@ -203,9 +233,8 @@ const mapParameters = Type.Object({
 		Type.String({ description: "站点地图指引，仅 Tavily 兑现；Firecrawl 跳过并写 notes" }),
 	),
 	limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 100, description: "返回 URL 条数，默认 50，上限 100" })),
-	instance: Type.Optional(Type.String({ description: "指定实例 id，跳过默认链" })),
-	chain: Type.Optional(Type.Array(Type.String(), { description: "临时覆盖实例顺序" })),
-});
+	provider: mapRouting.parameter,
+}, { additionalProperties: false });
 
 /** 抓取工具参数。 */
 const fetchParameters = Type.Object({
@@ -221,8 +250,8 @@ const fetchParameters = Type.Object({
 			description: "JSON 抓取结构；不传 format 时当作 json；Firecrawl 与 Cloudflare 支持",
 		}),
 	),
-	instance: Type.Optional(Type.String({ description: "指定实例 id，跳过默认抓取链" })),
-});
+	provider: fetchRouting.parameter,
+}, { additionalProperties: false });
 
 /** 搜索成功的结构化输出。 */
 const searchSuccessOutput = Type.Object({
@@ -539,15 +568,18 @@ export function createSearchTool(runtime: SearchRuntime): ToolDefinition<typeof 
 		description: "搜索互联网并返回带供应商来源的统一结果；支持多实例自动故障切换，失败时返回尝试链与原因。",
 		promptSnippet: "Search the web through the configured provider chain",
 		promptGuidelines: [
+			PROVIDER_GUIDELINE,
 			"Use web-search for internet searches and cite the returned urls.",
 			"Use web-fetch when a page's full content is needed instead of a snippet.",
 			"Use web-map to discover URLs on a website.",
 		],
+		prepareArguments: searchRouting.prepareArguments,
 		parameters: searchParameters,
 		outputSchema: searchOutput,
 		async execute(_toolCallId, params: SearchParams, signal) {
 			const started = Date.now();
 			try {
+				searchRouting.prepareArguments(params);
 				const { service } = runtime.snapshot();
 				const response = await service.search({
 					query: params.query,
@@ -561,8 +593,7 @@ export function createSearchTool(runtime: SearchRuntime): ToolDefinition<typeof 
 					freshness: params.freshness,
 					contents: params.contents,
 					answer: params.answer,
-					instance: params.instance,
-					chain: params.chain,
+					provider: params.provider,
 					signal,
 				});
 				const elapsedMs = Date.now() - started;
@@ -609,7 +640,7 @@ export function createSearchTool(runtime: SearchRuntime): ToolDefinition<typeof 
 		},
 		renderCall(args, theme) {
 			let text = theme.fg("toolTitle", theme.bold("web-search ")) + theme.fg("muted", `"${args.query}"`);
-			const hints = [args.instance && `实例 ${args.instance}`, args.limit !== undefined && `${args.limit} 条`];
+			const hints = [args.provider && `供应商 ${args.provider}`, args.limit !== undefined && `${args.limit} 条`];
 			const visible = hints.filter((hint): hint is string => Boolean(hint));
 			if (visible.length > 0) text += theme.fg("dim", ` · ${visible.join(" · ")}`);
 			return new Text(text, 0, 0);
@@ -627,6 +658,8 @@ export function createFetchTool(runtime: SearchRuntime): ToolDefinition<typeof f
 		label: "Web Fetch",
 		description: "抓取单个网页正文，默认返回实时 Markdown，也可转为纯文本，或按 html / json / links 提取；支持多实例自动故障切换。",
 		promptSnippet: "Fetch a web page as markdown, text, html, json, or links",
+		promptGuidelines: [PROVIDER_GUIDELINE],
+		prepareArguments: fetchRouting.prepareArguments,
 		parameters: fetchParameters,
 		outputSchema: fetchOutput,
 		async execute(_toolCallId, params: FetchParams, signal) {
@@ -637,11 +670,12 @@ export function createFetchTool(runtime: SearchRuntime): ToolDefinition<typeof f
 					: (params.format ?? "markdown");
 
 			try {
+				fetchRouting.prepareArguments(params);
 				const { service } = runtime.snapshot();
 				const response = await service.extract({
 					url: params.url,
 					format,
-					instance: params.instance,
+					provider: params.provider,
 					signal,
 					...(params.schema === undefined ? {} : { schema: params.schema }),
 				});
@@ -694,7 +728,7 @@ export function createFetchTool(runtime: SearchRuntime): ToolDefinition<typeof f
 		},
 		renderCall(args, theme) {
 			let text = theme.fg("toolTitle", theme.bold("web-fetch ")) + theme.fg("muted", args.url);
-			const hints = [args.format && args.format, args.instance && `实例 ${args.instance}`];
+			const hints = [args.format && args.format, args.provider && `供应商 ${args.provider}`];
 			const visible = hints.filter((hint): hint is string => Boolean(hint));
 			if (visible.length > 0) text += theme.fg("dim", ` · ${visible.join(" · ")}`);
 			return new Text(text, 0, 0);
@@ -713,21 +747,23 @@ export function createMapTool(runtime: SearchRuntime): ToolDefinition<typeof map
 		description: "遍历站点发现 URL，目前 Tavily 与 Firecrawl 兑现，支持故障切换。",
 		promptSnippet: "Map a website to a list of URLs",
 		promptGuidelines: [
+			PROVIDER_GUIDELINE,
 			"Use web-map to discover which pages exist on a website.",
 			"Use web-fetch when a page's full content is needed.",
 		],
+		prepareArguments: mapRouting.prepareArguments,
 		parameters: mapParameters,
 		outputSchema: mapOutput,
 		async execute(_toolCallId, params: MapToolParams, signal) {
 			const started = Date.now();
 			try {
+				mapRouting.prepareArguments(params);
 				const { service } = runtime.snapshot();
 				const response = await service.map({
 					url: params.url,
 					instructions: params.instructions,
 					limit: params.limit,
-					instance: params.instance,
-					chain: params.chain,
+					provider: params.provider,
 					signal,
 				});
 				const elapsedMs = Date.now() - started;
@@ -773,7 +809,7 @@ export function createMapTool(runtime: SearchRuntime): ToolDefinition<typeof map
 		},
 		renderCall(args, theme) {
 			let text = theme.fg("toolTitle", theme.bold("web-map ")) + theme.fg("muted", args.url);
-			const hints = [args.instance && `实例 ${args.instance}`, args.limit !== undefined && `${args.limit} 条`];
+			const hints = [args.provider && `供应商 ${args.provider}`, args.limit !== undefined && `${args.limit} 条`];
 			const visible = hints.filter((hint): hint is string => Boolean(hint));
 			if (visible.length > 0) text += theme.fg("dim", ` · ${visible.join(" · ")}`);
 			return new Text(text, 0, 0);

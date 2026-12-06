@@ -100,13 +100,16 @@ pi -e .
 
 ## 工具说明
 
+三个工具默认使用你配置的有效链：搜索用搜索链，抓取和站点地图用抓取链。只有点名供应商时才传 `provider`（供应商的 `preset` 值）。工具只按原顺序尝试链上该供应商的可用实例，并遵守现有故障切换设置；如果没有实例支持本次请求，工具会直接报错，不发请求。
+
+旧调用请移除 `instance` 和 `chain`，这两个输入都会被拒绝。要测试指定实例，请用 `/search test <实例ID>`。
+
 ### `web-search`
 
 | 参数 | 说明 |
 | --- | --- |
 | `query` | 必填，搜索关键词 |
-| `instance` | 指定单个实例 ID，跳过默认回退顺序 |
-| `chain` | 仅本次调用覆盖实例尝试顺序 |
+| `provider` | 可选，支持上表中的八家供应商 |
 | `limit` | 结果条数，范围 1–20，默认 10 |
 | `domains` | 仅保留指定域名下的结果 |
 | `excludeDomains` | 排除指定域名下的结果 |
@@ -145,7 +148,7 @@ pi -e .
 | `url` | 必填，要抓取的 HTTP(S) 地址 |
 | `format` | `markdown`（默认）、`text`、`html`、`json`、`links`。`text` 由 Tavily 原生 `format=text` 兑现，其余实例抓 markdown 再本地转换；`html` / `json` / `links` 仅 Firecrawl 与 Cloudflare 兑现，链上其余实例跳过 |
 | `schema` | JSON 抓取结构；单独出现时当作 `json`。仅 Firecrawl、Cloudflare |
-| `instance` | 指定单个实例 ID，跳过默认抓取顺序 |
+| `provider` | 可选：`tavily`、`exa`、`firecrawl`、`deepseek`、`cloudflare`、`anysearch` |
 
 ### `web-map`
 
@@ -154,7 +157,7 @@ pi -e .
 | `url` | 必填，要遍历的 HTTP(S) 地址 |
 | `instructions` | 站点地图指引，仅 Tavily 兑现；Firecrawl 跳过并写 notes |
 | `limit` | 返回条数，范围 1–100，默认 50 |
-| `instance` | 指定单个实例 ID，跳过默认顺序 |
+| `provider` | 可选：`tavily`、`firecrawl` |
 
 ## 返回格式与失败排查
 

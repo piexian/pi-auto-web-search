@@ -3,6 +3,8 @@ import assert from "node:assert/strict";
 import { mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { runToolCall } from "@earendil-works/pi-agent-core";
+import { fauxAssistantMessage, fauxToolCall, validateToolArguments, type JsonObject } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionCommandContext, ExtensionToolContext, Theme } from "@earendil-works/pi-coding-agent";
 import extension from "../extensions/web-search.ts";
 import { createFetchTool, createMapTool, createSearchCommand, createSearchTool, SearchRuntime, statusText } from "../src/tools.ts";
@@ -112,6 +114,18 @@ test("工具参数按计划暴露必填项与 limit 范围", () => {
 	assert.deepEqual(searchSchema.properties.sourceMode?.enum, ["public", "authoritative", "mixed"]);
 	assert.deepEqual(searchSchema.properties.topic?.enum, ["general", "news"]);
 	assert.equal(searchSchema.properties.country?.type, "string");
+	const fetchProviders = ["tavily", "exa", "firecrawl", "deepseek", "cloudflare", "anysearch"];
+	for (const [tool, providers] of [
+		[search, [...fetchProviders, "xai", "tencent"]],
+		[fetch, fetchProviders],
+		[map, ["tavily", "firecrawl"]],
+	] as const) {
+		const parameter = tool.parameters.properties.provider;
+		assert.ok("enum" in parameter && Array.isArray(parameter.enum));
+		assert.deepEqual([...parameter.enum].sort(), [...providers].sort());
+		assert.equal("instance" in tool.parameters.properties, false);
+		assert.equal("chain" in tool.parameters.properties, false);
+	}
 	// 缓存年龄由插件固定，agent 不能通过工具参数调整。
 	for (const name of ["maxAgeHours", "max_age_hours", "maxAge", "live", "livecrawl"]) {
 		assert.equal(name in searchSchema.properties, false, `web-search 不应暴露 ${name}`);
@@ -175,28 +189,99 @@ test("真实本地服务上搜索返回统一结果与渲染摘要", async (t) =
 	assert.match(expanded, /Pi 文档/);
 });
 
-test("instance 指定与 chain 覆盖都只打目标实例", async (t) => {
-	const first = await startMockServer((_request, response) =>
-		sendJson(response, 200, searchBody([{ title: "first", url: "https://example.com/first" }])),
-	);
-	const second = await startMockServer((_request, response) =>
-		sendJson(response, 200, searchBody([{ title: "second", url: "https://example.com/second" }])),
-	);
-	t.after(() => first.close());
-	t.after(() => second.close());
-	const { dir, runtime } = harness([anysearchInstance("a", first.base), anysearchInstance("b", second.base)]);
+test("旧路由参数在 pi 校验、codemode 的嵌套调用和直接 execute 时都不能触发请求", async (t) => {
+	const server = await startMockServer((_request, response) => sendJson(response, 200, { results: [] }));
+	t.after(() => server.close());
+	const { dir, runtime } = harness([tavilyInstance("custom-id", server.base)]);
 	t.after(() => rmSync(dir, { recursive: true, force: true }));
 
-	const tool = createSearchTool(runtime);
-	const byInstance = await tool.execute("call-1", { query: "q", instance: "b" }, undefined, undefined, TOOL_CONTEXT);
-	assert.equal(byInstance.details.instance, "b");
-	assert.equal(first.requests.length, 0);
-	assert.equal(second.requests.length, 1);
+	for (const [tool, input] of [
+		[createSearchTool(runtime), { query: "q" }],
+		[createFetchTool(runtime), { url: "https://example.com/" }],
+		[createMapTool(runtime), { url: "https://example.com/" }],
+	] as const) {
+		const invalid: JsonObject[] = [
+			{ instance: "custom-id" }, { chain: ["custom-id"] }, { provider: "tavily", instance: null },
+			{ provider: null }, { provider: "custom-id" },
+		];
+		if (tool.name !== "web-search") invalid.push({ provider: "xai" });
+		if (tool.name === "web-map") invalid.push({ provider: "exa" });
+		for (const route of invalid) {
+			const call = fauxToolCall(tool.name, { ...input, ...route });
+			if ("chain" in route || "instance" in route) {
+				assert.throws(() => validateToolArguments(tool, call), /instance|chain/);
+			}
+			const nested = await runToolCall(call, {
+				tools: [{ ...tool, execute: (id, args, signal) => tool.execute(id, args, signal, undefined, TOOL_CONTEXT) }],
+				context: { messages: [] }, assistantMessage: fauxAssistantMessage(call),
+			});
+			assert.equal(nested.isError, true);
+			assert.match(textOf(nested.result.content), /instance|chain|provider/);
+			const direct = await tool.execute(call.id, call.arguments as never, undefined, undefined, TOOL_CONTEXT);
+			assert.equal(direct.isError, true);
+			assert.deepEqual((direct.structuredContent as JsonObject).attempts, []);
+			assert.match(textOf(direct.content), /instance|chain|provider/);
+		}
+	}
+	assert.equal(server.requests.length, 0);
+});
 
-	const byChain = await tool.execute("call-2", { query: "q", chain: ["b"] }, undefined, undefined, TOOL_CONTEXT);
-	assert.equal(byChain.details.instance, "b");
-	assert.equal(first.requests.length, 0);
-	assert.equal(second.requests.length, 2);
+test("点名供应商后只在有效搜索链上按配置顺序切换同供应商实例", async (t) => {
+	const server = await startMockServer((request, response) => {
+		if (request.path === "/second/search") return sendJson(response, 200, { results: [] });
+		sendJson(response, 500, { detail: "down" });
+	});
+	t.after(() => server.close());
+	const instances = [
+		tavilyInstance("outside", `${server.base}/outside`),
+		tavilyInstance("second", `${server.base}/second`),
+		anysearchInstance("tavily", `${server.base}/different-provider`),
+		tavilyInstance("first", `${server.base}/first`),
+		{ ...tavilyInstance("disabled", `${server.base}/disabled`), enabled: false },
+	];
+	const defaultChain = ["tavily", "disabled", "first", "second"];
+	for (const enabled of [true, false]) {
+		const { dir, runtime } = harness(instances, { defaultChain, failover: { enabled } });
+		t.after(() => rmSync(dir, { recursive: true, force: true }));
+		const tool = createSearchTool(runtime);
+		const params = { query: "q", provider: "tavily" } as const;
+		const before = server.requests.length;
+		const result = await tool.execute("id", params, undefined, undefined, TOOL_CONTEXT);
+		const paths = server.requests.slice(before).map((request) => request.path);
+		if (enabled) {
+			assert.deepEqual(paths, ["/first/search", "/second/search"]);
+			assert.equal(result.details.instance, "second");
+			assert.equal(result.details.degraded, true);
+		} else {
+			assert.deepEqual(paths, ["/first/search"]);
+			assert.equal(result.isError, true);
+			assert.deepEqual((result.structuredContent as JsonObject).unattempted, [{ instance: "second", provider: "tavily" }]);
+		}
+	}
+});
+
+test("搜索用搜索链，抓取和站点地图用抓取链；没有匹配或能力不足时不跨供应商", async (t) => {
+	const server = await startMockServer((_request, response) => sendJson(response, 500, { detail: "unexpected" }));
+	t.after(() => server.close());
+	const { dir, runtime } = harness([
+		tavilyInstance("tv", server.base), firecrawlInstance("fc", server.base),
+	], { defaultChain: ["fc"], fetchChain: ["tv"] });
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const url = "https://example.com/";
+	const search = createSearchTool(runtime);
+	const fetch = createFetchTool(runtime);
+	const map = createMapTool(runtime);
+	for (const [result, reason] of [
+		[await search.execute("id", { query: "q", provider: "tavily" }, undefined, undefined, TOOL_CONTEXT), /web-search.*tavily/],
+		[await fetch.execute("id", { url, provider: "firecrawl" }, undefined, undefined, TOOL_CONTEXT), /web-fetch.*firecrawl/],
+		[await map.execute("id", { url, provider: "firecrawl" }, undefined, undefined, TOOL_CONTEXT), /web-map.*firecrawl/],
+		[await fetch.execute("id", { url, provider: "tavily", format: "html" }, undefined, undefined, TOOL_CONTEXT), /web-fetch.*tavily.*不支持 html/],
+	] as const) {
+		assert.equal(result.isError, true);
+		assert.match(textOf(result.content), reason);
+		assert.deepEqual((result.structuredContent as JsonObject).attempts, []);
+	}
+	assert.equal(server.requests.length, 0);
 });
 
 test("链上首实例失败后换下一个并标记降级", async (t) => {
@@ -543,18 +628,22 @@ test("firecrawl 抓取 html 与带 schema 的 json", async (t) => {
 		}),
 	);
 	t.after(() => server.close());
-	const { dir, runtime } = harness([firecrawlInstance("firecrawl", server.base)], { fetchChain: ["firecrawl"] });
+	const { dir, runtime } = harness([
+		firecrawlInstance("primary", `${server.base}/primary`), firecrawlInstance("fetch-only", server.base),
+	], { defaultChain: ["primary"], fetchChain: ["fetch-only"] });
 	t.after(() => rmSync(dir, { recursive: true, force: true }));
 
 	const tool = createFetchTool(runtime);
 	const html = await tool.execute(
 		"call-1",
-		{ url: "https://example.com/page", format: "html" },
+		{ url: "https://example.com/page", format: "html", provider: "firecrawl" },
 		undefined,
 		undefined,
 		TOOL_CONTEXT,
 	);
 	assert.equal(html.isError, undefined);
+	assert.equal(html.details.instance, "fetch-only");
+	assert.equal(server.requests[0]?.path, "/v2/scrape");
 	assert.match(textOf(html.content), /<p>Hello<\/p>/);
 
 	const json = await tool.execute(
@@ -585,23 +674,26 @@ test("web-map 用 firecrawl 返回链接列表", async (t) => {
 		}),
 	);
 	t.after(() => server.close());
-	const { dir, runtime } = harness([firecrawlInstance("firecrawl", server.base)], { fetchChain: ["firecrawl"] });
+	const { dir, runtime } = harness([
+		tavilyInstance("tv", `${server.base}/tv`), firecrawlInstance("fc", server.base),
+	], { fetchChain: ["tv", "fc"] });
 	t.after(() => rmSync(dir, { recursive: true, force: true }));
 
 	const tool = createMapTool(runtime);
 	const result = await tool.execute(
 		"call-1",
-		{ url: "https://example.com/" },
+		{ url: "https://example.com/", provider: "firecrawl" },
 		undefined,
 		undefined,
 		TOOL_CONTEXT,
 	);
 
 	assert.equal(result.isError, undefined);
-	assert.equal(result.details.instance, "firecrawl");
+	assert.equal(result.details.instance, "fc");
+	assert.deepEqual(server.requests.map((request) => request.path), ["/v2/map"]);
 	assert.equal(result.details.providerUsed, "firecrawl");
 	assert.equal(result.details.count, 2);
-	assert.match(textOf(result.content), /实例 firecrawl（firecrawl）/);
+	assert.match(textOf(result.content), /实例 fc（firecrawl）/);
 	assert.match(textOf(result.content), /Home/);
 	assert.match(textOf(result.content), /https:\/\/example\.com\/about/);
 	const structured = result.structuredContent as {
@@ -675,7 +767,9 @@ test("/search 命令列状态、测试连接与用法提示", async (t) => {
 		sendJson(response, 200, searchBody([{ title: "ok", url: "https://example.com/ok" }])),
 	);
 	t.after(() => server.close());
-	const { dir, runtime } = harness([anysearchInstance("main", server.base)]);
+	const { dir, runtime } = harness([
+		anysearchInstance("main", server.base), anysearchInstance("off-chain", `${server.base}/off-chain`),
+	], { defaultChain: ["main"] });
 	t.after(() => rmSync(dir, { recursive: true, force: true }));
 
 	const notices: { message: string; type?: string }[] = [];
@@ -694,6 +788,10 @@ test("/search 命令列状态、测试连接与用法提示", async (t) => {
 	assert.equal(notices.at(-1)?.type, "info");
 	assert.match(notices.at(-1)?.message ?? "", /连接正常：main（anysearch）/);
 	assert.equal(server.requests.length, 1);
+
+	await command.handler("test off-chain", ctx);
+	assert.match(notices.at(-1)?.message ?? "", /连接正常：off-chain（anysearch）/);
+	assert.equal(server.requests.at(-1)?.path, "/off-chain/v1/search");
 
 	await command.handler("test missing", ctx);
 	assert.equal(notices.at(-1)?.type, "error");

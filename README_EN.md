@@ -100,13 +100,16 @@ When no configuration file exists yet, the extension includes an anonymous `anys
 
 ## Tools
 
+All three tools use your effective chain by default: the search chain for searches, and the fetch chain for fetches and site maps. Set `provider` (a provider `preset` ID) only when requesting a particular provider. Only its available instances on that chain are tried, in order and under your failover settings. If none supports the request, the tool returns an error without sending a request.
+
+Remove `instance` and `chain` from existing tool calls; both inputs are rejected. To test a specific instance, use `/search test <instance-id>`.
+
 ### `web-search`
 
 | Parameter | Description |
 | --- | --- |
 | `query` | Required search query |
-| `instance` | Target a single instance ID and bypass the default chain |
-| `chain` | Override the fallback instance order for one call |
+| `provider` | Optional; accepts any of the eight preset IDs listed above |
 | `limit` | Number of results, 1–20, default `10` |
 | `domains` | Restrict results to these domains |
 | `excludeDomains` | Exclude results from these domains |
@@ -145,7 +148,7 @@ When no configuration file exists yet, the extension includes an anonymous `anys
 | `url` | Required HTTP(S) URL to fetch |
 | `format` | `markdown` (default), `text`, `html`, `json`, `links`. `text` is fulfilled by Tavily's native `format=text`; other instances fetch markdown and convert locally; `html` / `json` / `links` are fulfilled only by Firecrawl and Cloudflare, other instances on the chain are skipped |
 | `schema` | JSON scrape schema; treated as `json` when given alone. Firecrawl and Cloudflare only |
-| `instance` | Target a single instance ID and bypass the default fetch chain |
+| `provider` | Optional: `tavily`, `exa`, `firecrawl`, `deepseek`, `cloudflare`, `anysearch` |
 
 ### `web-map`
 
@@ -154,7 +157,7 @@ When no configuration file exists yet, the extension includes an anonymous `anys
 | `url` | Required HTTP(S) URL to map |
 | `instructions` | Mapping guidance; Tavily only. Firecrawl skips it and records a note |
 | `limit` | Number of URLs, 1–100, default `50` |
-| `instance` | Target a single instance ID and bypass the default chain |
+| `provider` | Optional: `tavily`, `firecrawl` |
 
 ## Output & Failure Diagnostics
 

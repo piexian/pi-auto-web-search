@@ -29,7 +29,13 @@ const DEFAULT_MAP_LIMIT = 50;
 
 const DEFAULT_QUALITY: SearchQuality = "basic";
 
-export interface SearchRequest {
+interface ServiceRoute {
+	provider?: PresetId;
+	/** 命令与设置面板按实例 ID 测试连接。 */
+	instance?: string;
+}
+
+export interface SearchRequest extends ServiceRoute {
 	query: string;
 	limit?: number;
 	quality?: SearchQuality;
@@ -42,8 +48,6 @@ export interface SearchRequest {
 	freshness?: Freshness;
 	contents?: ContentsMode;
 	answer?: boolean;
-	instance?: string;
-	chain?: string[];
 	signal?: AbortSignal;
 }
 
@@ -58,12 +62,10 @@ export interface SearchResponse {
 	rateLimit?: RateLimitInfo;
 }
 
-export interface ExtractRequest {
+export interface ExtractRequest extends ServiceRoute {
 	url: string;
 	format?: FetchOutputFormat;
 	schema?: Record<string, unknown>;
-	instance?: string;
-	chain?: string[];
 	signal?: AbortSignal;
 }
 
@@ -79,12 +81,10 @@ export interface ExtractResponse {
 	rateLimit?: RateLimitInfo;
 }
 
-export interface MapRequest {
+export interface MapRequest extends ServiceRoute {
 	url: string;
 	instructions?: string;
 	limit?: number;
-	instance?: string;
-	chain?: string[];
 	signal?: AbortSignal;
 }
 
@@ -221,7 +221,7 @@ export class SearchService {
 		const { params, notes: paramNotes } = normalizeParams(this.config, request);
 		const { chain, notes } = this.resolveChain(
 			request,
-			this.config.searchChain,
+			"web-search",
 			(instance) => this.adapterFor(instance).unsupported(params),
 		);
 		const response = await this.client.execute(
@@ -267,7 +267,7 @@ export class SearchService {
 		const params: ExtractParams = { url, format };
 		if (request.schema !== undefined) params.schema = request.schema;
 
-		const { chain, notes } = this.resolveChain(request, this.config.fetchChain, (instance) =>
+		const { chain, notes } = this.resolveChain(request, "web-fetch", (instance) =>
 			this.fetchGap(instance, params),
 		);
 		const response = await this.client.execute(
@@ -302,7 +302,7 @@ export class SearchService {
 		const instructions = request.instructions?.trim();
 		if (instructions) params.instructions = instructions;
 
-		const { chain, notes } = this.resolveChain(request, this.config.fetchChain, (instance) =>
+		const { chain, notes } = this.resolveChain(request, "web-map", (instance) =>
 			this.mapGap(instance),
 		);
 		const response = await this.client.execute(
@@ -330,34 +330,35 @@ export class SearchService {
 		return this.client.poolState(instanceId);
 	}
 
-	/** 显式实例不做裁剪，直接报出不能兑现的参数；默认链则跳过并记录原因。 */
+	/** 实例测试只调用目标实例；工具调用只在当前操作的有效链内筛选。 */
 	private resolveChain(
-		request: { instance?: string; chain?: string[] },
-		fallback: string[],
-		capability?: (instance: ResolvedInstance) => string[],
+		request: ServiceRoute,
+		operation: "web-search" | "web-fetch" | "web-map",
+		capability: (instance: ResolvedInstance) => string[],
 	): ResolvedChain {
 		if (request.instance !== undefined) {
 			const instance = this.instanceOf(request.instance);
 			const unavailable = this.unavailableReason(instance);
 			if (unavailable) throw requestError(`实例不可用：${instance.id}（${unavailable}）`);
-			const unsupported = capability?.(instance) ?? [];
+			const unsupported = capability(instance);
 			if (unsupported.length > 0) {
 				throw requestError(`实例 ${instance.id} 不支持 ${unsupported.join("、")}`);
 			}
 			return { chain: [instance.id], notes: [] };
 		}
 
-		const ids = request.chain ?? fallback;
+		const ids = operation === "web-search" ? this.config.searchChain : this.config.fetchChain;
 		const chain: string[] = [];
 		const notes: string[] = [];
 		for (const id of ids) {
 			const instance = this.instanceOf(id);
+			if (request.provider !== undefined && instance.preset.id !== request.provider) continue;
 			const unavailable = this.unavailableReason(instance);
 			if (unavailable) {
 				notes.push(`已跳过 ${id}：${unavailable}`);
 				continue;
 			}
-			const unsupported = capability?.(instance) ?? [];
+			const unsupported = capability(instance);
 			if (unsupported.length > 0) {
 				notes.push(`已跳过 ${id}：不支持 ${unsupported.join("、")}`);
 				continue;
@@ -366,6 +367,10 @@ export class SearchService {
 		}
 
 		if (chain.length === 0) {
+			if (request.provider !== undefined) {
+				const reason = notes.join("；") || "当前链上没有该供应商的可用实例";
+				throw requestError(`${operation} 的供应商 ${request.provider} 没有可调用的实例：${reason}`);
+			}
 			const reasons = notes.length > 0
 				? notes.join("；")
 				: this.config.instances
