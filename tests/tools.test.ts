@@ -7,6 +7,7 @@ import { runToolCall } from "@earendil-works/pi-agent-core";
 import { fauxAssistantMessage, fauxToolCall, validateToolArguments, type JsonObject } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionCommandContext, ExtensionToolContext, Theme } from "@earendil-works/pi-coding-agent";
 import extension from "../extensions/web-search.ts";
+import { instanceRows } from "../src/settings-ui.ts";
 import { createFetchTool, createMapTool, createSearchCommand, createSearchTool, SearchRuntime, statusText } from "../src/tools.ts";
 import { sendJson, startMockServer } from "./mock-server.ts";
 
@@ -147,6 +148,7 @@ test("工具参数按计划暴露必填项与 limit 范围", () => {
 		assert.ok(variants?.[0]?.properties && "providerUsed" in variants[0].properties, `${label} 成功分支应声明 providerUsed`);
 		assert.ok(variants?.[1]?.properties && "attempts" in variants[1].properties, `${label} 失败分支应声明 attempts`);
 		assert.ok(variants?.[1]?.properties && "unattempted" in variants[1].properties, `${label} 失败分支应声明 unattempted`);
+		assert.doesNotMatch(JSON.stringify(schema), /"instance"|"message"|"diagnostics"/, label);
 	}
 });
 
@@ -165,7 +167,7 @@ test("真实本地服务上搜索返回统一结果与渲染摘要", async (t) =
 	const result = await tool.execute("call-1", { query: "pi 扩展", limit: 2 }, undefined, undefined, TOOL_CONTEXT);
 
 	assert.equal(result.isError, undefined);
-	assert.match(textOf(result.content), /实例 main（anysearch）/);
+	assert.match(textOf(result.content), /供应商 anysearch/);
 	assert.match(textOf(result.content), /https:\/\/example\.com\/pi/);
 	assert.equal(result.details.instance, "main");
 	assert.equal(result.details.providerUsed, "anysearch");
@@ -173,10 +175,11 @@ test("真实本地服务上搜索返回统一结果与渲染摘要", async (t) =
 	assert.equal(result.details.degraded, false);
 	assert.ok(result.details.elapsedMs >= 0);
 	const structured = result.structuredContent as {
-		results: { url: string; instance: string; providerUsed: string }[];
+		results: { url: string; providerUsed: string }[];
 	};
 	assert.equal(structured.results[0]?.url, "https://example.com/pi");
-	assert.equal(structured.results[0]?.instance, "main");
+	assert.equal(Object.hasOwn(structured.results[0]!, "instance"), false);
+	assert.doesNotMatch(JSON.stringify([result.content, structured]), /main/);
 	assert.equal(structured.results[0]?.providerUsed, "anysearch");
 
 	const summary = render(tool.renderResult!(result, renderOptions(false), theme, {} as never));
@@ -203,6 +206,7 @@ test("旧路由参数在 pi 校验、codemode 的嵌套调用和直接 execute �
 		const invalid: JsonObject[] = [
 			{ instance: "custom-id" }, { chain: ["custom-id"] }, { provider: "tavily", instance: null },
 			{ provider: null }, { provider: "custom-id" },
+			{ unexpected: "/private/credentials.json" },
 		];
 		if (tool.name !== "web-search") invalid.push({ provider: "xai" });
 		if (tool.name === "web-map") invalid.push({ provider: "exa" });
@@ -216,11 +220,13 @@ test("旧路由参数在 pi 校验、codemode 的嵌套调用和直接 execute �
 				context: { messages: [] }, assistantMessage: fauxAssistantMessage(call),
 			});
 			assert.equal(nested.isError, true);
-			assert.match(textOf(nested.result.content), /instance|chain|provider/);
+			assert.match(textOf(nested.result.content), /参数错误/);
 			const direct = await tool.execute(call.id, call.arguments as never, undefined, undefined, TOOL_CONTEXT);
 			assert.equal(direct.isError, true);
 			assert.deepEqual((direct.structuredContent as JsonObject).attempts, []);
-			assert.match(textOf(direct.content), /instance|chain|provider/);
+			assert.match(textOf(direct.content), /参数错误/);
+			assert.doesNotMatch(textOf(nested.result.content), /custom-id|private\/credentials/);
+			assert.doesNotMatch(JSON.stringify(direct.structuredContent), /custom-id|private\/credentials/);
 		}
 	}
 	assert.equal(server.requests.length, 0);
@@ -255,7 +261,7 @@ test("点名供应商后只在有效搜索链上按配置顺序切换同供应�
 		} else {
 			assert.deepEqual(paths, ["/first/search"]);
 			assert.equal(result.isError, true);
-			assert.deepEqual((result.structuredContent as JsonObject).unattempted, [{ instance: "second", provider: "tavily" }]);
+			assert.deepEqual((result.structuredContent as JsonObject).unattempted, [{ provider: "tavily" }]);
 		}
 	}
 });
@@ -302,8 +308,8 @@ test("链上首实例失败后换下一个并标记降级", async (t) => {
 	assert.equal(result.details.instance, "b");
 	assert.equal(result.details.providerUsed, "anysearch");
 	assert.equal(result.details.degraded, true);
-	assert.match(textOf(result.content), /已降级/);
-	assert.match(render(tool.renderResult!(result, renderOptions(false), theme, {} as never)), /降级/);
+	assert.match(textOf(result.content), /已切换/);
+	assert.match(render(tool.renderResult!(result, renderOptions(false), theme, {} as never)), /已切换/);
 });
 
 test("全部实例失败时返回错误与逐项原因，不返回空结果", async (t) => {
@@ -322,21 +328,15 @@ test("全部实例失败时返回错误与逐项原因，不返回空结果", as
 	assert.equal(result.isError, true);
 	assert.equal(result.details.count, 0);
 	assert.equal(result.details.providerUsed, "");
-	const structured = result.structuredContent as {
-		error: string;
-		attempts: { instance: string; provider: string; code: string; status?: number }[];
-		unattempted: { instance: string; provider: string }[];
-	};
-	assert.deepEqual(
-		structured.attempts.map((attempt) => `${attempt.instance}:${attempt.provider}:${attempt.code}:${attempt.status}`),
-		["a:anysearch:server:500", "b:anysearch:server:500"],
-	);
+	const structured = result.structuredContent as JsonObject;
+	assert.deepEqual(structured.attempts, [
+		{ provider: "anysearch", code: "server", status: 500 },
+		{ provider: "anysearch", code: "server", status: 500 },
+	]);
 	assert.deepEqual(structured.unattempted, []);
-	assert.match(structured.error, /实例全部失败/);
-	const text = textOf(result.content);
-	assert.match(text, /a: server/);
-	assert.match(text, /b: server/);
-	assert.match(text, /尝试链：a（anysearch）server 500 → b（anysearch）server 500/);
+	assert.match(textOf(result.content), /尝试链：anysearch server 500 → anysearch server 500/);
+	assert.doesNotMatch(JSON.stringify([result.content, structured]), /boom|实例全部失败|a: server|b: server/);
+	assert.match(result.details.error ?? "", /boom/);
 	assert.match(render(tool.renderResult!(result, renderOptions(false), theme, {} as never)), /失败/);
 });
 
@@ -358,16 +358,10 @@ test("单实例失败与提前终止 failover 都在工具输出保留尝试链�
 		TOOL_CONTEXT,
 	);
 	assert.equal(singleResult.isError, true);
-	const singleStructured = singleResult.structuredContent as {
-		attempts: { instance: string; provider: string; code: string; status?: number }[];
-		unattempted: { instance: string; provider: string }[];
-	};
-	assert.deepEqual(
-		singleStructured.attempts.map((item) => `${item.instance}:${item.provider}:${item.code}:${item.status}`),
-		["only:anysearch:server:500"],
-	);
+	const singleStructured = singleResult.structuredContent as JsonObject;
+	assert.deepEqual(singleStructured.attempts, [{ provider: "anysearch", code: "server", status: 500 }]);
 	assert.deepEqual(singleStructured.unattempted, []);
-	assert.match(textOf(singleResult.content), /尝试链：only（anysearch）server 500/);
+	assert.match(textOf(singleResult.content), /尝试链：anysearch server 500/);
 
 	const stopped = harness([anysearchInstance("a", first.base), anysearchInstance("b", second.base)], {
 		defaultChain: ["a", "b"],
@@ -382,15 +376,12 @@ test("单实例失败与提前终止 failover 都在工具输出保留尝试链�
 		TOOL_CONTEXT,
 	);
 	assert.equal(stoppedResult.isError, true);
-	const stoppedStructured = stoppedResult.structuredContent as {
-		attempts: { instance: string; provider: string }[];
-		unattempted: { instance: string; provider: string }[];
-	};
-	assert.deepEqual(
-		stoppedStructured.attempts.map((item) => `${item.instance}:${item.provider}`),
-		["a:anysearch"],
-	);
-	assert.deepEqual(stoppedStructured.unattempted, [{ instance: "b", provider: "anysearch" }]);
+	const stoppedStructured = stoppedResult.structuredContent as JsonObject;
+	assert.deepEqual(stoppedStructured.attempts, [{ provider: "anysearch", code: "server", status: 500 }]);
+	assert.deepEqual(stoppedStructured.unattempted, [{ provider: "anysearch" }]);
+	const tui = render(createSearchTool(stopped.runtime).renderResult!(stoppedResult, renderOptions(true), theme, {} as never));
+	assert.equal(tui.match(/boom/g)?.length, 1);
+	assert.equal(tui.match(/未尝试：b/g)?.length, 1);
 	assert.equal(second.requests.length, 0);
 });
 
@@ -402,12 +393,12 @@ test("没有可用实例时提示去 /search 配置", async (t) => {
 
 	assert.equal(result.isError, true);
 	const text = textOf(result.content);
-	assert.match(text, /没有可调用的实例/);
+	assert.match(text, /没有可用供应商/);
 	// 没有发出请求的配置错误不编造供应商尝试链。
 	const structured = result.structuredContent as { error: string; attempts: unknown[]; unattempted: unknown[] };
 	assert.deepEqual(structured.attempts, []);
 	assert.deepEqual(structured.unattempted, []);
-	assert.match(structured.error, /没有可调用的实例/);
+	assert.match(structured.error, /没有可用供应商/);
 	assert.match(text, /\/search/);
 });
 
@@ -494,17 +485,13 @@ test("抓取全部失败时返回带供应商的尝试链", async (t) => {
 	assert.equal(result.isError, true);
 	assert.equal(result.details.chars, 0);
 	assert.equal(result.details.providerUsed, "");
-	const structured = result.structuredContent as {
-		error: string;
-		attempts: { instance: string; provider: string; code: string; status?: number }[];
-		unattempted: unknown[];
-	};
-	assert.deepEqual(
-		structured.attempts.map((attempt) => `${attempt.instance}:${attempt.provider}:${attempt.code}:${attempt.status}`),
-		["a:anysearch:server:500", "b:anysearch:server:502"],
-	);
+	const structured = result.structuredContent as JsonObject;
+	assert.deepEqual(structured.attempts, [
+		{ provider: "anysearch", code: "server", status: 500 },
+		{ provider: "anysearch", code: "server", status: 502 },
+	]);
 	assert.deepEqual(structured.unattempted, []);
-	assert.match(textOf(result.content), /尝试链：a（anysearch）server 500 → b（anysearch）server 502/);
+	assert.match(textOf(result.content), /尝试链：anysearch server 500 → anysearch server 502/);
 	assert.match(render(tool.renderResult!(result, renderOptions(false), theme, {} as never)), /失败/);
 });
 
@@ -693,7 +680,7 @@ test("web-map 用 firecrawl 返回链接列表", async (t) => {
 	assert.deepEqual(server.requests.map((request) => request.path), ["/v2/map"]);
 	assert.equal(result.details.providerUsed, "firecrawl");
 	assert.equal(result.details.count, 2);
-	assert.match(textOf(result.content), /实例 fc（firecrawl）/);
+	assert.match(textOf(result.content), /供应商 firecrawl/);
 	assert.match(textOf(result.content), /Home/);
 	assert.match(textOf(result.content), /https:\/\/example\.com\/about/);
 	const structured = result.structuredContent as {
@@ -706,6 +693,140 @@ test("web-map 用 firecrawl 返回链接列表", async (t) => {
 		{ url: "https://example.com/about", title: "About" },
 	]);
 	assert.equal(server.requests[0]?.path, "/v2/map");
+});
+
+test("三工具的公共输出不含实例诊断，成功切换和全部失败都保留本地记录", async (t) => {
+	let allDown = false;
+	const privateBody = "PRIVATE_UPSTREAM_TOKEN /private/token.json https://private-gateway.invalid/";
+	const server = await startMockServer((request, response) => {
+		if (allDown || request.path.startsWith("/down/")) {
+			return sendJson(response, 503, { detail: privateBody }, { "retry-after": "15", "x-request-id": "PRIVATE_REQUEST_ID" });
+		}
+		sendJson(response, 200, {
+			success: true, links: [{ url: "https://example.com/page" }],
+			data: { web: [{ title: "Page", url: "https://example.com/page" }], html: "<p>Page</p>" },
+		});
+	});
+	t.after(() => server.close());
+	const url = "https://example.com/";
+	for (const [create, input] of [
+		[createSearchTool, { query: "page", domains: ["example.com"], quality: "deep" }],
+		[createFetchTool, { url, format: "html" }],
+		[createMapTool, { url, instructions: "docs" }],
+	] as const) {
+		for (const fail of [false, true]) {
+			allDown = fail;
+			const { dir, runtime } = harness([
+				anysearchInstance("PRIVATE_SKIP", server.base), firecrawlInstance("PRIVATE_DOWN", `${server.base}/down`),
+				firecrawlInstance("PRIVATE_HIT", `${server.base}/up`),
+			], { defaultChain: ["PRIVATE_SKIP", "PRIVATE_DOWN", "PRIVATE_HIT"], fetchChain: ["PRIVATE_SKIP", "PRIVATE_DOWN", "PRIVATE_HIT"] });
+			t.after(() => rmSync(dir, { recursive: true, force: true }));
+			const tool = create(runtime);
+			const call = fauxToolCall(tool.name, input);
+			const outcome = await runToolCall(call, {
+				tools: [{ ...tool, execute: (id, args, signal) => tool.execute(id, args, signal, undefined, TOOL_CONTEXT) }],
+				context: { messages: [] }, assistantMessage: fauxAssistantMessage(call),
+			});
+			assert.equal(outcome.isError, fail, tool.name);
+			const { content, structuredContent, details } = outcome.result;
+			const output = structuredContent as JsonObject;
+			const payload = JSON.stringify([content, structuredContent]);
+			assert.doesNotMatch(payload, /PRIVATE_|private-gateway|token\.json|"instance"/);
+			assert.ok(!payload.includes(dir) && !payload.includes(server.base));
+			assert.match(JSON.stringify(details), /PRIVATE_SKIP/);
+			assert.match(JSON.stringify(details), /PRIVATE_UPSTREAM_TOKEN/);
+			assert.match(statusText(runtime), /PRIVATE_DOWN.*上次错误 server 503/);
+			if (fail) {
+				assert.deepEqual(output.attempts, Array(2).fill({ provider: "firecrawl", code: "server", status: 503 }));
+				assert.match(String(output.error), /上游请求失败.*15 秒/);
+			} else {
+				assert.equal(output.providerUsed, "firecrawl");
+				assert.equal(output.degraded, true);
+				assert.equal(details.instance, "PRIVATE_HIT");
+				assert.match(statusText(runtime), /上次命中：PRIVATE_HIT/);
+				const { config, service } = runtime.snapshot();
+				const rows = instanceRows(runtime, config, service);
+				assert.match(rows.find((row) => row.id === "PRIVATE_DOWN")!.label, /上次错误 server 503/);
+				assert.match(rows.find((row) => row.id === "PRIVATE_HIT")!.label, /上次命中/);
+				const rendered = render(tool.renderResult!(outcome.result, renderOptions(true), theme, {} as never));
+				assert.match(rendered, /PRIVATE_DOWN/);
+				assert.match(rendered, /PRIVATE_SKIP/);
+			}
+		}
+	}
+});
+
+test("配置读取失败、缺少凭据和参数错误不向公共结果回显路径或变量名", async (t) => {
+	const { dir, runtime, configPath } = harness([{ id: "PRIVATE_OFF", preset: "tavily", keys: ["${PRIVATE_MISSING_KEY}"] }]);
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const tool = createFetchTool(runtime);
+	const url = "https://example.com/";
+	const unavailable = await tool.execute("id", { url }, undefined, undefined, TOOL_CONTEXT);
+	assert.match(textOf(unavailable.content), /没有可用供应商/);
+	assert.match(unavailable.details.error ?? "", /PRIVATE_MISSING_KEY/);
+	const invalid = await tool.execute("id", { url: "/private/token.json" }, undefined, undefined, TOOL_CONTEXT);
+	assert.match(textOf(invalid.content), /参数错误.*url/);
+	writeFileSync(configPath, "{ broken", "utf8");
+	const broken = await tool.execute("id", { url }, undefined, undefined, TOOL_CONTEXT);
+	assert.match(textOf(broken.content), /配置失败/);
+	assert.ok(broken.details.error?.includes(configPath));
+	for (const result of [unavailable, invalid, broken]) {
+		const payload = JSON.stringify([result.content, result.structuredContent]);
+		assert.doesNotMatch(payload, /PRIVATE_|token\.json|search\.json/);
+		assert.ok(!payload.includes(dir));
+		assert.deepEqual((result.structuredContent as JsonObject).attempts, []);
+	}
+});
+
+test("本地配额拦截计入实例切换，但不是已经发出的失败请求", async (t) => {
+	let fail = false;
+	const server = await startMockServer((request, response) => {
+		if (request.path === "/search") return sendJson(response, 200, { results: [] });
+		if (fail) return sendJson(response, 502, { detail: "PRIVATE_REASON" });
+		sendJson(response, 200, searchBody([]));
+	});
+	t.after(() => server.close());
+	const { dir, runtime } = harness([
+		{ ...tavilyInstance("PRIVATE_QUOTA", server.base), keyQuota: { limit: 1, period: "day" } },
+		anysearchInstance("PRIVATE_BACKUP", server.base),
+	], { defaultChain: ["PRIVATE_QUOTA", "PRIVATE_BACKUP"] });
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const tool = createSearchTool(runtime);
+	const run = () => tool.execute("id", { query: "q" }, undefined, undefined, TOOL_CONTEXT);
+	assert.equal((await run()).details.instance, "PRIVATE_QUOTA");
+	const switched = await run();
+	assert.equal(switched.details.degraded, true);
+	assert.match(switched.details.diagnostics?.join("；") ?? "", /请求前跳过：PRIVATE_QUOTA.*quota/);
+	fail = true;
+	const failed = await run();
+	const output = failed.structuredContent as JsonObject;
+	assert.deepEqual(output.attempts, [{ provider: "anysearch", code: "server", status: 502 }]);
+	assert.deepEqual(output.unattempted, [{ provider: "tavily" }]);
+	assert.deepEqual(server.requests.map((request) => request.path), ["/search", "/v1/search", "/v1/search"]);
+	assert.doesNotMatch(JSON.stringify([failed.content, output]), /PRIVATE_/);
+});
+
+test("切换后取消只向模型提示取消，结构化结果保留之前发出的失败请求", async (t) => {
+	const controller = new AbortController();
+	const server = await startMockServer((request, response) => {
+		if (request.path.startsWith("/slow/")) return controller.abort();
+		sendJson(response, 503, { detail: "PRIVATE_FAILURE" });
+	});
+	t.after(() => server.close());
+	const { dir, runtime } = harness([
+		anysearchInstance("PRIVATE_DOWN", server.base), anysearchInstance("PRIVATE_SLOW", `${server.base}/slow`),
+		tavilyInstance("PRIVATE_UNUSED", server.base),
+	], { defaultChain: ["PRIVATE_DOWN", "PRIVATE_SLOW", "PRIVATE_UNUSED"] });
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const result = await createSearchTool(runtime).execute("id", { query: "q" }, controller.signal, undefined, TOOL_CONTEXT);
+	const output = result.structuredContent as JsonObject;
+	assert.equal(textOf(result.content), "请求已取消");
+	assert.equal(output.error, "请求已取消");
+	assert.deepEqual(output.attempts, [{ provider: "anysearch", code: "server", status: 503 }]);
+	assert.deepEqual(output.unattempted, [{ provider: "tavily" }]);
+	assert.doesNotMatch(JSON.stringify(output), /PRIVATE_/);
+	assert.match(result.details.error ?? "", /PRIVATE_DOWN/);
+	assert.equal(server.requests.length, 2);
 });
 
 test("配置未变时复用服务，改动后重建", async (t) => {

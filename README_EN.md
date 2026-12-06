@@ -163,8 +163,9 @@ Remove `instance` and `chain` from existing tool calls; both inputs are rejected
 
 All three tools return `content` (model-facing text), `details` (TUI summary), and `structuredContent` (typed payload):
 
-- **On success**: `structuredContent` and `details` report the actual `instance` and `providerUsed`, and every search result carries both fields. `degraded` indicates that failover occurred; `notes` records parameter downgrades.
-- **On failure**: Returns `isError: true`. The text includes an ordered attempt chain with instance, provider, and error class, while `structuredContent` returns `error`, ordered `attempts` (`instance`, `provider`, `code`, `status`, `message`), and `unattempted` (`instance`, `provider`). Config or parameter validation errors send no network request and keep `attempts` empty; cancelled requests report cancellation only and never appear in the attempt chain.
+- **Success:** `providerUsed` identifies the provider, including on each search result. `degraded` is true when a candidate fails and another instance succeeds, even if a local key quota blocked the first request. Capability preselection and search quality adjustments are not failover. `notes` describes adjustments to search depth, result limits, and similar parameters.
+- **Failure:** `error` gives a public explanation. Ordered `attempts` contain only failed requests (`provider`, `code`, optional `status`); a provider may occur more than once. `unattempted` lists candidates for which no request was sent (`provider`). Preselection, local blocks, and cancellation itself do not count as failed requests. On cancellation the text only reports cancellation; the structured result retains earlier failures.
+- **Local diagnostics:** Instance IDs, skipped capabilities, and upstream error details stay in `details` and the TUI. Expand a successful result to inspect earlier failures, or use `/search` or `/search status` to see the last successful instance and each instance’s last error.
 
 ## Commands
 

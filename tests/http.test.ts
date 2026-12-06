@@ -599,7 +599,7 @@ test("单实例失败时仍保留带供应商的 attempts", async (t) => {
 	assert.equal(error.requestId, "req-400");
 	assert.deepEqual(error.unattempted, []);
 	assert.deepEqual(error.attempts, [
-		{ instance: "only", provider: "tavily", code: "invalidRequest", status: 400, message: "HTTP 400: bad request" },
+		{ instance: "only", stage: "request", provider: "tavily", code: "invalidRequest", status: 400, message: "HTTP 400: bad request" },
 	]);
 	assert.equal(server.requests.length, 1);
 });

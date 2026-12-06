@@ -183,9 +183,9 @@ test("默认链跳过不支持参数的实例并记录原因", async (t) => {
 	assert.equal(anyServer.requests.length, 0);
 	assert.equal(tavilyServer.requests.length, 1);
 	assert.equal(response.instance, "tavily");
-	assert.equal(response.notes.length, 1);
-	assert.match(response.notes[0] ?? "", /anysearch/);
-	assert.match(response.notes[0] ?? "", /domains/);
+	assert.deepEqual(response.notes, []);
+	assert.match(response.skipped.join("；"), /anysearch.*domains/);
+	assert.equal(response.degraded, false);
 });
 
 test("quality 没有对应字段，advanced 与 deep 照常请求并在 notes 说明", async (t) => {

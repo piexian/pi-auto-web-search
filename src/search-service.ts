@@ -1,5 +1,5 @@
 import { callableInstance, type LoadedConfig, type ResolvedInstance } from "./config.ts";
-import { ProviderError, type HttpClient, type RateLimitInfo } from "./http.ts";
+import { ProviderError, type HttpClient, type ProviderAttempt, type RateLimitInfo } from "./http.ts";
 import type { KeyState } from "./key-pool.ts";
 import type { PresetId } from "./presets.ts";
 import { ADAPTERS } from "./adapters/index.ts";
@@ -51,7 +51,12 @@ export interface SearchRequest extends ServiceRoute {
 	signal?: AbortSignal;
 }
 
-export interface SearchResponse {
+interface RouteDiagnostics {
+	skipped: string[];
+	attempts: ProviderAttempt[];
+}
+
+export interface SearchResponse extends RouteDiagnostics {
 	results: SearchResult[];
 	answer?: string;
 	instance: string;
@@ -69,7 +74,7 @@ export interface ExtractRequest extends ServiceRoute {
 	signal?: AbortSignal;
 }
 
-export interface ExtractResponse {
+export interface ExtractResponse extends RouteDiagnostics {
 	url: string;
 	title?: string;
 	content: string;
@@ -88,7 +93,7 @@ export interface MapRequest extends ServiceRoute {
 	signal?: AbortSignal;
 }
 
-export interface MapResponse {
+export interface MapResponse extends RouteDiagnostics {
 	url: string;
 	links: MapLink[];
 	instance: string;
@@ -101,11 +106,21 @@ export interface MapResponse {
 
 interface ResolvedChain {
 	chain: string[];
-	notes: string[];
+	skipped: string[];
 }
 
-function requestError(message: string): ProviderError {
-	return new ProviderError({ instance: "", code: "invalidRequest", message });
+/** 公共说明单独构造，本地诊断仍由 Error.message 保存。 */
+export class ToolRequestError extends ProviderError {
+	readonly publicMessage: string;
+
+	constructor(publicMessage: string, detail = publicMessage) {
+		super({ instance: "", code: "invalidRequest", message: detail });
+		this.publicMessage = publicMessage;
+	}
+}
+
+function requestError(reason: string, detail = reason): ToolRequestError {
+	return new ToolRequestError(`参数错误：${reason}`, detail);
 }
 
 function normalizeUrl(raw: string): string {
@@ -114,10 +129,10 @@ function normalizeUrl(raw: string): string {
 	try {
 		url = new URL(value);
 	} catch {
-		throw requestError(`url 无效：${value}`);
+		throw requestError("url 无效，请提供 HTTP(S) 地址", `url 无效：${value}`);
 	}
 	if (url.protocol !== "http:" && url.protocol !== "https:") {
-		throw requestError(`url 必须是 http(s) 地址：${value}`);
+		throw requestError("url 必须是 HTTP(S) 地址", `url 必须是 http(s) 地址：${value}`);
 	}
 	return url.toString();
 }
@@ -154,7 +169,7 @@ function normalizeParams(
 		throw requestError(`limit 必须是 1 到 ${MAX_LIMIT} 的整数`);
 	}
 	const capped = Math.min(limit, config.limits.maxResults);
-	const notes = capped < limit ? [`limit 已按 limits.maxResults 从 ${limit} 裁剪到 ${capped}`] : [];
+	const notes = capped < limit ? [`结果条数已从 ${limit} 裁剪到 ${capped}`] : [];
 
 	const quality = request.quality ?? DEFAULT_QUALITY;
 	if (!SEARCH_QUALITIES.includes(quality)) {
@@ -219,7 +234,7 @@ export class SearchService {
 
 	async search(request: SearchRequest): Promise<SearchResponse> {
 		const { params, notes: paramNotes } = normalizeParams(this.config, request);
-		const { chain, notes } = this.resolveChain(
+		const { chain, skipped } = this.resolveChain(
 			request,
 			"web-search",
 			(instance) => this.adapterFor(instance).unsupported(params),
@@ -227,7 +242,7 @@ export class SearchService {
 		const response = await this.client.execute(
 			chain,
 			(instance) => this.adapterFor(instance).buildSearch(instance, params),
-			{ signal: request.signal },
+			{ signal: request.signal, skipped },
 			(result) => this.adapterFor(this.instanceOf(result.instance)).checkSearch?.(result, params),
 		);
 		const instance = this.instanceOf(response.instance);
@@ -245,7 +260,9 @@ export class SearchService {
 			instance: instance.id,
 			providerUsed: instance.preset.id,
 			degraded,
-			notes: [...notes, ...paramNotes, ...(output.notes ?? [])],
+			notes: [...paramNotes, ...(output.notes ?? [])],
+			skipped,
+			attempts: response.attempts ?? [],
 			requestId: response.requestId,
 			rateLimit: output.rateLimit,
 		};
@@ -267,13 +284,13 @@ export class SearchService {
 		const params: ExtractParams = { url, format };
 		if (request.schema !== undefined) params.schema = request.schema;
 
-		const { chain, notes } = this.resolveChain(request, "web-fetch", (instance) =>
+		const { chain, skipped } = this.resolveChain(request, "web-fetch", (instance) =>
 			this.fetchGap(instance, params),
 		);
 		const response = await this.client.execute(
 			chain,
 			(instance) => this.adapterFor(instance).buildExtract(instance, params),
-			{ signal: request.signal },
+			{ signal: request.signal, skipped },
 			(result) => this.adapterFor(this.instanceOf(result.instance)).checkExtract?.(result, params),
 		);
 		const instance = this.instanceOf(response.instance);
@@ -285,7 +302,9 @@ export class SearchService {
 			instance: instance.id,
 			providerUsed: instance.preset.id,
 			degraded: response.degraded === true,
-			notes,
+			notes: [],
+			skipped,
+			attempts: response.attempts ?? [],
 			requestId: response.requestId,
 			rateLimit: response.rateLimit,
 		};
@@ -302,13 +321,13 @@ export class SearchService {
 		const instructions = request.instructions?.trim();
 		if (instructions) params.instructions = instructions;
 
-		const { chain, notes } = this.resolveChain(request, "web-map", (instance) =>
+		const { chain, skipped } = this.resolveChain(request, "web-map", (instance) =>
 			this.mapGap(instance),
 		);
 		const response = await this.client.execute(
 			chain,
 			(instance) => this.adapterFor(instance).buildMap(instance, params),
-			{ signal: request.signal },
+			{ signal: request.signal, skipped },
 			(result) => this.adapterFor(this.instanceOf(result.instance)).checkMap?.(result, params),
 		);
 		const instance = this.instanceOf(response.instance);
@@ -319,7 +338,9 @@ export class SearchService {
 			instance: instance.id,
 			providerUsed: instance.preset.id,
 			degraded: response.degraded === true,
-			notes: [...notes, ...(output.notes ?? [])],
+			notes: output.notes ?? [],
+			skipped,
+			attempts: response.attempts ?? [],
 			requestId: response.requestId,
 			rateLimit: response.rateLimit,
 		};
@@ -339,57 +360,61 @@ export class SearchService {
 		if (request.instance !== undefined) {
 			const instance = this.instanceOf(request.instance);
 			const unavailable = this.unavailableReason(instance);
-			if (unavailable) throw requestError(`实例不可用：${instance.id}（${unavailable}）`);
+			if (unavailable) throw new ToolRequestError("实例不可用", `实例不可用：${instance.id}（${unavailable}）`);
 			const unsupported = capability(instance);
 			if (unsupported.length > 0) {
-				throw requestError(`实例 ${instance.id} 不支持 ${unsupported.join("、")}`);
+				throw new ToolRequestError("实例不支持本次请求", `实例 ${instance.id} 不支持 ${unsupported.join("、")}`);
 			}
-			return { chain: [instance.id], notes: [] };
+			return { chain: [instance.id], skipped: [] };
 		}
 
 		const ids = operation === "web-search" ? this.config.searchChain : this.config.fetchChain;
 		const chain: string[] = [];
-		const notes: string[] = [];
+		const skipped: string[] = [];
+		const gaps = new Set<string>();
 		for (const id of ids) {
 			const instance = this.instanceOf(id);
 			if (request.provider !== undefined && instance.preset.id !== request.provider) continue;
 			const unavailable = this.unavailableReason(instance);
 			if (unavailable) {
-				notes.push(`已跳过 ${id}：${unavailable}`);
+				skipped.push(`已跳过 ${id}：${unavailable}`);
 				continue;
 			}
 			const unsupported = capability(instance);
 			if (unsupported.length > 0) {
-				notes.push(`已跳过 ${id}：不支持 ${unsupported.join("、")}`);
+				for (const gap of unsupported) gaps.add(gap);
+				skipped.push(`已跳过 ${id}：不支持 ${unsupported.join("、")}`);
 				continue;
 			}
 			chain.push(id);
 		}
 
 		if (chain.length === 0) {
+			const subject = request.provider ? `${operation}（${request.provider}）` : operation;
+			const message = gaps.size > 0
+				? `${subject}：当前可用供应商不支持 ${[...gaps].join("、")}`
+				: `${subject}：没有可用供应商，请运行 /search 查看配置`;
 			if (request.provider !== undefined) {
-				const reason = notes.join("；") || "当前链上没有该供应商的可用实例";
-				throw requestError(`${operation} 的供应商 ${request.provider} 没有可调用的实例：${reason}`);
+				const reason = skipped.join("；") || "当前链上没有该供应商的可用实例";
+				throw new ToolRequestError(message, `${operation} 的供应商 ${request.provider} 没有可调用的实例：${reason}`);
 			}
-			const reasons = notes.length > 0
-				? notes.join("；")
-				: this.config.instances
-						.map((instance) => `${instance.id}：${this.unavailableReason(instance) ?? "不在链上"}`)
-						.join("；");
-			throw requestError(`没有可调用的实例：${reasons || "链为空"}`);
+			const reasons = skipped.length > 0 ? skipped.join("；") : this.config.instances
+				.map((instance) => `${instance.id}：${this.unavailableReason(instance) ?? "不在链上"}`)
+				.join("；");
+			throw new ToolRequestError(message, `没有可调用的实例：${reasons || "链为空"}`);
 		}
-		return { chain, notes };
+		return { chain, skipped };
 	}
 
 	private instanceOf(id: string): ResolvedInstance {
 		const instance = this.instances.get(id);
-		if (!instance) throw requestError(`未知实例：${id}`);
+		if (!instance) throw new ToolRequestError("未知实例", `未知实例：${id}`);
 		return instance;
 	}
 
 	private adapterFor(instance: ResolvedInstance): SearchAdapter {
 		const adapter = this.adapters[instance.preset.id];
-		if (!adapter) throw requestError(`实例 ${instance.id} 的 ${instance.preset.id} 适配器尚未实现`);
+		if (!adapter) throw new ToolRequestError("缺少供应商适配器", `实例 ${instance.id} 的 ${instance.preset.id} 适配器尚未实现`);
 		return adapter;
 	}
 

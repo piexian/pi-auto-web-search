@@ -1,9 +1,10 @@
 import { statSync } from "node:fs";
 import { dirname, join } from "node:path";
 import type { ExtensionCommandContext, Theme, ToolDefinition } from "@earendil-works/pi-coding-agent";
-import type { JsonValue } from "@earendil-works/pi-ai";
+import { validateToolArguments, type JsonObject, type JsonValue } from "@earendil-works/pi-ai";
 import { Text } from "@earendil-works/pi-tui";
-import { Type, type Static } from "typebox";
+import { Type, type Static, type TSchema } from "typebox";
+import { Value } from "typebox/value";
 import { callableInstance, ConfigStore, type LoadedConfig, type ResolveConfigOptions } from "./config.ts";
 import {
 	CloudflareOAuth,
@@ -13,7 +14,7 @@ import {
 } from "./cloudflare-oauth.ts";
 import { HttpClient, ProviderError, type ProviderAttempt } from "./http.ts";
 import { formatInstanceQuotaSummary, UsageStore } from "./key-quota.ts";
-import { SearchService, type ExtractResponse, type MapResponse, type SearchResponse } from "./search-service.ts";
+import { SearchService, ToolRequestError, type ExtractResponse, type MapResponse, type SearchResponse } from "./search-service.ts";
 import { openSearchPanel, runCloudflareLogin, runCloudflareLogout } from "./settings-ui.ts";
 import { ADAPTERS } from "./adapters/index.ts";
 import type { AdapterCapabilities, MapLink, SearchResult } from "./adapters/types.ts";
@@ -65,6 +66,7 @@ export class SearchRuntime {
 	private readonly oauthRevokeUrl?: string;
 	private loaded?: { signature: string; config: LoadedConfig; service: SearchService };
 	private oauthCache?: { key: string; client: CloudflareOAuth };
+	lastSuccess?: string;
 	private readonly failures = new Map<string, string>();
 
 	constructor(options: SearchRuntimeOptions) {
@@ -124,6 +126,7 @@ export class SearchRuntime {
 					env: this.env,
 					cloudflareOAuth,
 					usage: this.usage,
+					onInstanceFailure: (hop) => this.recordFailure(hop.instance, failureLabel(hop.code, hop.status)),
 					clock: this.clock,
 				}),
 			);
@@ -142,7 +145,8 @@ export class SearchRuntime {
 		if (instance) this.failures.set(instance, message);
 	}
 
-	clearFailure(instance: string): void {
+	recordSuccess(instance: string): void {
+		this.lastSuccess = instance;
 		this.failures.delete(instance);
 	}
 
@@ -178,21 +182,39 @@ function providerRouting(operation: keyof AdapterCapabilities) {
 		.map((adapter) => adapter.preset);
 	const parameter = Type.Optional(stringEnum(providers, "默认按配置顺序调用；仅在用户点名供应商时传其 preset ID"));
 
-	function prepareArguments<T>(args: unknown): T {
+	function checkRoute(args: unknown): void {
 		if (args !== null && typeof args === "object") {
 			let message: string | undefined;
 			if (Object.hasOwn(args, "instance") || Object.hasOwn(args, "chain")) {
 				message = "不再接受 instance 或 chain；要指定供应商，请使用 provider";
 			} else if ("provider" in args && !providers.some((id) => id === args.provider)) {
-				const supplied = typeof args.provider === "string" ? `「${args.provider}」` : "";
-				message = `web-${operation} 不支持 provider${supplied}，可选值：${providers.join("、")}`;
+				message = `web-${operation} 不支持此 provider，可选值：${providers.join("、")}`;
 			}
-			if (message) throw new ProviderError({ instance: "", code: "invalidRequest", message });
+			if (message) throw new ToolRequestError(`参数错误：${message}`);
 		}
-		return args as T;
 	}
 
-	return { parameter, prepareArguments };
+	const name = `web-${operation}`;
+	const invalidInput = () => new ToolRequestError(`参数错误：请检查 ${name} 的参数名称、类型和取值范围`);
+
+	function prepareArguments<S extends TSchema>(args: unknown, parameters: S): Static<S> {
+		checkRoute(args);
+		// pi 的校验异常包含完整原始参数，不能直接作为嵌套调用的错误文本。
+		try {
+			return validateToolArguments({ name, description: "", parameters }, {
+				type: "toolCall", id: "", name, arguments: args as JsonObject,
+			});
+		} catch {
+			throw invalidInput();
+		}
+	}
+
+	function checkInput(args: unknown, parameters: TSchema): void {
+		checkRoute(args);
+		if (!Value.Check(parameters, args)) throw invalidInput();
+	}
+
+	return { parameter, prepareArguments, checkInput };
 }
 
 const searchRouting = providerRouting("search");
@@ -256,7 +278,6 @@ const fetchParameters = Type.Object({
 /** 搜索成功的结构化输出。 */
 const searchSuccessOutput = Type.Object({
 	query: Type.String(),
-	instance: Type.String(),
 	providerUsed: Type.String(),
 	degraded: Type.Boolean(),
 	elapsedMs: Type.Number(),
@@ -266,7 +287,6 @@ const searchSuccessOutput = Type.Object({
 		Type.Object({
 			title: Type.String(),
 			url: Type.String(),
-			instance: Type.String(),
 			providerUsed: Type.String(),
 			snippet: Type.Optional(Type.String()),
 			content: Type.Optional(Type.String()),
@@ -280,7 +300,6 @@ const searchSuccessOutput = Type.Object({
 /** 站点地图成功的结构化输出。 */
 const mapSuccessOutput = Type.Object({
 	url: Type.String(),
-	instance: Type.String(),
 	providerUsed: Type.String(),
 	degraded: Type.Boolean(),
 	elapsedMs: Type.Number(),
@@ -297,7 +316,6 @@ const mapSuccessOutput = Type.Object({
 /** 抓取成功的结构化输出。 */
 const fetchSuccessOutput = Type.Object({
 	url: Type.String(),
-	instance: Type.String(),
 	providerUsed: Type.String(),
 	degraded: Type.Boolean(),
 	elapsedMs: Type.Number(),
@@ -314,16 +332,13 @@ const failureOutput = Type.Object({
 	error: Type.String(),
 	attempts: Type.Array(
 		Type.Object({
-			instance: Type.String(),
 			provider: Type.String(),
 			code: Type.String(),
 			status: Type.Optional(Type.Number()),
-			message: Type.String(),
 		}),
 	),
 	unattempted: Type.Array(
 		Type.Object({
-			instance: Type.String(),
 			provider: Type.String(),
 		}),
 	),
@@ -352,6 +367,7 @@ export interface SearchDetails {
 	elapsedMs: number;
 	degraded: boolean;
 	items: string[];
+	diagnostics?: string[];
 	error?: string;
 }
 
@@ -363,6 +379,7 @@ export interface FetchDetails {
 	elapsedMs: number;
 	degraded: boolean;
 	title?: string;
+	diagnostics?: string[];
 	error?: string;
 }
 
@@ -374,6 +391,7 @@ export interface MapDetails {
 	elapsedMs: number;
 	degraded: boolean;
 	items: string[];
+	diagnostics?: string[];
 	error?: string;
 }
 
@@ -381,16 +399,22 @@ function messageOf(error: unknown): string {
 	return error instanceof Error ? error.message : String(error);
 }
 
-/** 把失败翻译成用户能读懂的一句话，附带按顺序排列的尝试链，不重复上游 body。 */
+function configuredService(runtime: SearchRuntime): SearchService {
+	try {
+		return runtime.snapshot().service;
+	} catch (error) {
+		throw new ToolRequestError("读取配置失败，请运行 /search status 检查配置", `读取配置失败（${runtime.configPath}）：${messageOf(error)}`);
+	}
+}
+
+/** 本地诊断保留实例、请求 ID、原始失败和未尝试的实例。 */
 export function failureText(error: unknown, configPath: string): string {
 	if (!(error instanceof ProviderError)) {
 		return `读取配置或请求失败：${messageOf(error)}。运行 /search 查看实例状态（${configPath}）`;
 	}
-	if (error.code === "aborted") return "请求已取消";
-	const parts = [error.message];
-	if (error.attempts.length > 0) {
-		parts.push(`尝试链：${error.attempts.map(attemptLabel).join(" → ")}`);
-	}
+	const summary = error.code === "aborted" && error.instance ? `请求已取消：${error.instance}` : error.message;
+	const parts = [error.attempts.length > 0 && error.code !== "aborted" ? "请求失败" : summary, ...localDiagnostics(error)];
+	if (error.unattempted.length > 0) parts.push(`未尝试：${error.unattempted.map((item) => item.instance).join("、")}`);
 	if (error.requestId) parts.push(`请求 ${error.requestId}`);
 	if (error.retryAfter !== undefined) parts.push(`建议 ${error.retryAfter}s 后重试`);
 	const text = parts.join("；");
@@ -400,44 +424,48 @@ export function failureText(error: unknown, configPath: string): string {
 	return text;
 }
 
-/** 尝试链的一环：实例、供应商与错误分类。 */
-function attemptLabel(attempt: ProviderAttempt): string {
-	return `${attempt.instance}（${attempt.provider}）${failureLabel(attempt.code, attempt.status)}`;
+/** 实例级记录只供本地详情、面板和命令使用。 */
+function localDiagnostics(trace: { skipped: string[]; attempts: ProviderAttempt[] }): string[] {
+	return [...trace.skipped, ...trace.attempts.map((hop) => {
+		const state = hop.stage === "request" ? "请求失败" : "请求前跳过";
+		return `${state}：${hop.instance}（${hop.provider}）${failureLabel(hop.code, hop.status)}：${hop.message}`;
+	})];
 }
 
-/** 失败结果的结构化内容；没有发出请求的配置或参数错误保持空尝试链，不编造供应商。 */
-function failureJson(error: unknown, message: string): Record<string, JsonValue> {
-	if (!(error instanceof ProviderError)) return { error: message, attempts: [], unattempted: [] };
-	return {
-		error: message,
-		attempts: error.attempts.map(attemptJson),
-		unattempted: error.unattempted.map((item) => ({ instance: item.instance, provider: item.provider })),
-	};
-}
-
-/** 单次尝试的 JSON 形态，作为 structuredContent 的一部分。 */
-function attemptJson(attempt: ProviderAttempt): JsonValue {
-	return {
-		instance: attempt.instance,
-		provider: attempt.provider,
-		code: attempt.code,
-		...(attempt.status === undefined ? {} : { status: attempt.status }),
-		message: attempt.message,
-	};
-}
-
-/** 把链上每个失败实例的原因记到运行期状态，面板按实例显示；取消本身不算实例失败。 */
-function rememberFailures(runtime: SearchRuntime, error: unknown): void {
-	if (!(error instanceof ProviderError)) return;
-	if (error.attempts.length === 0) {
-		if (error.code !== "aborted") {
-			runtime.recordFailure(error.instance, failureLabel(error.code, error.status));
-		}
-		return;
+/** 公共错误只使用已知分类和供应商元数据，不复用上游消息或本地诊断。 */
+function publicErrorMessage(error: unknown): string {
+	if (error instanceof ToolRequestError) return error.publicMessage;
+	if (!(error instanceof ProviderError)) return "本地处理请求失败，请查看工具详情";
+	if (error.code === "aborted") return "请求已取消";
+	const last = error.attempts.at(-1);
+	if (last?.stage === "build" && error.code === "invalidRequest") {
+		return `参数错误：${last.provider} 不支持这组请求参数`;
 	}
-	for (const failure of error.attempts) {
-		runtime.recordFailure(failure.instance, failureLabel(failure.code, failure.status));
+	const summary = last?.stage === "request" ? "上游请求失败" : "没有可用供应商";
+	const label = failureLabel(error.code, error.status);
+	const wait = error.retryAfter;
+	const summaryWithCode = `${summary}（${label}）`;
+	if (wait !== undefined && Number.isSafeInteger(wait) && wait > 0 && wait <= 86_400) {
+		return `${summaryWithCode}，建议 ${wait} 秒后重试`;
 	}
+	return summaryWithCode;
+}
+
+function publicFailure(error: unknown) {
+	const message = publicErrorMessage(error);
+	const hops = error instanceof ProviderError ? error.attempts : [];
+	const attempts = hops.filter((hop) => hop.stage === "request").map((hop) => ({
+		provider: hop.provider, code: hop.code, ...(hop.status === undefined ? {} : { status: hop.status }),
+	}));
+	const unattempted = [...hops.filter((hop) => hop.stage !== "request"), ...(error instanceof ProviderError ? error.unattempted : [])]
+		.map(({ provider }) => ({ provider }));
+	const cancelled = error instanceof ProviderError && error.code === "aborted";
+	const chain = attempts.map((hop) => `${hop.provider} ${failureLabel(hop.code, hop.status)}`).join(" → ");
+	return {
+		content: [{ type: "text" as const, text: chain && !cancelled ? `${message}；尝试链：${chain}` : message }],
+		structuredContent: { error: message, attempts, unattempted },
+		isError: true,
+	};
 }
 
 function failureLabel(code: string, status: number | undefined): string {
@@ -481,7 +509,6 @@ function resultJson(item: SearchResult): Record<string, JsonValue> {
 	const json: Record<string, JsonValue> = {
 		title: item.title,
 		url: item.url,
-		instance: item.instance,
 		providerUsed: item.providerUsed,
 	};
 	if (item.snippet !== undefined) json.snippet = item.snippet;
@@ -495,8 +522,8 @@ function resultJson(item: SearchResult): Record<string, JsonValue> {
 /** 模型看到的搜索结果文本。 */
 function searchText(response: SearchResponse, elapsedMs: number): string {
 	const lines = [
-		`实例 ${response.instance}（${response.providerUsed}）`,
-		`${response.results.length} 条结果，耗时 ${formatDuration(elapsedMs)}${response.degraded ? "，已降级" : ""}`,
+		`供应商 ${response.providerUsed}`,
+		`${response.results.length} 条结果，耗时 ${formatDuration(elapsedMs)}${response.degraded ? "，已切换" : ""}`,
 	];
 	if (response.answer) lines.push("", `答案：${response.answer}`);
 	response.results.forEach((item, index) => {
@@ -512,8 +539,8 @@ function searchText(response: SearchResponse, elapsedMs: number): string {
 /** 模型看到的站点地图结果文本。 */
 function mapText(response: MapResponse, elapsedMs: number): string {
 	const lines = [
-		`实例 ${response.instance}（${response.providerUsed}）`,
-		`${response.links.length} 条结果，耗时 ${formatDuration(elapsedMs)}${response.degraded ? "，已降级" : ""}`,
+		`供应商 ${response.providerUsed}`,
+		`${response.links.length} 条结果，耗时 ${formatDuration(elapsedMs)}${response.degraded ? "，已切换" : ""}`,
 	];
 	response.links.forEach((item, index) => {
 		if (item.title) {
@@ -528,7 +555,7 @@ function mapText(response: MapResponse, elapsedMs: number): string {
 
 /** 模型看到的抓取结果文本。 */
 function fetchText(response: ExtractResponse, content: string, truncated: boolean): string {
-	const lines = [`实例 ${response.instance}（${response.providerUsed}）`, `地址：${response.url}`];
+	const lines = [`供应商 ${response.providerUsed}${response.degraded ? "（已切换）" : ""}`, `地址：${response.url}`];
 	if (response.title) lines.push(`标题：${response.title}`);
 	lines.push("", content);
 	if (truncated) lines.push("", `正文已截断到 ${FETCH_CHARS} 字符`);
@@ -542,10 +569,11 @@ function searchSummary(details: SearchDetails, theme: Theme, expanded: boolean):
 	let text =
 		theme.fg("accent", details.instance) +
 		theme.fg("dim", `（${details.providerUsed}） · ${details.count} 条 · ${formatDuration(details.elapsedMs)}`);
-	if (details.degraded) text += theme.fg("warning", " · 降级");
+	if (details.degraded) text += theme.fg("warning", " · 已切换");
 	if (expanded && details.items.length > 0) {
 		text += `\n${details.items.map((item) => theme.fg("muted", item)).join("\n")}`;
 	}
+	if (expanded && details.diagnostics?.length) text += `\n${details.diagnostics.join("\n")}`;
 	return text;
 }
 
@@ -555,8 +583,9 @@ function fetchSummary(details: FetchDetails, theme: Theme, expanded: boolean): s
 	let text =
 		theme.fg("accent", details.instance) +
 		theme.fg("dim", `（${details.providerUsed}） · ${details.chars} 字符 · ${formatDuration(details.elapsedMs)}`);
-	if (details.degraded) text += theme.fg("warning", " · 降级");
+	if (details.degraded) text += theme.fg("warning", " · 已切换");
 	if (expanded && details.title) text += `\n${theme.fg("muted", details.title)}`;
+	if (expanded && details.diagnostics?.length) text += `\n${details.diagnostics.join("\n")}`;
 	return text;
 }
 
@@ -573,14 +602,14 @@ export function createSearchTool(runtime: SearchRuntime): ToolDefinition<typeof 
 			"Use web-fetch when a page's full content is needed instead of a snippet.",
 			"Use web-map to discover URLs on a website.",
 		],
-		prepareArguments: searchRouting.prepareArguments,
+		prepareArguments: (args) => searchRouting.prepareArguments(args, searchParameters),
 		parameters: searchParameters,
 		outputSchema: searchOutput,
 		async execute(_toolCallId, params: SearchParams, signal) {
 			const started = Date.now();
 			try {
-				searchRouting.prepareArguments(params);
-				const { service } = runtime.snapshot();
+				searchRouting.checkInput(params, searchParameters);
+				const service = configuredService(runtime);
 				const response = await service.search({
 					query: params.query,
 					limit: params.limit,
@@ -597,10 +626,11 @@ export function createSearchTool(runtime: SearchRuntime): ToolDefinition<typeof 
 					signal,
 				});
 				const elapsedMs = Date.now() - started;
-				runtime.clearFailure(response.instance);
+				runtime.recordSuccess(response.instance);
 				return {
 					content: [{ type: "text", text: searchText(response, elapsedMs) }],
 					details: {
+						diagnostics: localDiagnostics(response),
 						instance: response.instance,
 						providerUsed: response.providerUsed,
 						count: response.results.length,
@@ -610,7 +640,6 @@ export function createSearchTool(runtime: SearchRuntime): ToolDefinition<typeof 
 					},
 					structuredContent: {
 						query: params.query,
-						instance: response.instance,
 						providerUsed: response.providerUsed,
 						degraded: response.degraded,
 						elapsedMs,
@@ -621,11 +650,10 @@ export function createSearchTool(runtime: SearchRuntime): ToolDefinition<typeof 
 				};
 			} catch (error) {
 				const message = failureText(error, runtime.configPath);
-				rememberFailures(runtime, error);
 				return {
-					content: [{ type: "text", text: message }],
+					...publicFailure(error),
 					details: {
-						instance: "",
+						instance: error instanceof ProviderError ? error.instance : "",
 						providerUsed: "",
 						count: 0,
 						elapsedMs: Date.now() - started,
@@ -633,8 +661,6 @@ export function createSearchTool(runtime: SearchRuntime): ToolDefinition<typeof 
 						items: [],
 						error: message,
 					},
-					structuredContent: failureJson(error, message),
-					isError: true,
 				};
 			}
 		},
@@ -659,19 +685,18 @@ export function createFetchTool(runtime: SearchRuntime): ToolDefinition<typeof f
 		description: "抓取单个网页正文，默认返回实时 Markdown，也可转为纯文本，或按 html / json / links 提取；支持多实例自动故障切换。",
 		promptSnippet: "Fetch a web page as markdown, text, html, json, or links",
 		promptGuidelines: [PROVIDER_GUIDELINE],
-		prepareArguments: fetchRouting.prepareArguments,
+		prepareArguments: (args) => fetchRouting.prepareArguments(args, fetchParameters),
 		parameters: fetchParameters,
 		outputSchema: fetchOutput,
 		async execute(_toolCallId, params: FetchParams, signal) {
 			const started = Date.now();
-			const format: FetchFormat =
-				params.schema !== undefined && params.format === undefined
-					? "json"
-					: (params.format ?? "markdown");
 
 			try {
-				fetchRouting.prepareArguments(params);
-				const { service } = runtime.snapshot();
+				fetchRouting.checkInput(params, fetchParameters);
+				const format: FetchFormat = params.schema !== undefined && params.format === undefined
+					? "json"
+					: (params.format ?? "markdown");
+				const service = configuredService(runtime);
 				const response = await service.extract({
 					url: params.url,
 					format,
@@ -683,10 +708,11 @@ export function createFetchTool(runtime: SearchRuntime): ToolDefinition<typeof f
 				const truncated = body.length > FETCH_CHARS;
 				const content = truncated ? body.slice(0, FETCH_CHARS) : body;
 				const elapsedMs = Date.now() - started;
-				runtime.clearFailure(response.instance);
+				runtime.recordSuccess(response.instance);
 				return {
 					content: [{ type: "text", text: fetchText(response, content, truncated) }],
 					details: {
+						diagnostics: localDiagnostics(response),
 						instance: response.instance,
 						providerUsed: response.providerUsed,
 						chars: content.length,
@@ -696,7 +722,6 @@ export function createFetchTool(runtime: SearchRuntime): ToolDefinition<typeof f
 					},
 					structuredContent: {
 						url: response.url,
-						instance: response.instance,
 						providerUsed: response.providerUsed,
 						degraded: response.degraded,
 						elapsedMs,
@@ -710,19 +735,16 @@ export function createFetchTool(runtime: SearchRuntime): ToolDefinition<typeof f
 				};
 			} catch (error) {
 				const message = failureText(error, runtime.configPath);
-				rememberFailures(runtime, error);
 				return {
-					content: [{ type: "text", text: message }],
+					...publicFailure(error),
 					details: {
-						instance: "",
+						instance: error instanceof ProviderError ? error.instance : "",
 						providerUsed: "",
 						chars: 0,
 						elapsedMs: Date.now() - started,
 						degraded: false,
 						error: message,
 					},
-					structuredContent: failureJson(error, message),
-					isError: true,
 				};
 			}
 		},
@@ -751,14 +773,14 @@ export function createMapTool(runtime: SearchRuntime): ToolDefinition<typeof map
 			"Use web-map to discover which pages exist on a website.",
 			"Use web-fetch when a page's full content is needed.",
 		],
-		prepareArguments: mapRouting.prepareArguments,
+		prepareArguments: (args) => mapRouting.prepareArguments(args, mapParameters),
 		parameters: mapParameters,
 		outputSchema: mapOutput,
 		async execute(_toolCallId, params: MapToolParams, signal) {
 			const started = Date.now();
 			try {
-				mapRouting.prepareArguments(params);
-				const { service } = runtime.snapshot();
+				mapRouting.checkInput(params, mapParameters);
+				const service = configuredService(runtime);
 				const response = await service.map({
 					url: params.url,
 					instructions: params.instructions,
@@ -767,10 +789,11 @@ export function createMapTool(runtime: SearchRuntime): ToolDefinition<typeof map
 					signal,
 				});
 				const elapsedMs = Date.now() - started;
-				runtime.clearFailure(response.instance);
+				runtime.recordSuccess(response.instance);
 				return {
 					content: [{ type: "text", text: mapText(response, elapsedMs) }],
 					details: {
+						diagnostics: localDiagnostics(response),
 						instance: response.instance,
 						providerUsed: response.providerUsed,
 						count: response.links.length,
@@ -780,7 +803,6 @@ export function createMapTool(runtime: SearchRuntime): ToolDefinition<typeof map
 					},
 					structuredContent: {
 						url: response.url,
-						instance: response.instance,
 						providerUsed: response.providerUsed,
 						degraded: response.degraded,
 						elapsedMs,
@@ -790,11 +812,10 @@ export function createMapTool(runtime: SearchRuntime): ToolDefinition<typeof map
 				};
 			} catch (error) {
 				const message = failureText(error, runtime.configPath);
-				rememberFailures(runtime, error);
 				return {
-					content: [{ type: "text", text: message }],
+					...publicFailure(error),
 					details: {
-						instance: "",
+						instance: error instanceof ProviderError ? error.instance : "",
 						providerUsed: "",
 						count: 0,
 						elapsedMs: Date.now() - started,
@@ -802,8 +823,6 @@ export function createMapTool(runtime: SearchRuntime): ToolDefinition<typeof map
 						items: [],
 						error: message,
 					},
-					structuredContent: failureJson(error, message),
-					isError: true,
 				};
 			}
 		},
@@ -845,7 +864,8 @@ export function statusText(runtime: SearchRuntime): string {
 		const quota = formatInstanceQuotaSummary(runtime.usage, instance, runtime.env);
 		const quotaPart = quota ? ` · ${quota}` : "";
 		const warnings = instance.warnings.length > 0 ? `（${instance.warnings.join("；")}）` : "";
-		lines.push(`  ${instance.id.padEnd(width)}  ${instance.preset.id} · ${instance.mode} · ${state}${quotaPart}${warnings}`);
+		const lastError = runtime.lastFailure(instance.id);
+		lines.push(`  ${instance.id.padEnd(width)}  ${instance.preset.id} · ${instance.mode} · ${state}${quotaPart}${warnings}${lastError ? ` · 上次错误 ${lastError}` : ""}`);
 	}
 	const token = runtime.oauthToken();
 	if (token || config.instances.some((instance) => instance.preset.id === "cloudflare")) {
@@ -856,6 +876,7 @@ export function statusText(runtime: SearchRuntime): string {
 			: "未登录（/search login cloudflare）";
 		lines.push(`Cloudflare OAuth：${oauthLabel}`);
 	}
+	if (runtime.lastSuccess) lines.push(`上次命中：${runtime.lastSuccess}`);
 	lines.push(`搜索链：${config.searchChain.join(" → ") || "（空）"}`);
 	lines.push(`抓取链：${config.fetchChain.join(" → ") || "（空）"}`);
 	lines.push("测试连接：/search test [实例]");
@@ -937,10 +958,11 @@ async function testConnection(
 				url: TEST_FETCH_URL,
 				...(instance === undefined ? {} : { instance }),
 			});
-			runtime.clearFailure(response.instance);
+			runtime.recordSuccess(response.instance);
 			const lines = [
 				`连接正常：${response.instance}（${response.providerUsed}）`,
 				`抓取 ${TEST_FETCH_URL} 返回 ${response.content.length} 字符，耗时 ${formatDuration(Date.now() - started)}${response.degraded ? "，已降级" : ""}`,
+				...localDiagnostics(response),
 			];
 			ctx.ui.notify(lines.join("\n"), "info");
 			return;
@@ -951,10 +973,11 @@ async function testConnection(
 			limit: 3,
 			...(instance === undefined ? {} : { instance }),
 		});
-		runtime.clearFailure(response.instance);
+		runtime.recordSuccess(response.instance);
 		const lines = [
 			`连接正常：${response.instance}（${response.providerUsed}）`,
 			`返回 ${response.results.length} 条，耗时 ${formatDuration(Date.now() - started)}${response.degraded ? "，已降级" : ""}`,
+			...localDiagnostics(response),
 		];
 		for (const item of response.results) lines.push(`  ${item.title}  ${item.url}`);
 		ctx.ui.notify(lines.join("\n"), "info");

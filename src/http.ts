@@ -38,7 +38,8 @@ export class ProviderError extends Error {
 	readonly requestId?: string;
 	/** 链上没有尝试的实例，failover 提前结束或取消时一并带出。 */
 	readonly unattempted: ProviderSkip[];
-	/** 链上逐次尝试的结果，按发生顺序排列，只保留定位信息与错误摘要。 */
+	readonly skipped: string[];
+	/** 记录每个失败候选及失败阶段，按实际顺序排列。 */
 	readonly attempts: ProviderAttempt[];
 
 	constructor(init: {
@@ -49,6 +50,7 @@ export class ProviderError extends Error {
 		retryAfter?: number;
 		requestId?: string;
 		unattempted?: ProviderSkip[];
+		skipped?: string[];
 		attempts?: ProviderAttempt[];
 	}) {
 		super(init.message);
@@ -59,6 +61,7 @@ export class ProviderError extends Error {
 		this.retryAfter = init.retryAfter;
 		this.requestId = init.requestId;
 		this.unattempted = init.unattempted ?? [];
+		this.skipped = init.skipped ?? [];
 		this.attempts = init.attempts ?? [];
 	}
 }
@@ -67,6 +70,8 @@ export class ProviderError extends Error {
 export interface ProviderAttempt {
 	instance: string;
 	provider: PresetId;
+	/** 失败发生在构造参数、本地准备还是业务请求发出之后。 */
+	stage: "build" | "prepare" | "request";
 	code: ErrorClass;
 	status?: number;
 	message: string;
@@ -114,6 +119,8 @@ export interface ProviderResponse<T = unknown> {
 	rateLimit?: RateLimitInfo;
 	/** 实际使用凭证的摘要。 */
 	keyMasked?: string;
+	/** 此前失败的候选实例，仅供本地诊断。 */
+	attempts?: ProviderAttempt[];
 	/** 换过实例后成功。 */
 	degraded?: boolean;
 }
@@ -126,6 +133,7 @@ export interface HttpClientOptions {
 	clock?: () => number;
 	/** Cloudflare OAuth 令牌来源；仅在 cloudflare sdk 实例未配置静态 keys 时使用。 */
 	cloudflareOAuth?: { accessToken(): Promise<string> };
+	onInstanceFailure?: (failure: ProviderAttempt) => void;
 	/** 按密钥的调用次数限额存储；省略时使用仅内存实例。 */
 	usage?: UsageStore;
 }
@@ -307,6 +315,7 @@ export class HttpClient {
 	private readonly fetchImpl: typeof globalThis.fetch;
 	private readonly clock: () => number;
 	private readonly cloudflareOAuth?: { accessToken(): Promise<string> };
+	private readonly onInstanceFailure?: HttpClientOptions["onInstanceFailure"];
 	private readonly usage: UsageStore;
 	private readonly pools = new Map<string, { signature: string; pool: KeyPool }>();
 	private readonly semaphores = new Map<string, Semaphore>();
@@ -319,6 +328,7 @@ export class HttpClient {
 		this.fetchImpl = options.fetch ?? globalThis.fetch;
 		this.clock = options.clock ?? Date.now;
 		this.cloudflareOAuth = options.cloudflareOAuth;
+		this.onInstanceFailure = options.onInstanceFailure;
 		this.usage = options.usage ?? new UsageStore({ clock: this.clock });
 		this.instances = new Map(config.instances.map((instance) => [instance.id, instance]));
 	}
@@ -327,7 +337,7 @@ export class HttpClient {
 	async execute(
 		chain: string[],
 		build: (instance: ResolvedInstance) => RequestSpec,
-		options: RequestOptions = {},
+		options: RequestOptions & { skipped?: string[] } = {},
 		check?: (response: ProviderResponse) => void,
 	): Promise<ProviderResponse> {
 		const candidates = chain
@@ -351,26 +361,34 @@ export class HttpClient {
 
 		for (const instance of candidates) {
 			if (tried >= limit) break;
-			if (options.signal?.aborted) throw abortedRequest(instance.id, skipsOf(candidates.slice(tried)), attempts);
+			if (options.signal?.aborted) throw abortedRequest(instance.id, skipsOf(candidates.slice(tried)), attempts, options.skipped);
 
+			let spec: RequestSpec | undefined;
+			let dispatched = false;
 			tried += 1;
 			try {
-				const response = await this.request(build(instance), options, check);
+				spec = build(instance);
+				const response = await this.request(spec, options, check, () => { dispatched = true; });
+				response.attempts = attempts;
 				if (tried > 1) response.degraded = true;
 				return response;
 			} catch (error) {
 				const failure = toProviderError(instance.id, error);
 				// 取消不是供应商失败：已发生的尝试照常带出，取消本身只报一次。
 				if (failure.code === "aborted" || options.signal?.aborted) {
-					throw abortedRequest(instance.id, skipsOf(candidates.slice(tried)), attempts);
+					const remaining = candidates.slice(dispatched ? tried : tried - 1);
+					throw abortedRequest(instance.id, skipsOf(remaining), attempts, options.skipped);
 				}
-				attempts.push({
+				const hop: ProviderAttempt = {
+					stage: dispatched ? "request" : spec ? "prepare" : "build",
 					instance: instance.id,
 					provider: instance.preset.id,
 					code: failure.code,
 					status: failure.status,
 					message: failure.message,
-				});
+				};
+				attempts.push(hop);
+				this.onInstanceFailure?.(hop);
 				lastError = failure;
 				if (!this.shouldContinue(instance, failure)) break;
 			}
@@ -386,6 +404,7 @@ export class HttpClient {
 				retryAfter: lastError.retryAfter,
 				requestId: lastError.requestId,
 				message: lastError.message,
+				skipped: options.skipped,
 				attempts,
 			});
 		}
@@ -399,6 +418,7 @@ export class HttpClient {
 			message: aggregateMessage(remaining, summary),
 			requestId: lastError?.requestId,
 			unattempted: remaining,
+			skipped: options.skipped,
 			attempts,
 		});
 	}
@@ -408,6 +428,7 @@ export class HttpClient {
 		spec: RequestSpec,
 		options: RequestOptions = {},
 		check?: (response: ProviderResponse) => void,
+		onDispatch?: () => void,
 	): Promise<ProviderResponse> {
 		const instance = spec.instance;
 		const keys = this.resolveKeys(instance);
@@ -428,7 +449,7 @@ export class HttpClient {
 					message: errorMessage(error),
 				});
 			}
-			const response = await this.attempt(spec, token, options);
+			const response = await this.attempt(spec, token, options, onDispatch);
 			check?.(response);
 			return response;
 		}
@@ -463,7 +484,7 @@ export class HttpClient {
 				for (;;) {
 					let response: ProviderResponse;
 					try {
-						response = await this.attempt(spec, key, options);
+						response = await this.attempt(spec, key, options, onDispatch);
 						check?.(response);
 					} catch (error) {
 						const failure = toProviderError(instance.id, error);
@@ -624,6 +645,7 @@ export class HttpClient {
 		spec: RequestSpec,
 		key: string | undefined,
 		options: RequestOptions,
+		onDispatch?: () => void,
 	): Promise<ProviderResponse> {
 		const instance = spec.instance;
 		let release: (() => void) | undefined;
@@ -643,6 +665,7 @@ export class HttpClient {
 			}, timeoutMs);
 			options.signal?.addEventListener("abort", onCallerAbort, { once: true });
 			const request = this.buildRequest(spec, key);
+			onDispatch?.();
 			const response = await this.fetchImpl(request.url, {
 				method: spec.method ?? "GET",
 				headers: request.headers,
@@ -716,8 +739,9 @@ function abortedRequest(
 	instance: string,
 	remaining: ProviderSkip[] = [],
 	attempts: ProviderAttempt[] = [],
+	skipped: string[] = [],
 ): ProviderError {
-	return new ProviderError({ instance, code: "aborted", message: "请求已取消", unattempted: remaining, attempts });
+	return new ProviderError({ instance, code: "aborted", message: "请求已取消", unattempted: remaining, attempts, skipped });
 }
 
 /** 把链上剩下的实例映射成实例与供应商，用于失败输出。 */

@@ -65,7 +65,8 @@ export interface PanelSource {
 	/** 配置写入后丢弃缓存，让下一次 snapshot 重新解析。 */
 	reload(): void;
 	recordFailure(instance: string, message: string): void;
-	clearFailure(instance: string): void;
+	readonly lastSuccess?: string;
+	recordSuccess(instance: string): void;
 	lastFailure(instance: string): string | undefined;
 	cloudflareOAuth?(config?: LoadedConfig): PanelOAuth;
 	resolveOptions?(): ResolveConfigOptions;
@@ -226,6 +227,7 @@ function rowLabel(source: PanelSource, instance: ResolvedInstance, service?: Pan
 		parts.push(`冷却中 ${seconds}s`);
 	}
 
+	if (source.lastSuccess === instance.id) parts.push("上次命中");
 	const lastError = source.lastFailure(instance.id);
 	if (lastError) parts.push(`上次错误 ${clip(lastError, 40)}`);
 
@@ -481,7 +483,7 @@ async function testInstance(ctx: ExtensionCommandContext, deps: Deps, id: string
 		const { service } = deps.source.snapshot();
 		if (instance.preset.id === "cloudflare") {
 			const response = await service.extract({ url: TEST_FETCH_URL, instance: id });
-			deps.source.clearFailure(id);
+			deps.source.recordSuccess(id);
 			const degraded = response.degraded ? "，已降级" : "";
 			const lines = [
 				`连接正常：${response.instance}（${response.providerUsed}）`,
@@ -495,7 +497,7 @@ async function testInstance(ctx: ExtensionCommandContext, deps: Deps, id: string
 			limit: 3,
 			instance: id,
 		});
-		deps.source.clearFailure(id);
+		deps.source.recordSuccess(id);
 		const degraded = response.degraded ? "，已降级" : "";
 		const lines = [
 			`连接正常：${response.instance}（${response.providerUsed}）`,

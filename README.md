@@ -163,8 +163,9 @@ pi -e .
 
 三个工具都返回 `content`（模型可读文本）、`details`（TUI 摘要）和 `structuredContent`（结构化数据）：
 
-- **成功时**：`structuredContent` 与 `details` 都包含实际响应的 `instance` 与 `providerUsed`，每条搜索结果同样带有这两个字段；`degraded` 标明是否发生过实例切换，`notes` 记录参数降级说明。
-- **失败时**：返回 `isError: true`，文本以“尝试链”按顺序展示每次尝试的实例、供应商与错误分类，`structuredContent` 提供 `error`、`attempts`（`instance`、`provider`、`code`、`status`、`message`）与未尝试的 `unattempted`（`instance`、`provider`）。配置或参数错误不会发出请求，`attempts` 为空；取消请求仅返回“请求已取消”，不计入尝试链。
+- **成功时**：`providerUsed` 标明供应商，搜索条目也保留来源。候选实例失败后切换成功时，`degraded` 为 `true`，包括本地密钥配额拦截后切换；能力预筛和搜索质量调整不算切换。`notes` 说明搜索深度、结果条数等调整。
+- **失败时**：`error` 给出可公开的原因；`attempts` 按顺序列出已请求且失败的供应商（`provider`、`code`、可选 `status`），同一供应商可以出现多次。`unattempted` 列出候选链中没有发出请求的项（`provider`）。预筛、请求前拦截和取消本身不计入失败尝试。取消时模型文本只显示“请求已取消”，结构化结果保留此前的失败请求。
+- **本地排查**：实例 ID、预筛原因和上游错误详情保留在 `details` 和 TUI 中；展开成功结果可查看此前的失败记录。`/search` 面板和 `/search status` 显示上次命中的实例和各实例的上次错误。
 
 ## 命令
 

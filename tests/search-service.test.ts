@@ -343,7 +343,7 @@ test("map 跳过没有站点地图的实例，由 tavily 发出 /map", async (t)
 		response.links.map((link) => link.url),
 		["https://example.com/", "https://example.com/about"],
 	);
-	assert.match(response.notes.join("；"), /已跳过 anysearch：不支持 站点地图/);
+	assert.match(response.skipped.join("；"), /已跳过 anysearch：不支持 站点地图/);
 });
 
 test("指定实例 exa 不支持站点地图且零请求", async (t) => {
