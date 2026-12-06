@@ -124,7 +124,59 @@ test("明确失败和取消退还预占，其他进程可以使用同一名额",
 	assert.equal(server.requests.length, 3);
 });
 
-test("进程在请求到达后退出，预占不会因进程消失释放，可在核对后校准", async (t) => {
+for (const status of [200, 400]) {
+	test(`在途请求返回 HTTP ${status} 前，另一进程校准或清零都不能释放它的名额`, async (t) => {
+		const path = ledger(t);
+		const admitted = barrier();
+		const respond = barrier();
+		const server = await startMockServer(async (_req, res) => {
+			if (server.requests.length === 1) {
+				admitted.open();
+				await respond.wait;
+				sendJson(res, status, status === 200 ? okBody : { detail: "rejected" });
+			} else {
+				sendJson(res, 200, okBody);
+			}
+		});
+		t.after(() => server.close());
+		const [a, b] = await Promise.all([worker(t, path), worker(t, path)]);
+		const now = Date.UTC(2026, 10, 15);
+		const call = { base: server.base, now };
+		const store = new UsageStore({ filePath: path, clock: () => now });
+		const entry = () => JSON.parse(readFileSync(path, "utf8")).keys[keyFingerprint("tavily", key)];
+		const pending = a.run("call", call);
+		const finalConfirmed = status === 200 ? 0 : 2;
+		try {
+			await Promise.race([admitted.wait, pending.then(() => assert.fail("A 的请求没有到达本机服务"))]);
+			const original = entry();
+			assert.equal(original.pending.length, 1);
+			for (const confirmed of [0, 3, finalConfirmed]) {
+				const calibrated = await b.run("calibrate", { now, count: confirmed });
+				assert.ok(calibrated.ok, calibrated.error);
+				const second = await b.run("call", call);
+				assert.equal(server.requests.length, 1, "校准后不能发出第二个 HTTP 请求");
+				assert.equal(second.code, "quota");
+				assert.deepEqual(entry().pending, original.pending);
+				assert.equal(entry().count, confirmed + 1);
+				const snapshot = store.snapshotOne("tavily", key, quota);
+				assert.deepEqual([snapshot.used, snapshot.inFlight, snapshot.remaining], [confirmed, 1, 0]);
+			}
+		} finally {
+			respond.open();
+			await pending;
+		}
+		const result = await pending;
+		if (status === 200) assert.ok(result.ok, result.error);
+		else assert.equal(result.code, "invalidRequest");
+		const settled = store.snapshotOne("tavily", key, quota);
+		assert.deepEqual([settled.used, settled.inFlight], [finalConfirmed + (status === 200 ? 1 : 0), 0]);
+		assert.equal(server.requests.length, 1);
+		assert.ok((await b.run("calibrate", { now, count: 0 })).ok);
+		assert.equal(entry(), undefined);
+	});
+}
+
+test("进程在请求到达后退出，清零不释放遗留预占，下一周期恢复调用", async (t) => {
 	const path = ledger(t);
 	const entered = barrier();
 	const server = await startMockServer((_req, res) => {
@@ -142,7 +194,9 @@ test("进程在请求到达后退出，预占不会因进程消失释放，可�
 	assert.equal((await b.run("call", { base: server.base, now: later })).code, "quota");
 	assert.equal(server.requests.length, 1);
 	assert.ok((await b.run("calibrate", { now: later, count: 0 })).ok);
-	assert.ok((await b.run("call", { base: server.base, now: later })).ok);
+	assert.equal((await b.run("call", { base: server.base, now: later })).code, "quota");
+	assert.equal(server.requests.length, 1);
+	assert.ok((await b.run("call", { base: server.base, now: Date.UTC(2026, 11, 1) })).ok);
 	assert.equal(server.requests.length, 2);
 });
 
@@ -160,7 +214,12 @@ test("跨窗与校准后的迟到结算只认原预占；提交和退款均幂�
 		assert.ok(afterRotation.ok, afterRotation.error);
 		assert.equal((afterRotation.value as { inFlight: number }).inFlight, 1);
 		assert.ok((await a.run("calibrate", { ...params, now: dec, count: 0 })).ok);
-		assert.equal((await a.run("reserve", { ...params, now: dec })).value, true);
+		assert.equal((await a.run("reserve", { ...params, now: dec })).value, false);
+		assert.equal((await a.run("reserve", { ...params, now: dec, limit: 2 })).value, true);
+		const overflow = await b.run("calibrate", { ...params, now: dec, count: Number.MAX_SAFE_INTEGER });
+		assert.equal(overflow.ok, false);
+		assert.match(overflow.error ?? "", /安全整数/);
+		assert.ok((await b.run("calibrate", { ...params, now: dec, count: 0 })).ok);
 		assert.ok((await b.run("release", { now: dec })).ok);
 		assert.ok((await b.run("release", { now: dec })).ok);
 		const store = new UsageStore({ filePath: path, clock: () => dec });

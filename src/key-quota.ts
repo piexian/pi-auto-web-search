@@ -306,20 +306,21 @@ export class UsageStore {
 		return { commit: () => settle(false), release: () => settle(true) };
 	}
 
-	/** 手动校准或清零某把密钥在当前周期的已用次数。 */
-	setUsage(presetId: PresetId, resolvedKey: string, quota: KeyQuotaConfig, count: number): KeyUsageSnapshot {
-		if (!Number.isSafeInteger(count) || count < 0) throw new Error("已用次数必须是不小于 0 的安全整数");
+	/** 校准当前周期已确认的用量，未结算的预占仍由原请求结算。 */
+	setUsage(presetId: PresetId, resolvedKey: string, quota: KeyQuotaConfig, confirmed: number): KeyUsageSnapshot {
+		if (!Number.isSafeInteger(confirmed) || confirmed < 0) throw new Error("已用次数必须是不小于 0 的安全整数");
 		const parsed = this.requirePeriod(quota.period);
 		const fp = keyFingerprint(presetId, resolvedKey);
 		return this.access("校准", (data) => {
 			const now = this.clock();
-			if (count === 0) {
+			const entry = this.activeEntry(data.keys[fp], parsed, now) ?? this.newEntry(presetId, resolvedKey, parsed, now);
+			const occupied = confirmed + (entry.pending?.length ?? 0);
+			if (!Number.isSafeInteger(occupied)) throw new Error("已确认次数与待结算预占的总和超出安全整数范围");
+			if (occupied === 0) {
 				delete data.keys[fp];
 			} else {
-				const entry = this.activeEntry(data.keys[fp], parsed, now) ?? this.newEntry(presetId, resolvedKey, parsed, now);
-				entry.count = count;
+				entry.count = occupied;
 				entry.updatedAt = now;
-				delete entry.pending;
 				data.keys[fp] = entry;
 			}
 			this.writeFile(data);
