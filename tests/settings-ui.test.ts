@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type {
@@ -479,7 +479,12 @@ test("只有启用的 OAuth 身份实例显示登录或登出操作", async (t) 
 	const h = harness(instances);
 	t.after(() => rmSync(h.dir, { recursive: true, force: true }));
 	for (const loggedIn of [false, true]) {
-		if (loggedIn) writeFileSync(h.runtime.tokenPath, JSON.stringify({ access_token: "local-oauth", expires_at: Date.now() / 1000 + 3600 }));
+		if (loggedIn) {
+			mkdirSync(h.runtime.oauthDir, { recursive: true, mode: 0o700 });
+			for (const id of ["defaults", "bound"]) {
+				writeFileSync(join(h.runtime.oauthDir, `${id}.json`), JSON.stringify({ access_token: "local-oauth", expires_at: Date.now() / 1000 + 3600 }));
+			}
+		}
 		for (const { id } of instances) {
 			const label = labelOf(h, id);
 			const eligible = id === "defaults" || id === "bound";
@@ -580,6 +585,7 @@ test("面板新建 cloudflare 实例走 OAuth 登录页、自动回填 accountId
 	assert.equal(afterLogin?.status, "ready");
 	assert.equal(afterLogin?.accountId, "acct-cf-01");
 	assert.match(readFileSync(configPath, "utf8"), /"accountId": "acct-cf-01"/);
+	assert.deepEqual(readdirSync(runtime.oauthDir), ["cf-main+acct-cf-01.json"]);
 
 	// 2. 已登录时列表带 OAuth 标记，管理页提供重新登录与退出登录。
 	const h: Harness = { dir, configPath, runtime };
@@ -596,8 +602,9 @@ test("面板新建 cloudflare 实例走 OAuth 登录页、自动回填 accountId
 	assert.equal(logoutFake.remaining(), 0);
 	assert.ok(logoutFake.menus.some((items) => items.includes(PANEL_CHOICES.cfOAuthRelogin)));
 	assert.ok(logoutFake.menus.some((items) => items.includes(PANEL_CHOICES.cfOAuthLogout)));
-	assert.match(logoutFake.notices.at(-1)?.message ?? "", /已退出 Cloudflare OAuth/);
-	assert.equal(runtime.oauthToken(), undefined);
+	assert.match(logoutFake.notices.at(-1)?.message ?? "", /已退出 Cloudflare OAuth（cf-main）/);
+	assert.equal(runtime.oauthToken("cf-main"), undefined);
+	assert.deepEqual(readdirSync(runtime.oauthDir), []);
 	assert.equal(runtime.snapshot().config.instances.find((item) => item.id === "cf-main")?.status, "unconfigured");
 
 	// 3. /search login cloudflare 命令也能直接走登录流程（使用 TUI CloudflareLoginDialog 路径）。
@@ -636,15 +643,145 @@ test("面板新建 cloudflare 实例走 OAuth 登录页、自动回填 accountId
 
 	const cmd = createSearchCommand(runtime);
 	await cmd.handler("login cloudflare", cmdCtx);
-	assert.equal(customOpened, true);
-	assert.match(renderedLines.join("\n"), /Cloudflare OAuth 登录/);
-	assert.match(renderedLines.join("\n"), /oauth2\/auth/);
-	assert.match(cmdNotices.at(-1)?.message ?? "", /Cloudflare OAuth 登录成功/);
-	assert.equal(runtime.oauthToken()?.account_id, "acct-cf-01");
-	await cmd.handler("logout cloudflare", cmdCtx);
-	assert.match(cmdNotices.at(-1)?.message ?? "", /已退出 Cloudflare OAuth/);
-	assert.equal(runtime.oauthToken(), undefined);
+	assert.equal(customOpened, false);
+	assert.match(cmdNotices.at(-1)?.message ?? "", /尚无可用的 Cloudflare OAuth 实例/);
 	assert.deepEqual(readFileSync(configPath), staticConfig);
+
+	runtime.store.update((file) => {
+		file.instances = [
+			{ id: "cf-cmd", preset: "cloudflare", keys: [] },
+			{ id: "static-only", preset: "cloudflare", keys: ["local-static"] },
+		];
+	});
+	runtime.reload();
+	await cmd.handler("login cloudflare", cmdCtx);
+	assert.equal(customOpened, true);
+	assert.match(renderedLines.join("\n"), /Cloudflare OAuth 登录（cf-cmd）/);
+	assert.match(renderedLines.join("\n"), /oauth2\/auth/);
+	assert.match(cmdNotices.at(-1)?.message ?? "", /Cloudflare OAuth 登录成功（cf-cmd）/);
+	assert.equal(runtime.oauthToken("cf-cmd")?.account_id, "acct-cf-01");
+	assert.equal(runtime.snapshot().config.instances.find((item) => item.id === "static-only")?.accountId, undefined);
+	await cmd.handler("logout cloudflare", cmdCtx);
+	assert.match(cmdNotices.at(-1)?.message ?? "", /已退出 Cloudflare OAuth（cf-cmd）/);
+	assert.equal(runtime.oauthToken("cf-cmd"), undefined);
+});
+
+test("支持多个 Cloudflare OAuth 实例独立登录、切换账号、登出与删除清理", async (t) => {
+	let seq = 0;
+	const accounts = ["acct-1", "acct-2", "acct-3"];
+	const oauthServer = await startMockServer((request, response) => {
+		if (request.url.pathname.startsWith("/oauth2/token")) {
+			const n = ++seq;
+			sendJson(response, 200, {
+				access_token: `cf-at-${n}`,
+				refresh_token: `cf-rt-${n}`,
+				token_type: "bearer",
+				expires_in: 3600,
+				scope: "browser-rendering.write account-settings.read offline_access",
+			});
+			return;
+		}
+		if (request.url.pathname.startsWith("/accounts")) {
+			const auth = request.headers.authorization ?? "";
+			const idx = Number(auth.replace("Bearer cf-at-", "")) - 1;
+			sendJson(response, 200, { success: true, result: [{ id: accounts[idx] ?? "acct-x" }] });
+			return;
+		}
+		if (request.url.pathname.startsWith("/oauth2/revoke")) {
+			sendJson(response, 200, {});
+			return;
+		}
+		sendJson(response, 404, { error: "not_found" });
+	});
+	t.after(() => oauthServer.close());
+
+	const dir = mkdtempSync(join(tmpdir(), "pi-search-cf-multi-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const configPath = join(dir, "search.json");
+	writeFileSync(
+		configPath,
+		`${JSON.stringify(
+			{
+				instances: [],
+				cloudflareOAuth: {
+					clientId: "cf-test-client",
+					redirectUri: "https://browser-run.alxy.app/callback",
+					authorizeUrl: `${oauthServer.base}/oauth2/auth`,
+					tokenUrl: `${oauthServer.base}/oauth2/token`,
+					scopes: "browser-rendering.write account-settings.read offline_access",
+				},
+			},
+			null,
+			2,
+		)}\n`,
+		"utf8",
+	);
+	const runtime = new SearchRuntime({
+		configPath,
+		env: {},
+		oauthAccountsUrl: `${oauthServer.base}/accounts`,
+		oauthRevokeUrl: `${oauthServer.base}/oauth2/revoke`,
+	});
+
+	// 1. 分别新建 cf-1 和 cf-2 并登录两个不同账号。
+	const createTwo = fakeContext([
+		{ kind: "select", value: PANEL_CHOICES.create },
+		{ kind: "select", value: "cloudflare" },
+		{ kind: "select", value: "sdk" },
+		{ kind: "input", value: "cf-1" },
+		{ kind: "select", value: PANEL_CHOICES.cfAuthOAuth },
+		{ kind: "input", value: "code-1" },
+		{ kind: "select", value: PANEL_CHOICES.create },
+		{ kind: "select", value: "cloudflare" },
+		{ kind: "select", value: "sdk" },
+		{ kind: "input", value: "cf-2" },
+		{ kind: "select", value: PANEL_CHOICES.cfAuthOAuth },
+		{ kind: "input", value: "code-2" },
+		{ kind: "select", value: undefined },
+	]);
+	await openSearchPanel(createTwo.ctx, { source: runtime });
+	assert.equal(createTwo.remaining(), 0);
+	assert.deepEqual(readdirSync(runtime.oauthDir).sort(), ["cf-1+acct-1.json", "cf-2+acct-2.json"]);
+	assert.equal(runtime.snapshot().config.instances.find((item) => item.id === "cf-1")?.accountId, "acct-1");
+	assert.equal(runtime.snapshot().config.instances.find((item) => item.id === "cf-2")?.accountId, "acct-2");
+	assert.match(statusText(runtime), /cf-1 已登录（accountId acct-1）；cf-2 已登录（accountId acct-2）/);
+
+	// 2. 不传实例名执行 /search login cloudflare 时弹出实例选择；显式指定 cf-1 可单独重登并切换账号。
+	const cmd = createSearchCommand(runtime);
+	const pickUi = fakeContext([
+		{ kind: "select", value: undefined },
+	]);
+	await cmd.handler("login cloudflare", pickUi.ctx);
+	assert.equal(pickUi.menus[0]?.includes("cf-1（已登录：acct-1）"), true);
+	assert.equal(pickUi.menus[0]?.includes("cf-2（已登录：acct-2）"), true);
+
+	const reloginUi = fakeContext([{ kind: "input", value: "code-3" }]);
+	await cmd.handler("login cloudflare cf-1", reloginUi.ctx);
+	assert.deepEqual(readdirSync(runtime.oauthDir).sort(), ["cf-1+acct-3.json", "cf-2+acct-2.json"]);
+	assert.equal(runtime.snapshot().config.instances.find((item) => item.id === "cf-1")?.accountId, "acct-3");
+	assert.equal(runtime.snapshot().config.instances.find((item) => item.id === "cf-2")?.accountId, "acct-2");
+
+	// 3. 单独退出 cf-1 不影响 cf-2；非法实例名给出警告不抛异常；面板删除 cf-2 时连带清理 cf-2 的令牌文件。
+	const invalidLogoutUi = fakeContext([]);
+	await cmd.handler("logout cloudflare ../bad", invalidLogoutUi.ctx);
+	assert.match(invalidLogoutUi.notices.at(-1)?.message ?? "", /实例不存在/);
+
+	const logoutUi = fakeContext([]);
+	await cmd.handler("logout cloudflare cf-1", logoutUi.ctx);
+	assert.deepEqual(readdirSync(runtime.oauthDir), ["cf-2+acct-2.json"]);
+	assert.equal(runtime.oauthToken("cf-1"), undefined);
+	assert.equal(runtime.oauthToken("cf-2")?.account_id, "acct-2");
+
+	const h: Harness = { dir, configPath, runtime };
+	const removeCf2 = fakeContext([
+		{ kind: "select", value: labelOf(h, "cf-2") },
+		{ kind: "select", value: PANEL_CHOICES.remove },
+		{ kind: "confirm", value: true },
+		{ kind: "select", value: undefined },
+	]);
+	await openSearchPanel(removeCf2.ctx, { source: runtime });
+	assert.equal(removeCf2.remaining(), 0);
+	assert.deepEqual(readdirSync(runtime.oauthDir), []);
 });
 
 test("留空实例名自动生成随机后缀，xai proxy 支持多密钥、模型配置与 baseUrl 层级说明", async (t) => {

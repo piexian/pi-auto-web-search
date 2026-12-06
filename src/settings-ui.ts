@@ -13,6 +13,7 @@ import {
 	type ResolvedInstance,
 } from "./config.ts";
 import {
+	LEGACY_OAUTH_TARGET,
 	parseAuthorizationCode,
 	type LoginResult,
 	type LogoutResult,
@@ -32,6 +33,7 @@ import { resolveSecret, secretVariables } from "./secrets.ts";
 /** 面板用到的 Cloudflare OAuth 能力，由 CloudflareOAuth 实现。 */
 export interface PanelOAuth {
 	loadToken(): OAuthToken | undefined;
+	clearToken(): void;
 	beginLogin(): { authorizeUrl: string; state: string; expiresAt: number };
 	completeLogin(code: string, state: string): Promise<LoginResult>;
 	logout(): Promise<LogoutResult>;
@@ -69,7 +71,11 @@ export interface PanelSource {
 	readonly lastSuccess?: string;
 	recordSuccess(instance: string): void;
 	lastFailure(instance: string): string | undefined;
-	cloudflareOAuth?(config?: LoadedConfig): PanelOAuth;
+	oauthToken?(instanceId: string): OAuthToken | undefined;
+	oauthTokens?(): Record<string, OAuthToken>;
+	legacyToken?(): OAuthToken | undefined;
+	logoutLegacy?(): Promise<LogoutResult>;
+	cloudflareOAuth?(instanceId: string, config?: LoadedConfig): PanelOAuth;
 	resolveOptions?(): ResolveConfigOptions;
 }
 
@@ -209,13 +215,17 @@ export async function openSearchPanel(
 	}
 }
 
+function instanceOAuthToken(source: PanelSource, instanceId: string, config?: LoadedConfig): OAuthToken | undefined {
+	return source.oauthToken ? source.oauthToken(instanceId) : source.cloudflareOAuth?.(instanceId, config)?.loadToken();
+}
+
 function rowLabel(source: PanelSource, instance: ResolvedInstance, service?: PanelService): string {
 	const parts: string[] = [instance.id, instance.preset.id, instance.mode, stateOf(instance)];
 
 	const masked = instance.keys.map(maskedKey);
 	if (masked.length > 0) {
 		parts.push(`凭证 ${masked.join(", ")}`);
-	} else if (instance.usesCloudflareOAuth && source.cloudflareOAuth?.().loadToken()) {
+	} else if (instance.usesCloudflareOAuth && instanceOAuthToken(source, instance.id)) {
 		parts.push("OAuth 已登录");
 	}
 
@@ -252,7 +262,7 @@ async function manageInstance(ctx: ExtensionCommandContext, deps: Deps, id: stri
 	const instance = loaded.ok ? loaded.config.instances.find((item) => item.id === id) : undefined;
 	const actions: string[] = [];
 	if (instance?.usesCloudflareOAuth && deps.source.cloudflareOAuth) {
-		const loggedIn = deps.source.cloudflareOAuth(loaded.ok ? loaded.config : undefined).loadToken() !== undefined;
+		const loggedIn = instanceOAuthToken(deps.source, id, loaded.ok ? loaded.config : undefined) !== undefined;
 		actions.push(loggedIn ? PANEL_CHOICES.cfOAuthRelogin : PANEL_CHOICES.cfOAuthLogin);
 		if (loggedIn) actions.push(PANEL_CHOICES.cfOAuthLogout);
 	}
@@ -260,9 +270,9 @@ async function manageInstance(ctx: ExtensionCommandContext, deps: Deps, id: stri
 
 	const action = await ctx.ui.select(`实例 ${id}`, actions);
 	if (action === PANEL_CHOICES.cfOAuthLogin || action === PANEL_CHOICES.cfOAuthRelogin) {
-		await runCloudflareLogin(ctx, deps);
+		await runCloudflareLogin(ctx, deps, id);
 	} else if (action === PANEL_CHOICES.cfOAuthLogout) {
-		await runCloudflareLogout(ctx, deps);
+		await runCloudflareLogout(ctx, deps, id);
 	} else if (action === PANEL_CHOICES.edit) {
 		await editInstance(ctx, deps, id);
 	} else if (action === PANEL_CHOICES.test) {
@@ -344,7 +354,7 @@ async function createInstance(ctx: ExtensionCommandContext, deps: Deps): Promise
 	}
 
 	if (useCloudflareOAuth) {
-		await runCloudflareLogin(ctx, deps);
+		await runCloudflareLogin(ctx, deps, id);
 		return;
 	}
 
@@ -423,6 +433,7 @@ async function editInstance(ctx: ExtensionCommandContext, deps: Deps, id: string
 			const value = text.trim();
 			if (value) raw.accountId = value;
 			else delete raw.accountId;
+			delete raw.oauthBackfilledAccountId;
 		});
 		return;
 	}
@@ -453,16 +464,24 @@ async function editInstance(ctx: ExtensionCommandContext, deps: Deps, id: string
 }
 
 async function removeInstance(ctx: ExtensionCommandContext, deps: Deps, id: string): Promise<void> {
-	const confirmed = await ctx.ui.confirm(
-		`删除实例 ${id}?`,
-		"会从配置里移除该实例，以及它在搜索链、抓取链上的引用。",
-	);
+	const loaded = loadPanel(deps.source);
+	const config = loaded.ok ? loaded.config : undefined;
+	const target = config?.instances.find((item) => item.id === id);
+	const hasOAuthToken = instanceOAuthToken(deps.source, id, config) !== undefined;
+	const confirmText = hasOAuthToken
+		? "会从配置里移除该实例，以及它在搜索链、抓取链上的引用，并清除该实例的本地 OAuth 令牌。"
+		: "会从配置里移除该实例，以及它在搜索链、抓取链上的引用。";
+	const confirmed = await ctx.ui.confirm(`删除实例 ${id}?`, confirmText);
 	if (!confirmed) return;
 
 	const result = write(deps, (file) => removeInstanceFrom(file, id));
 	if (!result.ok) {
 		ctx.ui.notify(`未写入：${result.error}。原文件未改动。`, "error");
 		return;
+	}
+	if (hasOAuthToken || target?.usesCloudflareOAuth) {
+		deps.source.cloudflareOAuth?.(id, result.config)?.clearToken();
+		deps.source.reload();
 	}
 	const remaining = result.config.instances.length;
 	ctx.ui.notify(remaining === 0 ? `已删除 ${id}，配置里没有实例了` : `已删除 ${id}`, "info");
@@ -1014,14 +1033,125 @@ type OAuthDialogOutcome =
 	| { kind: "error"; message: string }
 	| { kind: "cancelled" };
 
-/** 打开 Cloudflare OAuth 登录页面（优先使用 pi 原生 LoginDialogComponent），完成换发与 accountId 回填。 */
-export async function runCloudflareLogin(ctx: ExtensionCommandContext, options: PanelOptions): Promise<boolean> {
+async function resolveLoginTargetInstance(
+	ctx: ExtensionCommandContext,
+	options: PanelOptions,
+	config: LoadedConfig,
+	instanceId?: string,
+): Promise<string | undefined> {
+	const eligible = config.instances.filter((item) => item.usesCloudflareOAuth);
+	if (instanceId !== undefined) {
+		const matched = config.instances.find((item) => item.id === instanceId);
+		if (!matched) {
+			ctx.ui.notify(`实例不存在：${instanceId}`, "warning");
+			return undefined;
+		}
+		if (!matched.usesCloudflareOAuth) {
+			ctx.ui.notify(
+				`实例 ${instanceId} 未启用 Cloudflare OAuth（仅未配置静态 keys 的启用 cloudflare sdk 实例可用）`,
+				"warning",
+			);
+			return undefined;
+		}
+		return matched.id;
+	}
+
+	if (eligible.length === 0) {
+		ctx.ui.notify("配置中尚无可用的 Cloudflare OAuth 实例，请先在 /search 新建一个 Cloudflare（OAuth）实例", "warning");
+		return undefined;
+	}
+	if (eligible.length === 1) return eligible[0]!.id;
+
+	if (typeof ctx.ui.select !== "function") {
+		ctx.ui.notify(
+			`存在多个 Cloudflare OAuth 实例（${eligible.map((item) => item.id).join("、")}），请指定实例：/search login cloudflare <实例>`,
+			"warning",
+		);
+		return undefined;
+	}
+
+	const choices = eligible.map((item) => {
+		const token = instanceOAuthToken(options.source, item.id, config);
+		const suffix = token
+			? token.account_id
+				? `已登录：${token.account_id}`
+				: "已登录"
+			: "未登录";
+		return { id: item.id, label: `${item.id}（${suffix}）` };
+	});
+	const picked = await ctx.ui.select("选择要登录的 Cloudflare OAuth 实例", choices.map((item) => item.label));
+	if (picked === undefined) {
+		ctx.ui.notify("已取消 Cloudflare OAuth 登录", "info");
+		return undefined;
+	}
+	return choices.find((item) => item.label === picked)?.id;
+}
+
+async function resolveLogoutTargetInstance(
+	ctx: ExtensionCommandContext,
+	options: PanelOptions,
+	config: LoadedConfig,
+	instanceId?: string,
+): Promise<string | undefined> {
+	if (instanceId !== undefined) {
+		if (!/^[A-Za-z0-9_-]+$/.test(instanceId)) {
+			ctx.ui.notify(`实例不存在：${instanceId}`, "warning");
+			return undefined;
+		}
+		return instanceId;
+	}
+
+	const stored = options.source.oauthTokens?.() ?? {};
+	const ids = new Set<string>(Object.keys(stored));
+	for (const item of config.instances) {
+		if (item.usesCloudflareOAuth && instanceOAuthToken(options.source, item.id, config)) {
+			ids.add(item.id);
+		}
+	}
+	if (options.source.legacyToken?.()) ids.add(LEGACY_OAUTH_TARGET);
+	const loggedInIds = [...ids];
+	if (loggedInIds.length === 0) {
+		ctx.ui.notify("当前未登录 Cloudflare OAuth", "info");
+		return undefined;
+	}
+	if (loggedInIds.length === 1) return loggedInIds[0]!;
+
+	if (typeof ctx.ui.select !== "function") {
+		ctx.ui.notify(
+			`存在多个已登录的 Cloudflare OAuth 实例（${loggedInIds.join("、")}），请指定实例：/search logout cloudflare <实例>`,
+			"warning",
+		);
+		return undefined;
+	}
+
+	const choices = loggedInIds.map((id) => {
+		if (id === LEGACY_OAUTH_TARGET) return { id, label: "旧版 OAuth 授权" };
+		const token = Object.hasOwn(stored, id) ? stored[id] : instanceOAuthToken(options.source, id, config);
+		return { id, label: token?.account_id ? `${id}（accountId ${token.account_id}）` : id };
+	});
+	const picked = await ctx.ui.select("选择要退出的 Cloudflare OAuth 实例", choices.map((item) => item.label));
+	if (picked === undefined) {
+		ctx.ui.notify("已取消 Cloudflare OAuth 退出", "info");
+		return undefined;
+	}
+	return choices.find((item) => item.label === picked)?.id;
+}
+
+/** 打开 Cloudflare OAuth 登录页面（优先使用 pi 原生 LoginDialogComponent），完成换发与单实例 accountId 回填。 */
+export async function runCloudflareLogin(
+	ctx: ExtensionCommandContext,
+	options: PanelOptions,
+	instanceId?: string,
+): Promise<boolean> {
 	const loaded = loadPanel(options.source);
 	if (!loaded.ok) {
 		ctx.ui.notify(`读取配置失败：${loaded.error}`, "error");
 		return false;
 	}
-	const oauth = options.source.cloudflareOAuth?.(loaded.config);
+	const targetId = await resolveLoginTargetInstance(ctx, options, loaded.config, instanceId);
+	if (!targetId) return false;
+
+	const oauth = options.source.cloudflareOAuth?.(targetId, loaded.config);
 	if (!oauth) {
 		ctx.ui.notify("当前运行环境未启用 Cloudflare OAuth", "error");
 		return false;
@@ -1029,20 +1159,20 @@ export async function runCloudflareLogin(ctx: ExtensionCommandContext, options: 
 
 	const { authorizeUrl, state } = oauth.beginLogin();
 	const outcome = ctx.mode === "tui" && typeof ctx.ui.custom === "function"
-		? (await showCloudflareLoginDialog(ctx, oauth, authorizeUrl, state)) ?? { kind: "cancelled" as const }
-		: await showCloudflareLoginFallback(ctx, oauth, authorizeUrl, state);
+		? (await showCloudflareLoginDialog(ctx, oauth, targetId, authorizeUrl, state)) ?? { kind: "cancelled" as const }
+		: await showCloudflareLoginFallback(ctx, oauth, targetId, authorizeUrl, state);
 
 	if (outcome.kind === "cancelled") {
 		ctx.ui.notify("已取消 Cloudflare OAuth 登录", "info");
 		return false;
 	}
 	if (outcome.kind === "error") {
-		ctx.ui.notify(`Cloudflare OAuth 登录失败：${outcome.message}`, "error");
+		ctx.ui.notify(`Cloudflare OAuth 登录失败（${targetId}）：${outcome.message}`, "error");
 		return false;
 	}
 
 	options.source.reload();
-	const parts = ["Cloudflare OAuth 登录成功"];
+	const parts = [`Cloudflare OAuth 登录成功（${targetId}）`];
 	if (outcome.result.token.account_id) parts.push(`Account ID：${outcome.result.token.account_id}`);
 	if (outcome.result.updatedInstances.length > 0) {
 		parts.push(`已回填实例：${outcome.result.updatedInstances.join(", ")}`);
@@ -1052,30 +1182,42 @@ export async function runCloudflareLogin(ctx: ExtensionCommandContext, options: 
 	return true;
 }
 
-/** 撤销远端 Cloudflare OAuth 授权并删除本地令牌文件。 */
-export async function runCloudflareLogout(ctx: ExtensionCommandContext, options: PanelOptions): Promise<void> {
-	const loaded = loadPanel(options.source);
-	if (!loaded.ok) {
-		ctx.ui.notify(`读取配置失败：${loaded.error}`, "error");
+/** 撤销指定实例的远端 Cloudflare OAuth 授权并删除本地令牌文件。 */
+export async function runCloudflareLogout(
+	ctx: ExtensionCommandContext,
+	options: PanelOptions,
+	instanceId?: string,
+): Promise<void> {
+	let targetId = instanceId;
+	let result: LogoutResult;
+	try {
+		if (targetId !== LEGACY_OAUTH_TARGET) {
+			const loaded = loadPanel(options.source);
+			if (!loaded.ok) throw new Error(`读取配置失败：${loaded.error}`);
+			targetId = await resolveLogoutTargetInstance(ctx, options, loaded.config, instanceId);
+			if (!targetId) return;
+		}
+		if (targetId === LEGACY_OAUTH_TARGET && options.source.logoutLegacy) {
+			result = await options.source.logoutLegacy();
+		} else {
+			const oauth = options.source.cloudflareOAuth?.(targetId);
+			if (!oauth) throw new Error("当前运行环境未启用 Cloudflare OAuth");
+			result = await oauth.logout();
+		}
+	} catch (error) {
+		ctx.ui.notify(`Cloudflare OAuth 退出失败：${messageOf(error)}`, "error");
 		return;
 	}
-	const oauth = options.source.cloudflareOAuth?.(loaded.config);
-	if (!oauth) {
-		ctx.ui.notify("当前运行环境未启用 Cloudflare OAuth", "error");
-		return;
-	}
-
-	const result = await oauth.logout();
 	options.source.reload();
 	if (!result.token) {
-		ctx.ui.notify("当前未登录 Cloudflare OAuth", "info");
+		ctx.ui.notify(`实例 ${targetId} 当前未登录 Cloudflare OAuth`, "info");
 		return;
 	}
 	if (result.warning) {
-		ctx.ui.notify(`已清除本地 Cloudflare OAuth 令牌（${result.warning}）`, "warning");
+		ctx.ui.notify(`已清除实例 ${targetId} 的本地 Cloudflare OAuth 令牌（${result.warning}）`, "warning");
 		return;
 	}
-	ctx.ui.notify("已退出 Cloudflare OAuth 并清除本地令牌", "info");
+	ctx.ui.notify(`已退出 Cloudflare OAuth（${targetId}）并清除本地令牌`, "info");
 }
 
 /** 动态铺满终端宽度的分隔线，完全依赖宿主传入的 theme，不依赖内部单例。 */
@@ -1117,6 +1259,7 @@ class CloudflareLoginDialog extends Container {
 		tui: TUI,
 		theme: Theme,
 		keybindings: KeybindingsManager,
+		instanceId: string,
 		authorizeUrl: string,
 		onSubmit: (raw: string) => Promise<void>,
 		onCancel: () => void,
@@ -1129,7 +1272,7 @@ class CloudflareLoginDialog extends Container {
 
 		const clickHint = process.platform === "darwin" ? "Cmd+Click 打开" : "Ctrl+Click 打开";
 		this.addChild(new Divider(theme));
-		this.addChild(new Text(theme.fg("accent", theme.bold("Cloudflare OAuth 登录")), 1, 0));
+		this.addChild(new Text(theme.fg("accent", theme.bold(`Cloudflare OAuth 登录（${instanceId}）`)), 1, 0));
 		this.addChild(new Spacer(1));
 		this.addChild(new Text(theme.fg("accent", hyperlink(authorizeUrl, authorizeUrl)), 1, 0));
 		this.addChild(new Text(theme.fg("dim", `（${clickHint}，或直接复制上方链接到浏览器）`), 1, 0));
@@ -1180,6 +1323,7 @@ class CloudflareLoginDialog extends Container {
 async function showCloudflareLoginDialog(
 	ctx: ExtensionCommandContext,
 	oauth: PanelOAuth,
+	instanceId: string,
 	authorizeUrl: string,
 	state: string,
 ): Promise<OAuthDialogOutcome> {
@@ -1188,6 +1332,7 @@ async function showCloudflareLoginDialog(
 			tui,
 			theme,
 			keybindings,
+			instanceId,
 			authorizeUrl,
 			async (raw) => {
 				try {
@@ -1206,11 +1351,12 @@ async function showCloudflareLoginDialog(
 async function showCloudflareLoginFallback(
 	ctx: ExtensionCommandContext,
 	oauth: PanelOAuth,
+	instanceId: string,
 	authorizeUrl: string,
 	state: string,
 ): Promise<OAuthDialogOutcome> {
 	const raw = await ctx.ui.input(
-		`Cloudflare OAuth 登录\n请在浏览器打开：\n${authorizeUrl}\n授权后粘贴回调页显示的授权码（code）或完整回调链接`,
+		`Cloudflare OAuth 登录（${instanceId}）\n请在浏览器打开：\n${authorizeUrl}\n授权后粘贴回调页显示的授权码（code）或完整回调链接`,
 		"code 或完整回调链接",
 	);
 	if (raw === undefined) return { kind: "cancelled" };

@@ -799,18 +799,18 @@ test("execute 直接传入停用或未配置的实例 id 时不发请求", async
 	assert.equal(server.requests.length, 1);
 });
 
-test("cloudflare sdk 实例未填静态 key 时从 cloudflareOAuth 取 Bearer 令牌", async (t) => {
+test("cloudflare sdk 实例未填静态 key 时从 cloudflareOAuth 按实例取 Bearer 令牌", async (t) => {
 	const server = await startServer((_request, response) => sendJson(response, 200, { success: true, result: "ok" }));
 	t.after(() => server.close());
 
 	const loaded = resolveConfig(
 		{ instances: [{ id: "cf", preset: "cloudflare", mode: "sdk", baseUrl: server.base, keys: [] }] },
 		{},
-		{ cloudflareOAuthToken: { accountId: "acct-77" } },
+		{ cloudflareOAuthTokens: { cf: { accountId: "acct-77" } } },
 	);
 	const client = new HttpClient(loaded, {
 		env: {},
-		cloudflareOAuth: { accessToken: async () => "cf-oauth-access-token" },
+		cloudflareOAuth: { accessToken: async (instanceId) => `cf-oauth-${instanceId}` },
 	});
 
 	const response = await client.execute(["cf"], (target) => ({
@@ -822,8 +822,57 @@ test("cloudflare sdk 实例未填静态 key 时从 cloudflareOAuth 取 Bearer �
 
 	assert.equal(response.status, 200);
 	assert.equal(server.requests.length, 1);
-	assert.equal(server.requests[0]?.headers.authorization, "Bearer cf-oauth-access-token");
+	assert.equal(server.requests[0]?.headers.authorization, "Bearer cf-oauth-cf");
 	assert.equal(server.requests[0]?.url.pathname, "/v4/accounts/acct-77/browser-rendering/markdown");
+});
+
+test("多 Cloudflare OAuth 实例分别携带各自令牌与 accountId，首个限流后自动切换到下一个", async (t) => {
+	const server = await startServer((request, response) => {
+		if (request.url.pathname.includes("/acct-a/")) {
+			sendJson(response, 429, { success: false, errors: [{ code: 429, message: "rate limited" }] });
+			return;
+		}
+		sendJson(response, 200, { success: true, result: "ok-b" });
+	});
+	t.after(() => server.close());
+
+	const loaded = resolveConfig(
+		{
+			instances: [
+				{ id: "cf-a", preset: "cloudflare", mode: "sdk", baseUrl: server.base, keys: [] },
+				{ id: "cf-b", preset: "cloudflare", mode: "sdk", baseUrl: server.base, keys: [] },
+			],
+		},
+		{},
+		{
+			cloudflareOAuthTokens: {
+				"cf-a": { accountId: "acct-a" },
+				"cf-b": { accountId: "acct-b" },
+			},
+		},
+	);
+	const tokens: Record<string, string> = { "cf-a": "token-a", "cf-b": "token-b" };
+	const client = new HttpClient(loaded, {
+		env: {},
+		cloudflareOAuth: {
+			accessToken: async (instanceId) => tokens[instanceId] ?? "",
+		},
+	});
+
+	const response = await client.execute(["cf-a", "cf-b"], (target) => ({
+		instance: target,
+		path: "markdown",
+		method: "POST",
+		body: { url: "https://example.com" },
+	}));
+
+	assert.equal(response.instance, "cf-b");
+	assert.equal(response.degraded, true);
+	assert.equal(server.requests.length, 2);
+	assert.equal(server.requests[0]?.url.pathname, "/v4/accounts/acct-a/browser-rendering/markdown");
+	assert.equal(server.requests[0]?.headers.authorization, "Bearer token-a");
+	assert.equal(server.requests[1]?.url.pathname, "/v4/accounts/acct-b/browser-rendering/markdown");
+	assert.equal(server.requests[1]?.headers.authorization, "Bearer token-b");
 });
 
 test("加载后静态 key 变量失效时不调用 OAuth，变量恢复后仍使用静态凭据", async (t) => {
@@ -831,7 +880,7 @@ test("加载后静态 key 变量失效时不调用 OAuth，变量恢复后仍使
 	t.after(() => server.close());
 	const env: NodeJS.ProcessEnv = { STATIC_KEY: "initial-static" };
 	const instance = { id: "static", preset: "cloudflare", baseUrl: server.base, keys: ["${STATIC_KEY}"], accountId: "acct-static" };
-	const loaded = resolveConfig({ instances: [instance] }, env, { cloudflareOAuthToken: { accountId: "acct-oauth" } });
+	const loaded = resolveConfig({ instances: [instance] }, env, { cloudflareOAuthTokens: { static: { accountId: "acct-oauth" } } });
 	let oauthCalls = 0;
 	const client = new HttpClient(loaded, {
 		env,

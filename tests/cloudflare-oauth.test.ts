@@ -1,7 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 import { createHash } from "node:crypto";
-import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ServerResponse } from "node:http";
@@ -13,10 +16,15 @@ import {
 	buildAuthorizeUrl,
 	codeChallenge,
 	createCodeVerifier,
+	instanceIdFromTokenFile,
+	instanceTokenFileName,
+	isInstanceTokenFile,
+	migrateLegacyOAuthToken,
 	parseAuthorizationCode,
+	saveInstanceOAuthToken,
 } from "../src/cloudflare-oauth.ts";
 import { ConfigStore, type CloudflareOAuthConfig } from "../src/config.ts";
-import { sendJson, startMockServer, type MockServer, type RecordedRequest } from "./mock-server.ts";
+import { barrier, sendJson, startMockServer, type MockServer, type RecordedRequest } from "./mock-server.ts";
 
 const SCOPES = "browser-rendering.write account-settings.read offline_access";
 const EPOCH = Date.parse("2026-01-01T00:00:00Z");
@@ -43,14 +51,15 @@ interface Fixture {
 	clock: { now: number };
 	oauth: CloudflareOAuth;
 	config: CloudflareOAuthConfig;
-	tokenPath: string;
+	tokenDir: string;
+	tokenFile: (accountId?: string) => string;
 	configPath: string;
 }
 
 type Handler = (request: RecordedRequest, response: ServerResponse) => void;
 
-/** 起本地服务并把端点全部指向它，令牌与配置文件放进临时目录。 */
-async function setup(handler: Handler): Promise<Fixture> {
+/** 起本地服务并把端点全部指向它，多实例令牌目录与配置文件放进临时目录。 */
+async function setup(handler: Handler, instanceId = "cf-main"): Promise<Fixture> {
 	const server = await startMockServer((request, response) => handler(request, response));
 	const dir = mkdtempSync(join(tmpdir(), "pi-search-oauth-"));
 	const clock = { now: EPOCH };
@@ -61,18 +70,28 @@ async function setup(handler: Handler): Promise<Fixture> {
 		tokenUrl: `${server.base}/oauth2/token`,
 		scopes: SCOPES,
 	};
-	const tokenPath = join(dir, "search-oauth.json");
+	const tokenDir = join(dir, "search-oauth");
 	const configPath = join(dir, "search.json");
 	const oauth = new CloudflareOAuth({
+		instanceId,
 		config,
-		tokenPath,
+		tokenDir,
 		configPath,
 		clock: () => clock.now,
 		accountsUrl: `${server.base}/client/v4/accounts`,
 		revokeUrl: `${server.base}/oauth2/revoke`,
 		env: {},
 	});
-	return { server, dir, clock, oauth, config, tokenPath, configPath };
+	return {
+		server,
+		dir,
+		clock,
+		oauth,
+		config,
+		tokenDir,
+		tokenFile: (accountId?: string) => join(tokenDir, instanceTokenFileName(instanceId, accountId)),
+		configPath,
+	};
 }
 
 /** 令牌端点的表单字段；只解析不校验。 */
@@ -81,6 +100,7 @@ function formOf(request: RecordedRequest): URLSearchParams {
 }
 
 function writeToken(path: string, token: Record<string, unknown>): void {
+	mkdirSync(join(path, ".."), { recursive: true, mode: 0o700 });
 	writeFileSync(path, JSON.stringify(token, null, 2), { mode: 0o600 });
 }
 
@@ -93,6 +113,94 @@ async function oauthRejection(promise: Promise<unknown>): Promise<OAuthError> {
 	}
 	assert.fail("预期 OAuth 失败，但成功返回了");
 }
+
+test("远端撤销在途时重新登录，旧退出结果不删除新授权", async (t) => {
+	const entered = barrier();
+	const release = barrier();
+	const fixture = await setup(async (req, res) => {
+		if (req.path.endsWith("/revoke")) {
+			entered.open();
+			await release.wait;
+			return sendJson(res, 200, {});
+		}
+		sendJson(res, 200, req.path.endsWith("/accounts") ? ACCOUNTS_BODY : TOKEN_BODY);
+	});
+	t.after(() => fixture.server.close());
+	t.after(() => rmSync(fixture.dir, { recursive: true, force: true }));
+	writeToken(fixture.tokenFile("old"), { access_token: "old", refresh_token: "old-refresh", expires_at: 4e9 });
+	const logout = fixture.oauth.logout();
+	await entered.wait;
+	try { await fixture.oauth.completeLogin("new-code", fixture.oauth.beginLogin().state); }
+	finally { release.open(); }
+	assert.equal((await logout).token?.access_token, "old");
+	assert.equal(fixture.oauth.loadToken()?.access_token, TOKEN_BODY.access_token);
+});
+
+test("刷新期间退出或重新登录后不再采用旧请求的结果", async (t) => {
+	for (const action of ["logout", "relogin"] as const) {
+		await t.test(action, async (t) => {
+			const entered = barrier();
+			const release = barrier();
+			const fixture = await setup(async (req, res) => {
+				if (formOf(req).get("grant_type") === "refresh_token") {
+					entered.open();
+					await release.wait;
+					return sendJson(res, 200, { ...TOKEN_BODY, access_token: "refreshed" });
+				}
+				if (req.path.endsWith("/accounts")) return sendJson(res, 200, ACCOUNTS_BODY);
+				sendJson(res, 200, req.path.endsWith("/revoke") ? {} : TOKEN_BODY);
+			});
+			t.after(() => fixture.server.close());
+			t.after(() => rmSync(fixture.dir, { recursive: true, force: true }));
+			writeToken(fixture.tokenFile("old"), { access_token: "before", refresh_token: "old-refresh", expires_at: 1, account_id: "old" });
+			const refresh = fixture.oauth.accessToken();
+			await entered.wait;
+			try {
+				if (action === "logout") await fixture.oauth.logout();
+				else await fixture.oauth.completeLogin("code", fixture.oauth.beginLogin().state);
+			} finally { release.open(); }
+			assert.equal((await oauthRejection(refresh)).code, "credentials_changed");
+			assert.equal(fixture.oauth.loadToken()?.access_token, action === "logout" ? undefined : TOKEN_BODY.access_token);
+		});
+	}
+});
+
+test("两个 pi 进程同时登录同一实例时只提交一个账户", async (t) => {
+	const dir = mkdtempSync(join(tmpdir(), "pi-oauth-writers-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const both = barrier();
+	let arrived = 0;
+	const server = await startMockServer(async (req, res) => {
+		if (req.path === "/token") {
+			if (++arrived === 2) both.open();
+			await both.wait;
+			return sendJson(res, 200, { ...TOKEN_BODY, access_token: formOf(req).get("code") });
+		}
+		sendJson(res, 200, { result: [{ id: req.headers.authorization?.split(" ")[1] }] });
+	});
+	t.after(() => server.close());
+	const store = join(dir, "search-oauth");
+	const worker = fileURLToPath(new URL("./fixtures/oauth-login.ts", import.meta.url));
+	const run = (code: string) => promisify(execFile)(process.execPath, [
+		worker, server.base, store, join(dir, "search.json"), code,
+	], { timeout: 15_000 });
+	const results = await Promise.all([run("first"), run("second")]);
+	assert.deepEqual(results.map(result => result.stdout.trim()).sort(), ["saved", "superseded"]);
+	assert.equal(readdirSync(store).length, 1);
+});
+
+test("写入收紧已有目录权限，且不接管大小写不同的实例", (t) => {
+	const dir = mkdtempSync(join(tmpdir(), "pi-oauth-case-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const store = join(dir, "search-oauth");
+	mkdirSync(store);
+	chmodSync(store, 0o755);
+	const token = { access_token: "fixture", refresh_token: "", account_id: "a", scopes: [], expires_at: 1 };
+	saveInstanceOAuthToken(store, "Cf", token);
+	if (process.platform !== "win32") assert.equal(statSync(store).mode & 0o777, 0o700);
+	assert.throws(() => saveInstanceOAuthToken(store, "cf", token), /大小写/);
+	assert.deepEqual(readdirSync(store), ["Cf+a.json"]);
+});
 
 test("code_verifier 为 32 字节 base64url，S256 挑战值与之对应", () => {
 	const verifier = createCodeVerifier();
@@ -146,13 +254,13 @@ test("授权链接带上当前配置、state 与 PKCE，换发表单不带 clien
 	assert.equal(codeChallenge(verifier), challenge);
 });
 
-test("同一份混合配置只回填未绑定账号的 OAuth 实例，再次登录不覆盖既有绑定", async (t) => {
+test("同一份混合配置只回填当前登录实例，切号重新登录更新自身字面量且不覆盖既有固定绑定", async (t) => {
 	let loginAccount = "acct-42";
 	const fixture = await setup((request, response) => {
 		if (request.path === "/oauth2/token") sendJson(response, 200, TOKEN_BODY);
 		else if (request.path === "/client/v4/accounts") sendJson(response, 200, { success: true, result: [{ id: loginAccount }] });
 		else sendJson(response, 404, { error: "not_found" });
-	});
+	}, "defaults");
 	t.after(() => fixture.server.close());
 	t.after(() => rmSync(fixture.dir, { recursive: true, force: true }));
 	const instances = [
@@ -184,15 +292,16 @@ test("同一份混合配置只回填未绑定账号的 OAuth 实例，再次登�
 	assert.equal(result.token.expires_at, Math.floor(EPOCH / 1000) + 3600);
 	assert.deepEqual(result.token.scopes, SCOPES.split(" "));
 	assert.equal(result.warning, undefined);
-	const targets = ["defaults", "empty", "whitespace"];
-	assert.deepEqual(result.updatedInstances, targets);
+	assert.deepEqual(result.updatedInstances, ["defaults"]);
 
 	const accounts = fixture.server.requests.find((item) => item.path === "/client/v4/accounts");
 	assert.ok(accounts);
 	assert.equal(accounts.url.searchParams.get("per_page"), "50");
 	assert.equal(accounts.headers.authorization, "Bearer at-1");
 
-	const stored = JSON.parse(readFileSync(fixture.tokenPath, "utf8")) as Record<string, unknown>;
+	const firstFile = fixture.tokenFile("acct-42");
+	assert.equal(fixture.oauth.tokenPath(), firstFile);
+	const stored = JSON.parse(readFileSync(firstFile, "utf8")) as Record<string, unknown>;
 	assert.deepEqual(stored, {
 		access_token: "at-1",
 		refresh_token: "rt-1",
@@ -200,8 +309,10 @@ test("同一份混合配置只回填未绑定账号的 OAuth 实例，再次登�
 		scopes: ["browser-rendering.write", "account-settings.read", "offline_access"],
 		account_id: "acct-42",
 	});
-	assert.equal(statSync(fixture.tokenPath).mode & 0o777, 0o600);
-	assert.deepEqual(readdirSync(fixture.dir).sort(), ["search-oauth.json", "search.json"]);
+	assert.equal(statSync(firstFile).mode & 0o777, 0o600);
+	assert.equal(statSync(fixture.tokenDir).mode & 0o777, 0o700);
+	assert.deepEqual(readdirSync(fixture.tokenDir), ["defaults+acct-42.json"]);
+	assert.deepEqual(readdirSync(fixture.dir).sort(), ["search-oauth", "search-oauth.lock.sqlite", "search.json"]);
 
 	const written = readFileSync(fixture.configPath, "utf8");
 	assert.match(written, /保留注释/);
@@ -209,20 +320,71 @@ test("同一份混合配置只回填未绑定账号的 OAuth 实例，再次登�
 	assert.doesNotMatch(written, /(?<!\r)\n/);
 	assert.equal(statSync(fixture.configPath).mode & 0o777, 0o600);
 	const actual = new ConfigStore(fixture.configPath).load({}).file.instances;
-	assert.deepEqual(JSON.parse(JSON.stringify(actual)), instances.map((entry) => targets.includes(entry.id)
-		? { ...entry, accountId: "acct-42" } : entry));
+	assert.deepEqual(JSON.parse(JSON.stringify(actual)), instances.map((entry) => entry.id === "defaults"
+		? { ...entry, accountId: "acct-42", oauthBackfilledAccountId: "acct-42" } : entry));
 
-	utimesSync(fixture.configPath, 946684800, 946684800);
-	const before = statSync(fixture.configPath, { bigint: true });
+	// 重新登录并切换账号时，清理旧令牌文件，只更新由 OAuth 写入的字面量 accountId。
 	loginAccount = "acct-other";
 	const again = await fixture.oauth.completeLogin("second-code", fixture.oauth.beginLogin().state);
-	assert.deepEqual(again.updatedInstances, []);
+	assert.deepEqual(again.updatedInstances, ["defaults"]);
 	assert.equal(again.token.account_id, "acct-other");
 	assert.equal(again.warning, undefined);
-	assert.deepEqual(readFileSync(fixture.configPath), Buffer.from(written));
-	const after = statSync(fixture.configPath, { bigint: true });
-	assert.equal(after.mtimeNs, before.mtimeNs);
-	assert.equal(after.ino, before.ino);
+	assert.deepEqual(readdirSync(fixture.tokenDir), ["defaults+acct-other.json"]);
+	const afterRelogin = new ConfigStore(fixture.configPath).load({}).file.instances;
+	assert.deepEqual(JSON.parse(JSON.stringify(afterRelogin)), instances.map((entry) => entry.id === "defaults"
+		? { ...entry, accountId: "acct-other", oauthBackfilledAccountId: "acct-other" } : entry));
+
+	// 手动固定了 accountId 的实例登录时，不覆盖其手动绑定。
+	const pinnedOAuth = new CloudflareOAuth({
+		instanceId: "pinned",
+		config: fixture.config,
+		tokenDir: fixture.tokenDir,
+		configPath: fixture.configPath,
+		clock: () => fixture.clock.now,
+		accountsUrl: `${fixture.server.base}/client/v4/accounts`,
+		revokeUrl: `${fixture.server.base}/oauth2/revoke`,
+		env: {},
+	});
+	utimesSync(fixture.configPath, 946684800, 946684800);
+	const beforePinned = statSync(fixture.configPath, { bigint: true });
+	const beforeContent = readFileSync(fixture.configPath);
+	const pinnedLogin = await pinnedOAuth.completeLogin("pinned-code", pinnedOAuth.beginLogin().state);
+	assert.deepEqual(pinnedLogin.updatedInstances, []);
+	assert.deepEqual(readFileSync(fixture.configPath), beforeContent);
+	assert.equal(statSync(fixture.configPath, { bigint: true }).mtimeNs, beforePinned.mtimeNs);
+	assert.deepEqual(readdirSync(fixture.tokenDir).sort(), ["defaults+acct-other.json", "pinned+acct-other.json"]);
+});
+
+test("切号查询、配置回填或令牌发布失败时保留原令牌和绑定", async (t) => {
+	let account = "A";
+	let accountError = false;
+	const fixture = await setup((req, res) => {
+		if (req.path.endsWith("/accounts")) return sendJson(res, accountError ? 403 : 200, { result: [{ id: account }] });
+		sendJson(res, 200, { ...TOKEN_BODY, access_token: `token-${account}` });
+	});
+	t.after(() => fixture.server.close());
+	t.after(() => rmSync(fixture.dir, { recursive: true, force: true }));
+	writeFileSync(fixture.configPath, '{ /* keep */ "instances": [{"id":"cf-main","preset":"cloudflare"}] }');
+	const login = () => fixture.oauth.completeLogin("code", fixture.oauth.beginLogin().state);
+	await login();
+	const original = readFileSync(fixture.configPath);
+	const oldToken = readFileSync(fixture.tokenFile("A"));
+	account = "B";
+	accountError = true;
+	await assert.rejects(login(), /未更改现有凭据/);
+	assert.deepEqual(readFileSync(fixture.configPath), original);
+	accountError = false;
+	writeFileSync(fixture.configPath, "{invalid config");
+	await assert.rejects(login(), /无法解析/);
+	assert.deepEqual(readdirSync(fixture.tokenDir), ["cf-main+A.json"]);
+	assert.equal(readFileSync(fixture.configPath, "utf8"), "{invalid config");
+	writeFileSync(fixture.configPath, original);
+	mkdirSync(fixture.tokenFile("B"));
+	utimesSync(fixture.tokenFile("B"), 1, 1);
+	await assert.rejects(login(), (error: NodeJS.ErrnoException) => ["EISDIR", "EPERM", "EACCES"].includes(error.code ?? ""));
+	assert.deepEqual(readFileSync(fixture.configPath), original);
+	assert.deepEqual(readFileSync(fixture.tokenFile("A")), oldToken);
+	assert.equal(fixture.oauth.loadToken()?.access_token, "token-A");
 });
 
 test("state 超过 10 分钟失效，且一次授权码只能换一次", async (t) => {
@@ -252,7 +414,7 @@ test("临期 60 秒内用 refresh_token 刷新，响应缺字段时沿用旧值"
 		sendJson(response, 404, { error: "not_found" });
 	});
 	t.after(() => fixture.server.close());
-	writeToken(fixture.tokenPath, {
+	writeToken(fixture.tokenFile("acct-42"), {
 		access_token: "at-1",
 		refresh_token: "rt-1",
 		expires_at: Math.floor(fixture.clock.now / 1000) + 30,
@@ -272,13 +434,13 @@ test("临期 60 秒内用 refresh_token 刷新，响应缺字段时沿用旧值"
 	assert.equal(form.get("client_id"), "client-1");
 	assert.equal(form.has("client_secret"), false);
 
-	const stored = JSON.parse(readFileSync(fixture.tokenPath, "utf8")) as Record<string, unknown>;
+	const stored = JSON.parse(readFileSync(fixture.tokenFile("acct-42"), "utf8")) as Record<string, unknown>;
 	assert.equal(stored.access_token, "at-2");
 	assert.equal(stored.refresh_token, "rt-1");
 	assert.equal(stored.account_id, "acct-42");
 	assert.deepEqual(stored.scopes, ["browser-rendering.write"]);
 	assert.equal(stored.expires_at, Math.floor(EPOCH / 1000) + 3600);
-	assert.equal(statSync(fixture.tokenPath).mode & 0o777, 0o600);
+	assert.equal(statSync(fixture.tokenFile("acct-42")).mode & 0o777, 0o600);
 });
 
 test("并发取令牌只发一次刷新请求", async (t) => {
@@ -286,7 +448,7 @@ test("并发取令牌只发一次刷新请求", async (t) => {
 		sendJson(response, 200, { access_token: "at-2", token_type: "bearer", expires_in: 3600 }),
 	);
 	t.after(() => fixture.server.close());
-	writeToken(fixture.tokenPath, {
+	writeToken(fixture.tokenFile(), {
 		access_token: "at-1",
 		refresh_token: "rt-1",
 		expires_at: Math.floor(fixture.clock.now / 1000) + 30,
@@ -302,7 +464,7 @@ test("并发取令牌只发一次刷新请求", async (t) => {
 test("未临期不发请求，已过期且没有 refresh_token 时报未登录", async (t) => {
 	const fixture = await setup((request, response) => sendJson(response, 200, TOKEN_BODY));
 	t.after(() => fixture.server.close());
-	writeToken(fixture.tokenPath, {
+	writeToken(fixture.tokenFile(), {
 		access_token: "at-1",
 		refresh_token: "rt-1",
 		expires_at: Math.floor(fixture.clock.now / 1000) + 600,
@@ -312,7 +474,7 @@ test("未临期不发请求，已过期且没有 refresh_token 时报未登录",
 	assert.equal(await fixture.oauth.accessToken(), "at-1");
 	assert.equal(fixture.server.requests.length, 0);
 
-	writeToken(fixture.tokenPath, {
+	writeToken(fixture.tokenFile(), {
 		access_token: "at-1",
 		refresh_token: "",
 		expires_at: Math.floor(fixture.clock.now / 1000) - 10,
@@ -328,12 +490,13 @@ test("未临期不发请求，已过期且没有 refresh_token 时报未登录",
 test("令牌文件损坏按未登录处理且不改写原文件", async (t) => {
 	const fixture = await setup((request, response) => sendJson(response, 200, TOKEN_BODY));
 	t.after(() => fixture.server.close());
-	writeFileSync(fixture.tokenPath, "{ not json");
+	mkdirSync(fixture.tokenDir, { recursive: true, mode: 0o700 });
+	writeFileSync(fixture.tokenFile(), "{ not json");
 
 	assert.equal(fixture.oauth.loadToken(), undefined);
 	const error = await oauthRejection(fixture.oauth.accessToken());
 	assert.equal(error.code, "not_logged_in");
-	assert.equal(readFileSync(fixture.tokenPath, "utf8"), "{ not json");
+	assert.equal(readFileSync(fixture.tokenFile(), "utf8"), "{ not json");
 	assert.equal(fixture.server.requests.length, 0);
 });
 
@@ -346,7 +509,7 @@ test("logout 撤销 refresh_token 后删除本地文件", async (t) => {
 		sendJson(response, 404, { error: "not_found" });
 	});
 	t.after(() => fixture.server.close());
-	writeToken(fixture.tokenPath, {
+	writeToken(fixture.tokenFile("acct-42"), {
 		access_token: "at-1",
 		refresh_token: "rt-1",
 		expires_at: Math.floor(fixture.clock.now / 1000) + 3600,
@@ -365,7 +528,7 @@ test("logout 撤销 refresh_token 后删除本地文件", async (t) => {
 	assert.equal(form.get("client_id"), "client-1");
 	assert.equal(form.has("client_secret"), false);
 	assert.equal(fixture.oauth.loadToken(), undefined);
-	assert.deepEqual(readdirSync(fixture.dir), []);
+	assert.deepEqual(readdirSync(fixture.tokenDir), []);
 });
 
 test("撤销失败也清除本地令牌，错误里不带令牌", async (t) => {
@@ -382,7 +545,7 @@ test("撤销失败也清除本地令牌，错误里不带令牌", async (t) => {
 		sendJson(response, 404, { error: "not_found" });
 	});
 	t.after(() => fixture.server.close());
-	writeToken(fixture.tokenPath, {
+	writeToken(fixture.tokenFile(), {
 		access_token: "at-1",
 		refresh_token: "rt-1",
 		expires_at: Math.floor(fixture.clock.now / 1000) + 3600,
@@ -454,12 +617,14 @@ test("账号接口失败时保留令牌并给出 warning，配置不被改写", 
 	assert.match(result.warning ?? "", /accounts_request_failed HTTP 403）：Authentication error/);
 	assert.doesNotMatch(result.warning ?? "", /at-1|rt-1/);
 	assert.equal(fixture.oauth.loadToken()?.access_token, "at-1");
+	assert.deepEqual(readdirSync(fixture.tokenDir), ["cf-main.json"]);
 	assert.equal(readFileSync(fixture.configPath, "utf8"), before);
 });
 
 test("网络失败映射为 network_error，不泄露令牌", async () => {
 	const dir = mkdtempSync(join(tmpdir(), "pi-search-oauth-"));
 	const oauth = new CloudflareOAuth({
+		instanceId: "cf-main",
 		config: {
 			clientId: "client-1",
 			redirectUri: "https://example.com/callback",
@@ -467,7 +632,7 @@ test("网络失败映射为 network_error，不泄露令牌", async () => {
 			tokenUrl: "https://example.com/oauth2/token",
 			scopes: SCOPES,
 		},
-		tokenPath: join(dir, "search-oauth.json"),
+		tokenDir: join(dir, "search-oauth"),
 		configPath: join(dir, "search.json"),
 		env: {},
 		fetch: (() => Promise.reject(new Error("connect ECONNREFUSED 127.0.0.1:443"))) as typeof globalThis.fetch,
@@ -573,4 +738,63 @@ test("parseAuthorizationCode 兼容纯 code、回调 URL 与查询串，并校�
 			),
 		(error: unknown) => error instanceof OAuthError && error.code === "access_denied" && /denied/.test(error.message),
 	);
+});
+
+test("实例令牌文件名构造与解析遵循 <instanceId>+<accountId>.json 规则", () => {
+	assert.equal(instanceTokenFileName("cf-1", "acct-9"), "cf-1+acct-9.json");
+	assert.equal(instanceTokenFileName("cf-1", ""), "cf-1.json");
+	assert.equal(instanceTokenFileName("cf-1", "../evil/acct"), "cf-1+evilacct.json");
+	assert.equal(instanceIdFromTokenFile("cf-1+acct-9.json"), "cf-1");
+	assert.equal(instanceIdFromTokenFile("cf-1.json"), "cf-1");
+	assert.equal(instanceIdFromTokenFile("cf-1+acct-9.json.tmp"), undefined);
+	assert.equal(instanceIdFromTokenFile("cf-1+a+b.json"), undefined);
+	assert.equal(instanceIdFromTokenFile("cf-1+.json"), undefined);
+	assert.equal(isInstanceTokenFile("cf-1+acct-9.json", "cf-1"), true);
+	assert.equal(isInstanceTokenFile("cf-10+acct-9.json", "cf-1"), false);
+});
+
+test("migrateLegacyOAuthToken 按情况直接转换或保留旧版 search-oauth.json", () => {
+	const dir = mkdtempSync(join(tmpdir(), "pi-search-legacy-migrate-"));
+	const legacyTokenPath = join(dir, "search-oauth.json");
+	const tokenDir = join(dir, "search-oauth");
+
+	try {
+		// 1. 无目标实例时保留旧文件，不做迁移。
+		writeToken(legacyTokenPath, {
+			access_token: "at-legacy",
+			refresh_token: "rt-legacy",
+			expires_at: Math.floor(EPOCH / 1000) + 3600,
+			scopes: ["offline_access"],
+			account_id: "acct-legacy",
+		});
+		assert.deepEqual(migrateLegacyOAuthToken({ legacyTokenPath, tokenDir, instanceIds: [] }), []);
+		assert.equal(readdirSync(dir).includes("search-oauth.json"), true);
+
+		// 2. 有损坏旧文件时不删不改。
+		const brokenPath = join(dir, "broken.json");
+		writeFileSync(brokenPath, "{ broken");
+		assert.deepEqual(migrateLegacyOAuthToken({ legacyTokenPath: brokenPath, tokenDir, instanceIds: ["cf-1"] }), []);
+		assert.equal(readFileSync(brokenPath, "utf8"), "{ broken");
+
+		const options = { legacyTokenPath, tokenDir, instanceIds: ["cf-1", "cf-2"] };
+		assert.deepEqual(migrateLegacyOAuthToken(options), []);
+		mkdirSync(tokenDir, { recursive: true, mode: 0o700 });
+		const old = readFileSync(legacyTokenPath);
+		writeFileSync(join(tokenDir, "cf-1.json"), "{ corrupted");
+		assert.throws(() => migrateLegacyOAuthToken({ ...options, instanceIds: ["cf-1"] }), /未覆盖/);
+		assert.deepEqual(readFileSync(legacyTokenPath), old);
+		writeToken(join(tokenDir, "cf-1.json"), { access_token: "newer", expires_at: 99 });
+		assert.throws(() => migrateLegacyOAuthToken({ ...options, targetId: "cf-1" }), /未覆盖/);
+		assert.deepEqual(readFileSync(legacyTokenPath), old);
+		assert.deepEqual(migrateLegacyOAuthToken({ ...options, targetId: "cf-2" }), ["cf-2"]);
+		assert.equal(readdirSync(dir).includes("search-oauth.json"), false);
+		assert.deepEqual(readdirSync(tokenDir).sort(), ["cf-1.json", "cf-2+acct-legacy.json"]);
+		assert.equal(statSync(join(tokenDir, "cf-2+acct-legacy.json")).mode & 0o777, 0o600);
+
+		writeFileSync(legacyTokenPath, old);
+		assert.deepEqual(migrateLegacyOAuthToken({ ...options, instanceIds: ["cf-2"] }), ["cf-2"]);
+		assert.equal(readdirSync(dir).includes("search-oauth.json"), false);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
 });
