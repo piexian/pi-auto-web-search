@@ -825,3 +825,27 @@ test("cloudflare sdk 实例未填静态 key 时从 cloudflareOAuth 取 Bearer �
 	assert.equal(server.requests[0]?.headers.authorization, "Bearer cf-oauth-access-token");
 	assert.equal(server.requests[0]?.url.pathname, "/v4/accounts/acct-77/browser-rendering/markdown");
 });
+
+test("加载后静态 key 变量失效时不调用 OAuth，变量恢复后仍使用静态凭据", async (t) => {
+	const server = await startServer((_request, response) => sendJson(response, 200, { success: true, result: "ok" }));
+	t.after(() => server.close());
+	const env: NodeJS.ProcessEnv = { STATIC_KEY: "initial-static" };
+	const instance = { id: "static", preset: "cloudflare", baseUrl: server.base, keys: ["${STATIC_KEY}"], accountId: "acct-static" };
+	const loaded = resolveConfig({ instances: [instance] }, env, { cloudflareOAuthToken: { accountId: "acct-oauth" } });
+	let oauthCalls = 0;
+	const client = new HttpClient(loaded, {
+		env,
+		cloudflareOAuth: { async accessToken() { oauthCalls++; return "local-oauth"; } },
+	});
+	const request = () => client.execute(["static"], (target) => spec(target, { path: "markdown" }));
+	await request();
+	delete env.STATIC_KEY;
+	const error = await rejection(request());
+	assert.match(error.message, /凭证未解析/);
+	assert.equal(error.attempts[0]?.stage, "prepare");
+	assert.equal(server.requests.length, 1);
+	env.STATIC_KEY = "restored-static";
+	await request();
+	assert.deepEqual(server.requests.map((req) => req.headers.authorization), ["Bearer initial-static", "Bearer restored-static"]);
+	assert.equal(oauthCalls, 0);
+});

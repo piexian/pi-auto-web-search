@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdtempSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ServerResponse } from "node:http";
@@ -15,7 +15,7 @@ import {
 	createCodeVerifier,
 	parseAuthorizationCode,
 } from "../src/cloudflare-oauth.ts";
-import type { CloudflareOAuthConfig } from "../src/config.ts";
+import { ConfigStore, type CloudflareOAuthConfig } from "../src/config.ts";
 import { sendJson, startMockServer, type MockServer, type RecordedRequest } from "./mock-server.ts";
 
 const SCOPES = "browser-rendering.write account-settings.read offline_access";
@@ -146,24 +146,34 @@ test("授权链接带上当前配置、state 与 PKCE，换发表单不带 clien
 	assert.equal(codeChallenge(verifier), challenge);
 });
 
-test("换发成功：账号回填 accountId、令牌文件 0600、无临时文件残留", async (t) => {
+test("同一份混合配置只回填未绑定账号的 OAuth 实例，再次登录不覆盖既有绑定", async (t) => {
+	let loginAccount = "acct-42";
 	const fixture = await setup((request, response) => {
 		if (request.path === "/oauth2/token") sendJson(response, 200, TOKEN_BODY);
-		else if (request.path === "/client/v4/accounts") sendJson(response, 200, ACCOUNTS_BODY);
+		else if (request.path === "/client/v4/accounts") sendJson(response, 200, { success: true, result: [{ id: loginAccount }] });
 		else sendJson(response, 404, { error: "not_found" });
 	});
 	t.after(() => fixture.server.close());
-	writeFileSync(
-		fixture.configPath,
-		`{
-  // 保留注释
-  "instances": [
-    { "id": "cloudflare", "preset": "cloudflare", "mode": "sdk", "keys": ["test-key"] },
-    { "id": "cloudflare-pinned", "preset": "cloudflare", "mode": "sdk", "keys": ["test-key"], "accountId": "acct-pinned" }
-  ]
-}
-`,
-	);
+	t.after(() => rmSync(fixture.dir, { recursive: true, force: true }));
+	const instances = [
+		{ id: "defaults" },
+		{ id: "empty", keys: [], accountId: "" },
+		{ id: "whitespace", mode: "sdk", auth: { type: "bearer" }, accountId: " \t" },
+		{ id: "static", keys: ["local-token"] },
+		{ id: "declared", keys: ["${MISSING_TOKEN}"] },
+		{ id: "pool", mode: "pool", baseUrl: fixture.server.base, keys: [] },
+		{ id: "proxy", mode: "proxy", baseUrl: fixture.server.base, keys: [] },
+		{ id: "none", auth: { type: "none" } },
+		{ id: "header", auth: { type: "header", name: "X-Test" } },
+		{ id: "query", auth: { type: "query", name: "token" } },
+		{ id: "body", auth: { type: "body", name: "token" } },
+		{ id: "disabled", enabled: false },
+		{ id: "pinned", accountId: "acct-pinned" },
+		{ id: "bound", accountId: "${MISSING_ACCOUNT}" },
+		{ id: "other", preset: "tavily" },
+	].map((entry) => ({ preset: "cloudflare", ...entry }));
+	const source = `\uFEFF{\r\n  // 保留注释\r\n  "instances": ${JSON.stringify(instances)}\r\n}\r\n`;
+	writeFileSync(fixture.configPath, source, { mode: 0o600 });
 
 	const login = fixture.oauth.beginLogin();
 	const result = await fixture.oauth.completeLogin("code-abc", login.state);
@@ -174,7 +184,8 @@ test("换发成功：账号回填 accountId、令牌文件 0600、无临时文�
 	assert.equal(result.token.expires_at, Math.floor(EPOCH / 1000) + 3600);
 	assert.deepEqual(result.token.scopes, SCOPES.split(" "));
 	assert.equal(result.warning, undefined);
-	assert.deepEqual(result.updatedInstances, ["cloudflare"]);
+	const targets = ["defaults", "empty", "whitespace"];
+	assert.deepEqual(result.updatedInstances, targets);
 
 	const accounts = fixture.server.requests.find((item) => item.path === "/client/v4/accounts");
 	assert.ok(accounts);
@@ -194,9 +205,24 @@ test("换发成功：账号回填 accountId、令牌文件 0600、无临时文�
 
 	const written = readFileSync(fixture.configPath, "utf8");
 	assert.match(written, /保留注释/);
-	assert.match(written, /acct-42/);
-	assert.match(written, /acct-pinned/);
-	assert.match(written, /"id": "cloudflare-pinned"[\s\S]*"accountId": "acct-pinned"/);
+	assert.ok(written.startsWith("\uFEFF"));
+	assert.doesNotMatch(written, /(?<!\r)\n/);
+	assert.equal(statSync(fixture.configPath).mode & 0o777, 0o600);
+	const actual = new ConfigStore(fixture.configPath).load({}).file.instances;
+	assert.deepEqual(JSON.parse(JSON.stringify(actual)), instances.map((entry) => targets.includes(entry.id)
+		? { ...entry, accountId: "acct-42" } : entry));
+
+	utimesSync(fixture.configPath, 946684800, 946684800);
+	const before = statSync(fixture.configPath, { bigint: true });
+	loginAccount = "acct-other";
+	const again = await fixture.oauth.completeLogin("second-code", fixture.oauth.beginLogin().state);
+	assert.deepEqual(again.updatedInstances, []);
+	assert.equal(again.token.account_id, "acct-other");
+	assert.equal(again.warning, undefined);
+	assert.deepEqual(readFileSync(fixture.configPath), Buffer.from(written));
+	const after = statSync(fixture.configPath, { bigint: true });
+	assert.equal(after.mtimeNs, before.mtimeNs);
+	assert.equal(after.ino, before.ino);
 });
 
 test("state 超过 10 分钟失效，且一次授权码只能换一次", async (t) => {
@@ -467,30 +493,39 @@ test("令牌端点响应缺 access_token 或 expires_in 时报协议错误", asy
 	assert.equal(fixture.oauth.loadToken(), undefined);
 });
 
-test("accountId 回填跳过不存在的配置、保留已有账号、只写 cloudflare 实例", () => {
+test("没有 OAuth 回填目标时不创建配置，也不重排已有 JSONC", (t) => {
 	const dir = mkdtempSync(join(tmpdir(), "pi-search-oauth-config-"));
-	const missing = join(dir, "missing.json");
-	assert.deepEqual(backfillAccountId(missing, "acct-42", {}), []);
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const path = join(dir, "search.json");
+	assert.deepEqual(backfillAccountId(path, "acct-42", {}), []);
+	assert.deepEqual(readdirSync(dir), []);
 
-	const configPath = join(dir, "search.json");
-	writeFileSync(
-		configPath,
-		`{
-  "instances": [
-    { "id": "cloudflare", "preset": "cloudflare", "mode": "sdk", "keys": ["test-key"] },
-    { "id": "cloudflare-env", "preset": "cloudflare", "mode": "sdk", "keys": ["test-key"], "accountId": "\${CF_ACCOUNT_ID}" },
-    { "id": "tavily", "preset": "tavily", "mode": "sdk", "keys": ["test-key"] }
-  ]
-}
-`,
-	);
+	const original = '\uFEFF{ /* no targets */ "instances": [{"id":"static","preset":"cloudflare","keys":["$CF_KEY"]}] }\r\n';
+	writeFileSync(path, original);
+	utimesSync(path, 946684800, 946684800);
+	const before = statSync(path, { bigint: true });
+	assert.deepEqual(backfillAccountId(path, "acct-42", {}), []);
+	assert.deepEqual(readFileSync(path), Buffer.from(original));
+	assert.equal(statSync(path, { bigint: true }).mtimeNs, before.mtimeNs);
+});
 
-	assert.deepEqual(backfillAccountId(configPath, "acct-42", {}), ["cloudflare", "cloudflare-env"]);
-	const written = readFileSync(configPath, "utf8");
-	assert.match(written, /"accountId": "acct-42"/);
-	assert.deepEqual(backfillAccountId(configPath, "acct-42", {}), []);
-	assert.deepEqual(backfillAccountId(configPath, "acct-99", {}), []);
-	assert.match(readFileSync(configPath, "utf8"), /acct-42/);
+test("OAuth 回填拒绝覆盖读取后被修改的配置", (t) => {
+	const dir = mkdtempSync(join(tmpdir(), "pi-search-oauth-config-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const path = join(dir, "search.json");
+	writeFileSync(path, JSON.stringify({ instances: [
+		{ id: "target", preset: "cloudflare" }, { id: "static", preset: "cloudflare", keys: ["$KEY"] },
+	] }));
+	const concurrent = '{"instances":[]}\n';
+	const env = {
+		get KEY() {
+			writeFileSync(path, concurrent);
+			return "test-static";
+		},
+	};
+	assert.throws(() => backfillAccountId(path, "acct-login", env), /配置文件已被其他进程修改/);
+	assert.equal(readFileSync(path, "utf8"), concurrent);
+	assert.deepEqual(readdirSync(dir), ["search.json"]);
 });
 
 test("buildAuthorizeUrl 使用传入配置，不夹带 client_secret", () => {

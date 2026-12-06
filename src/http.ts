@@ -439,14 +439,7 @@ export class HttpClient {
 		onDispatch?: () => void,
 	): Promise<ProviderResponse> {
 		const instance = spec.instance;
-		const keys = this.resolveKeys(instance);
-		if (
-			instance.preset.id === "cloudflare"
-			&& instance.mode === "sdk"
-			&& instance.auth.type === "bearer"
-			&& keys.length === 0
-			&& this.cloudflareOAuth
-		) {
+		if (instance.usesCloudflareOAuth && this.cloudflareOAuth) {
 			let token: string;
 			try {
 				token = await this.cloudflareOAuth.accessToken();
@@ -461,6 +454,7 @@ export class HttpClient {
 			check?.(response);
 			return response;
 		}
+		const keys = this.resolveKeys(instance);
 		const pool = this.poolFor(instance, keys);
 		const attempted = new Set<string>();
 		const quotaBlocked = new Set<string>();

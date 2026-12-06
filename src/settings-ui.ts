@@ -215,7 +215,7 @@ function rowLabel(source: PanelSource, instance: ResolvedInstance, service?: Pan
 	const masked = instance.keys.map(maskedKey);
 	if (masked.length > 0) {
 		parts.push(`凭证 ${masked.join(", ")}`);
-	} else if (isCloudflareOAuthInstance(instance) && source.cloudflareOAuth?.().loadToken()) {
+	} else if (instance.usesCloudflareOAuth && source.cloudflareOAuth?.().loadToken()) {
 		parts.push("OAuth 已登录");
 	}
 
@@ -251,7 +251,7 @@ async function manageInstance(ctx: ExtensionCommandContext, deps: Deps, id: stri
 	const loaded = loadPanel(deps.source);
 	const instance = loaded.ok ? loaded.config.instances.find((item) => item.id === id) : undefined;
 	const actions: string[] = [];
-	if (instance && instance.preset.id === "cloudflare" && instance.mode === "sdk" && deps.source.cloudflareOAuth) {
+	if (instance?.usesCloudflareOAuth && deps.source.cloudflareOAuth) {
 		const loggedIn = deps.source.cloudflareOAuth(loaded.ok ? loaded.config : undefined).loadToken() !== undefined;
 		actions.push(loggedIn ? PANEL_CHOICES.cfOAuthRelogin : PANEL_CHOICES.cfOAuthLogin);
 		if (loggedIn) actions.push(PANEL_CHOICES.cfOAuthLogout);
@@ -325,7 +325,7 @@ async function createInstance(ctx: ExtensionCommandContext, deps: Deps): Promise
 	let accountId: string | undefined;
 	if (preset.requiresAccountId && !useCloudflareOAuth) {
 		accountId = (await ctx.ui.input(
-			"Cloudflare Account ID（支持 ${CF_ACCOUNT_ID}；留空可在 OAuth 登录后自动回填）",
+			"Cloudflare Account ID（支持 ${CF_ACCOUNT_ID}）",
 			"${CF_ACCOUNT_ID}",
 		))?.trim();
 	}
@@ -361,7 +361,7 @@ async function editInstance(ctx: ExtensionCommandContext, deps: Deps, id: string
 	const instance = loaded.config.instances.find((item) => item.id === id);
 	if (instance === undefined) return;
 
-	const masked = instance.keys.map(maskedKey).join(", ") || (isCloudflareOAuthInstance(instance) ? "OAuth" : "无");
+	const masked = instance.keys.map(maskedKey).join(", ") || (instance.usesCloudflareOAuth ? "OAuth" : "无");
 	const fields = [
 		PANEL_CHOICES.keys,
 		PANEL_CHOICES.keyQuota,
@@ -416,7 +416,7 @@ async function editInstance(ctx: ExtensionCommandContext, deps: Deps, id: string
 	}
 
 	if (field === PANEL_CHOICES.accountId) {
-		const text = await ctx.ui.input("新 accountId（留空表示待回填）", instance.accountId ?? "${CF_ACCOUNT_ID}");
+		const text = await ctx.ui.input("新 accountId（支持变量引用；留空表示未绑定账号）", instance.accountIdSetting ?? "");
 		if (text === undefined) return;
 		commit(ctx, deps, `已更新 ${id} 的 accountId`, (file) => {
 			const raw = rawInstance(file, id);
@@ -620,13 +620,6 @@ function baseUrlPrompt(
 	}
 	const tail = mode === "sdk" ? `留空恢复官方默认 ${preset.baseUrl}` : `${mode} 模式必填`;
 	return `新 baseUrl（当前：${currentBaseUrl ?? preset.baseUrl}；${tail}）\n${guide}`;
-}
-
-function isCloudflareOAuthInstance(instance: ResolvedInstance): boolean {
-	return instance.preset.id === "cloudflare"
-		&& instance.mode === "sdk"
-		&& instance.auth.type === "bearer"
-		&& instance.keys.length === 0;
 }
 
 /** 新建时采集凭证：pool 模式只填单个网关密钥，sdk/proxy 支持逗号批量或逐组连续添加。 */
@@ -1008,7 +1001,7 @@ function editCredentialPrompt(presetId: PresetId, masked: string, mode: Instance
 		);
 	}
 	if (presetId === "cloudflare") {
-		return `Cloudflare 新 API Token（当前 ${masked}；示例：\${CF_API_TOKEN}；留空清空并改用 OAuth）`;
+		return `Cloudflare 新 API Token（当前 ${masked}；示例：\${CF_API_TOKEN}；留空清空）`;
 	}
 	if (presetId === "anysearch") {
 		return `AnySearch 新凭证（当前 ${masked}；留空即匿名调用）`;

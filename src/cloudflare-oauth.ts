@@ -12,7 +12,6 @@ import {
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { ConfigStore, type CloudflareOAuthConfig } from "./config.ts";
-import { resolveSecret } from "./secrets.ts";
 
 /** 默认令牌文件路径。 */
 export const DEFAULT_TOKEN_PATH = join(homedir(), ".pi", "agent", "search-oauth.json");
@@ -160,27 +159,14 @@ export function buildAuthorizeUrl(config: CloudflareOAuthConfig, state: string, 
 	return url.toString();
 }
 
-/** 把 account_id 写进缺少 accountId 的 cloudflare 实例，返回被更新的实例 id；配置文件不存在时跳过。 */
+/** 仅在登录后给使用该身份且未绑定账号的实例写入 accountId。 */
 export function backfillAccountId(
 	configPath: string,
 	accountId: string,
 	env: NodeJS.ProcessEnv = process.env,
 ): string[] {
-	if (!accountId || !configPath || !existsSync(configPath)) return [];
-	const updated: string[] = [];
-	new ConfigStore(configPath).update((file) => {
-		if (!Array.isArray(file.instances)) return;
-		for (const entry of file.instances) {
-			if (!isRecord(entry) || entry.preset !== "cloudflare") continue;
-			if (typeof entry.id !== "string") continue;
-			// 用户已经写了具体账号就不覆盖；未解析的变量按待回填处理。
-			const current = typeof entry.accountId === "string" ? resolveSecret(entry.accountId, env) : undefined;
-			if (current) continue;
-			entry.accountId = accountId;
-			updated.push(entry.id);
-		}
-	}, env);
-	return updated;
+	if (!accountId.trim() || !configPath) return [];
+	return new ConfigStore(configPath).backfillCloudflareAccountId(accountId, env);
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

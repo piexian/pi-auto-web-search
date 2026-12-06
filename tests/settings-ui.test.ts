@@ -468,6 +468,40 @@ test("请求失败后列表显示冷却与上次错误", async (t) => {
 	assert.doesNotMatch(label, /0001/);
 });
 
+test("只有启用的 OAuth 身份实例显示登录或登出操作", async (t) => {
+	const instances = [
+		{ id: "defaults" }, { id: "bound", accountId: "$ACCOUNT" },
+		{ id: "static", keys: ["local-static"] }, { id: "declared", keys: ["${MISSING_TOKEN}"] },
+		{ id: "disabled", enabled: false }, { id: "anonymous", auth: { type: "none" } },
+		{ id: "pool", mode: "pool", baseUrl: "https://example.com" },
+		{ id: "proxy", mode: "proxy", baseUrl: "https://example.com" }, { id: "other", preset: "tavily" },
+	].map((entry) => ({ preset: "cloudflare", ...entry }));
+	const h = harness(instances);
+	t.after(() => rmSync(h.dir, { recursive: true, force: true }));
+	for (const loggedIn of [false, true]) {
+		if (loggedIn) writeFileSync(h.runtime.tokenPath, JSON.stringify({ access_token: "local-oauth", expires_at: Date.now() / 1000 + 3600 }));
+		for (const { id } of instances) {
+			const label = labelOf(h, id);
+			const eligible = id === "defaults" || id === "bound";
+			const ui = fakeContext([{ kind: "select", value: label }, { kind: "select", value: PANEL_CHOICES.back }, { kind: "select", value: undefined }]);
+			await openSearchPanel(ui.ctx, { source: h.runtime });
+			const actions = ui.menus[1]!;
+			assert.equal(label.includes("OAuth 已登录"), loggedIn && eligible, id);
+			assert.equal(actions.includes(PANEL_CHOICES.cfOAuthLogin), !loggedIn && eligible, id);
+			assert.equal(actions.includes(PANEL_CHOICES.cfOAuthRelogin), loggedIn && eligible, id);
+			assert.equal(actions.includes(PANEL_CHOICES.cfOAuthLogout), loggedIn && eligible, id);
+		}
+	}
+	h.runtime.env.ACCOUNT = "acct-restored";
+	h.runtime.reload();
+	const edit = fakeContext([
+		{ kind: "select", value: labelOf(h, "bound") }, { kind: "select", value: PANEL_CHOICES.edit },
+		{ kind: "select", value: PANEL_CHOICES.accountId }, { kind: "input", value: undefined }, { kind: "select", value: undefined },
+	]);
+	await openSearchPanel(edit.ctx, { source: h.runtime });
+	assert.ok(edit.prompts.some((prompt) => prompt.endsWith("|$ACCOUNT")));
+});
+
 test("面板新建 cloudflare 实例走 OAuth 登录页、自动回填 accountId 并支持管理页登出", async (t) => {
 	const oauthServer = await startMockServer((request, response) => {
 		if (request.url.pathname.startsWith("/oauth2/token")) {
@@ -567,6 +601,9 @@ test("面板新建 cloudflare 实例走 OAuth 登录页、自动回填 accountId
 	assert.equal(runtime.snapshot().config.instances.find((item) => item.id === "cf-main")?.status, "unconfigured");
 
 	// 3. /search login cloudflare 命令也能直接走登录流程（使用 TUI CloudflareLoginDialog 路径）。
+	runtime.store.update((file) => { file.instances = [{ id: "static-only", preset: "cloudflare", keys: ["local-static"] }]; });
+	runtime.reload();
+	const staticConfig = readFileSync(configPath);
 	let customOpened = false;
 	let renderedLines: string[] = [];
 	const cmdNotices: { message: string; type?: string }[] = [];
@@ -604,6 +641,10 @@ test("面板新建 cloudflare 实例走 OAuth 登录页、自动回填 accountId
 	assert.match(renderedLines.join("\n"), /oauth2\/auth/);
 	assert.match(cmdNotices.at(-1)?.message ?? "", /Cloudflare OAuth 登录成功/);
 	assert.equal(runtime.oauthToken()?.account_id, "acct-cf-01");
+	await cmd.handler("logout cloudflare", cmdCtx);
+	assert.match(cmdNotices.at(-1)?.message ?? "", /已退出 Cloudflare OAuth/);
+	assert.equal(runtime.oauthToken(), undefined);
+	assert.deepEqual(readFileSync(configPath), staticConfig);
 });
 
 test("留空实例名自动生成随机后缀，xai proxy 支持多密钥、模型配置与 baseUrl 层级说明", async (t) => {

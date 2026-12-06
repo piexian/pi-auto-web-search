@@ -58,6 +58,9 @@ export interface ResolvedInstance {
 	baseUrl: string;
 	keys: string[];
 	auth: AuthSetting;
+	usesCloudflareOAuth: boolean;
+	/** 用户配置的账号绑定，保留未解析的变量引用。 */
+	accountIdSetting?: string;
 	accountId?: string;
 	/** 模型名，仅 xai 这类按模型调用的供应商使用。 */
 	model?: string;
@@ -285,17 +288,19 @@ function resolveInstance(
 	const warnings: string[] = [];
 	const keys = keyList(raw.keys, label, warnings, mode);
 	const resolvedKeys = keys.filter((key) => resolveSecret(key, env) !== undefined);
-	const cloudflareOAuthEligible =
-		preset.id === "cloudflare" && mode === "sdk" && auth.type === "bearer" && keys.length === 0;
+	const enabled = booleanValue(raw.enabled, `${label}.enabled`, true);
+	const usesCloudflareOAuth = enabled && preset.id === "cloudflare" && mode === "sdk"
+		&& auth.type === "bearer" && keys.length === 0;
+	const oauthToken = usesCloudflareOAuth ? options?.cloudflareOAuthToken : undefined;
 	let status: InstanceStatus = "ready";
 	if (auth.type === "none" && keys.length === 0) {
 		status = "ready";
-	} else if (cloudflareOAuthEligible && options?.cloudflareOAuthToken) {
+	} else if (oauthToken) {
 		status = "ready";
 	} else if (resolvedKeys.length === 0) {
 		status = "unconfigured";
 		const missing = missingVariables(keys, env);
-		if (cloudflareOAuthEligible) {
+		if (usesCloudflareOAuth) {
 			warnings.push("未配置 API Token，也未登录 Cloudflare OAuth（在 /search 登录）");
 		} else {
 			warnings.push(missing.length ? `凭证变量未设置：${missing.join(", ")}` : "没有可用凭证");
@@ -303,14 +308,13 @@ function resolveInstance(
 	}
 
 	const paths = resolvePaths(raw.paths, preset, label);
-	const accountSetting = raw.accountId === undefined ? undefined : stringValue(raw.accountId, `${label}.accountId`).trim();
-	const accountId = resolveSecret(accountSetting, env)?.trim()
-		|| (cloudflareOAuthEligible ? options?.cloudflareOAuthToken?.accountId?.trim() : undefined);
+	const accountIdSetting = raw.accountId === undefined ? undefined : stringValue(raw.accountId, `${label}.accountId`).trim();
+	const accountId = (accountIdSetting ? resolveSecret(accountIdSetting, env) : oauthToken?.accountId)?.trim() || undefined;
 	const missingAccountFor = preset.requiresAccountId && !accountId
 		? CLOUDFLARE_OPERATIONS.filter((op) => paths[CLOUDFLARE_TOOL_PATHS[op]]?.includes("{accountId}"))
 		: [];
 	if (missingAccountFor.length > 0) {
-		const missing = accountSetting ? missingVariables([accountSetting], env) : [];
+		const missing = accountIdSetting ? missingVariables([accountIdSetting], env) : [];
 		if (missing.length) warnings.push(`accountId 变量未设置：${missing.join(", ")}`);
 		const allBlocked = missingAccountFor.length === CLOUDFLARE_OPERATIONS.length;
 		warnings.push(allBlocked ? "缺少 accountId" : `缺少 accountId，以下操作不可用：${missingAccountFor.join("、")}`);
@@ -324,6 +328,8 @@ function resolveInstance(
 		baseUrl,
 		keys,
 		auth,
+		usesCloudflareOAuth,
+		accountIdSetting,
 		accountId,
 		model: raw.model === undefined ? undefined : requiredString(raw.model, `${label}.model`),
 		xSearch: booleanValue(raw.xSearch, `${label}.xSearch`, false),
@@ -331,7 +337,7 @@ function resolveInstance(
 		missingAccountFor,
 		concurrency: integerInRange(raw.concurrency, `${label}.concurrency`, 1, 64, 4),
 		cooldownSeconds: integerInRange(raw.cooldownSeconds, `${label}.cooldownSeconds`, 0, 86_400, 600),
-		enabled: booleanValue(raw.enabled, `${label}.enabled`, true),
+		enabled,
 		failover: booleanValue(raw.failover, `${label}.failover`, true),
 		priority: raw.priority === undefined
 			? undefined
@@ -527,6 +533,23 @@ export class ConfigStore {
 		const loaded = resolveConfig(file, env, options);
 		this.write(file, raw, exists);
 		return loaded;
+	}
+
+	/** 从同一份配置快照选择 OAuth 回填目标，没有目标时保留原文件。 */
+	backfillCloudflareAccountId(accountId: string, env: NodeJS.ProcessEnv): string[] {
+		const { raw, text, exists } = this.read();
+		if (!exists) return [];
+		const file = parseConfigText(text, this.path);
+		const { instances } = resolveConfig(file, env);
+		const updated: string[] = [];
+		if (!Array.isArray(file.instances)) return updated;
+		for (const [index, instance] of instances.entries()) {
+			if (!instance.usesCloudflareOAuth || instance.accountIdSetting) continue;
+			file.instances[index].accountId = accountId;
+			updated.push(instance.id);
+		}
+		if (updated.length > 0) this.write(file, raw, exists);
+		return updated;
 	}
 
 	save(file: ConfigFile, env: NodeJS.ProcessEnv = process.env, options?: ResolveConfigOptions): void {

@@ -8,6 +8,7 @@
 - `web-fetch` 保留 Tavily 原生纯文本，只转换 Markdown。`json` 和 `links` 序列化后超过 12,000 字符会报本地输出错误，不返回残缺内容或切换供应商。
 - `failover.maxAttempts` 默认 3，不再用当前链长校验；超时默认在 `stopOn` 中。Cloudflare 按实际端点检查账号，缺账号的操作不发请求。`limits.maxPages` 保留为配置字段，三个工具都不使用。
 - 多个进程共用同一 `search-usage.json` 时，发送前在 SQLite 旁文件锁内持久预占。校准和清零只修改已确认次数；崩溃遗留的预占保留至周期结束，旧计数保留；本地结算失败不重发请求。
+- Cloudflare OAuth 登录只回填使用该身份且未绑定账号的启用实例；保留账号变量引用，静态凭据失效时不改用 OAuth。
 
 ## 0.1.1
 

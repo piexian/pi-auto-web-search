@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
@@ -103,19 +103,31 @@ test("OAuth 账号仅供匹配的实例使用，显式账号优先，读取与�
 	const runtime = runtimeFor(t, [
 		{ ...base, id: "oauth", keys: [] },
 		{ ...base, id: "explicit", keys: [], accountId: "acct-explicit" },
+		{ ...base, id: "bound", accountId: "${BOUND_ACCOUNT}", paths: { content: "/gateway/html" } },
 		{ ...base, id: "static", keys: ["local-key"] },
 		{ ...base, id: "proxy", mode: "proxy", keys: ["local-key"] },
-	], ["oauth", "explicit", "static", "proxy"]);
+	], ["oauth", "explicit", "bound", "static", "proxy"]);
 	writeFileSync(runtime.tokenPath, JSON.stringify({ access_token: "local-oauth", expires_at: Math.floor(Date.now() / 1000) + 3600, account_id: "acct-token" }));
 	const original = readFileSync(runtime.configPath, "utf8");
+	const mtime = statSync(runtime.configPath, { bigint: true }).mtimeNs;
 	const { config } = runtime.snapshot();
-	assert.deepEqual(config.fetchChain, ["oauth", "explicit"]);
-	for (const id of ["static", "proxy"]) assert.match(await connectionTest(runtime, id), /缺少 accountId/);
+	assert.deepEqual(config.fetchChain, ["oauth", "explicit", "bound"]);
+	for (const id of ["static", "proxy", "bound"]) assert.match(await connectionTest(runtime, id), /缺少 accountId/);
 	assert.equal(server.requests.length, 0);
 	for (const id of ["oauth", "explicit"]) assert.match(await connectionTest(runtime, id), /连接正常/);
 	assert.deepEqual(server.requests.map(({ path }) => path), [
 		"/v4/accounts/acct-token/browser-rendering/markdown", "/v4/accounts/acct-explicit/browser-rendering/markdown",
 	]);
 	assert.ok(server.requests.every((request) => request.headers.authorization === "Bearer local-oauth"));
+	assert.equal(config.instances.find((instance) => instance.id === "bound")?.accountId, undefined);
+	const html = await runtime.snapshot().service.extract({ instance: "bound", url, format: "html" });
+	assert.equal(html.content, "page");
+	assert.equal(server.requests.at(-1)?.path, "/gateway/html");
+	runtime.env.BOUND_ACCOUNT = "acct-restored";
+	runtime.reload();
+	assert.match(await connectionTest(runtime, "bound"), /连接正常/);
+	assert.equal(server.requests.at(-1)?.path, "/v4/accounts/acct-restored/browser-rendering/markdown");
+	assert.equal(server.requests.at(-1)?.headers.authorization, "Bearer local-oauth");
 	assert.equal(readFileSync(runtime.configPath, "utf8"), original);
+	assert.equal(statSync(runtime.configPath, { bigint: true }).mtimeNs, mtime);
 });
