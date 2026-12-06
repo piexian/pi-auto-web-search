@@ -108,6 +108,8 @@ export interface BackfillCloudflareOptions {
 export interface ResolveConfigOptions {
 	/** 按实例 ID 索引的 Cloudflare OAuth 令牌摘要。 */
 	cloudflareOAuthTokens?: Readonly<Record<string, CloudflareOAuthTokenSummary>>;
+	/** 读取凭据失败的实例，undefined 表示整个目录或旧授权迁移失败。 */
+	cloudflareOAuthReadFailures?: ReadonlySet<string | undefined>;
 }
 
 export interface LoadedConfig {
@@ -304,7 +306,8 @@ function resolveInstance(
 	const enabled = booleanValue(raw.enabled, `${label}.enabled`, true);
 	const usesCloudflareOAuth = enabled && preset.id === "cloudflare" && mode === "sdk"
 		&& auth.type === "bearer" && keys.length === 0;
-	const oauthToken = usesCloudflareOAuth ? options?.cloudflareOAuthTokens?.[id] : undefined;
+	const tokens = options?.cloudflareOAuthTokens;
+	const oauthToken = usesCloudflareOAuth && tokens && Object.hasOwn(tokens, id) ? tokens[id] : undefined;
 	let status: InstanceStatus = "ready";
 	if (auth.type === "none" && keys.length === 0) {
 		status = "ready";
@@ -314,7 +317,10 @@ function resolveInstance(
 		status = "unconfigured";
 		const missing = missingVariables(keys, env);
 		if (usesCloudflareOAuth) {
-			warnings.push("未配置 API Token，也未登录 Cloudflare OAuth（在 /search 登录）");
+			const failures = options?.cloudflareOAuthReadFailures;
+			warnings.push(failures?.has(id) || failures?.has(undefined)
+				? "Cloudflare OAuth 凭据暂不可用，详见 /search status"
+				: "未配置 API Token，也未登录 Cloudflare OAuth（在 /search 登录）");
 		} else {
 			warnings.push(missing.length ? `凭证变量未设置：${missing.join(", ")}` : "没有可用凭证");
 		}

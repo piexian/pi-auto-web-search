@@ -114,6 +114,28 @@ async function oauthRejection(promise: Promise<unknown>): Promise<OAuthError> {
 	assert.fail("预期 OAuth 失败，但成功返回了");
 }
 
+test("远端撤销在途时重新登录，旧退出结果不删除新授权", async (t) => {
+	const entered = barrier();
+	const release = barrier();
+	const fixture = await setup(async (req, res) => {
+		if (req.path.endsWith("/revoke")) {
+			entered.open();
+			await release.wait;
+			return sendJson(res, 200, {});
+		}
+		sendJson(res, 200, req.path.endsWith("/accounts") ? ACCOUNTS_BODY : TOKEN_BODY);
+	});
+	t.after(() => fixture.server.close());
+	t.after(() => rmSync(fixture.dir, { recursive: true, force: true }));
+	writeToken(fixture.tokenFile("old"), { access_token: "old", refresh_token: "old-refresh", expires_at: 4e9 });
+	const logout = fixture.oauth.logout();
+	await entered.wait;
+	try { await fixture.oauth.completeLogin("new-code", fixture.oauth.beginLogin().state); }
+	finally { release.open(); }
+	assert.equal((await logout).token?.access_token, "old");
+	assert.equal(fixture.oauth.loadToken()?.access_token, TOKEN_BODY.access_token);
+});
+
 test("刷新期间退出或重新登录后不再采用旧请求的结果", async (t) => {
 	for (const action of ["logout", "relogin"] as const) {
 		await t.test(action, async (t) => {

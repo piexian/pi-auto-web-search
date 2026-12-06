@@ -1,12 +1,12 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 import type { ExtensionCommandContext, ExtensionToolContext } from "@earendil-works/pi-coding-agent";
 import { saveInstanceOAuthToken } from "../src/cloudflare-oauth.ts";
 import { instanceRows } from "../src/settings-ui.ts";
-import { createFetchTool, createSearchCommand, createSearchTool, SearchRuntime, statusText } from "../src/tools.ts";
+import { createFetchTool, createMapTool, createSearchCommand, createSearchTool, SearchRuntime, statusText } from "../src/tools.ts";
 import { sendJson, startMockServer } from "./mock-server.ts";
 
 const url = "https://example.com/";
@@ -195,4 +195,57 @@ test("没有启用实例时退出旧版授权会撤销原凭据，显式退出�
 	assert.deepEqual(server.requests.map(req => [req.path, new URLSearchParams(req.body).get("token")]), [
 		["/revoke", "old-grant"], ["/revoke", "old-grant"],
 	]);
+});
+
+test("OAuth 存储故障只影响相应实例，恢复后重新解析且不迁移给禁用实例", async (t) => {
+	const server = await startMockServer((req, res) => {
+		const results = req.path.endsWith("/map") ? [url] : [{ url, title: "page", content: "summary", raw_content: "page" }];
+		sendJson(res, 200, { results });
+	});
+	t.after(() => server.close());
+	const runtime = runtimeFor(t, [
+		{ id: "cf", preset: "cloudflare" }, { id: "disabled", preset: "cloudflare", enabled: false },
+		{ id: "fallback", preset: "tavily", keys: ["local-key"], baseUrl: server.base },
+	], ["cf", "fallback"]);
+	writeFileSync(runtime.legacyTokenPath, JSON.stringify({ access_token: "legacy", expires_at: 4e9, account_id: "A" }));
+	writeFileSync(runtime.oauthDir, "not a directory");
+	const status = statusText(runtime);
+	assert.match(status, /目录读取失败/);
+	assert.match(status, /旧版 OAuth 迁移失败/);
+	assert.ok(existsSync(runtime.legacyTokenPath));
+	const search = createSearchTool(runtime);
+	const pinned = await search.execute("id", { provider: "cloudflare", query: "page" }, undefined, undefined, ctx);
+	assert.equal(pinned.isError, true);
+	assert.doesNotMatch(JSON.stringify([pinned.structuredContent, pinned.content]), /ENOTDIR|search-oauth|pi-cf-readiness/);
+	const responses = [
+		await search.execute("id", { query: "page" }, undefined, undefined, ctx),
+		await createFetchTool(runtime).execute("id", { url }, undefined, undefined, ctx),
+		await createMapTool(runtime).execute("id", { url }, undefined, undefined, ctx),
+	];
+	for (const result of responses) {
+		assert.ok(!result.isError);
+		assert.equal(result.details.providerUsed, "tavily");
+	}
+	assert.deepEqual(server.requests.map(request => request.path), ["/search", "/extract", "/map"]);
+	rmSync(runtime.oauthDir);
+	assert.match(statusText(runtime), /cf 已登录（accountId A）/);
+	assert.deepEqual(readdirSync(runtime.oauthDir), ["cf+A.json"]);
+	assert.equal(existsSync(runtime.legacyTokenPath), false);
+	assert.doesNotMatch(statusText(runtime), /读取失败|迁移失败/);
+});
+
+test("合法实例名按自有键读取，一个损坏的文件不妨碍其他实例", (t) => {
+	const ids = ["__proto__", "constructor", "toString", "bad"];
+	const runtime = runtimeFor(t, ids.map(id => ({ id, preset: "cloudflare", accountId: "A" })), ids);
+	const token = { access_token: "fixture", refresh_token: "", expires_at: 4e9, account_id: "A", scopes: [] };
+	saveInstanceOAuthToken(runtime.oauthDir, "__proto__", token);
+	mkdirSync(join(runtime.oauthDir, "bad.json"));
+	const status = statusText(runtime);
+	assert.deepEqual(runtime.snapshot().config.searchChain, ["__proto__"]);
+	assert.match(status, /__proto__ 已登录/);
+	assert.match(status, /constructor 未登录/);
+	assert.match(status, /toString 未登录/);
+	assert.match(status, /实例 bad 的凭据读取失败/);
+	assert.ok(Object.hasOwn(runtime.oauthTokens(), "__proto__"));
+	assert.equal(runtime.oauthTokens().constructor, undefined);
 });

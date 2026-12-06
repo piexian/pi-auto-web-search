@@ -1,5 +1,9 @@
 # Changelog
 
+## 未发布
+
+- Cloudflare OAuth 按实例管理凭据和账号绑定；旧授权只迁移到一个实例，存储故障不再阻断其他供应商。
+
 ## 0.1.2
 
 - `web-search`、`web-fetch`、`web-map` 不再接受 `instance` 或 `chain`。默认沿用配置顺序；点名供应商时传 `provider`，只在当前链上同供应商的实例间切换。`/search test <实例ID>` 保留。

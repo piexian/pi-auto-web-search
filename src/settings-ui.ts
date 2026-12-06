@@ -216,7 +216,7 @@ export async function openSearchPanel(
 }
 
 function instanceOAuthToken(source: PanelSource, instanceId: string, config?: LoadedConfig): OAuthToken | undefined {
-	return source.oauthToken?.(instanceId) ?? source.cloudflareOAuth?.(instanceId, config)?.loadToken();
+	return source.oauthToken ? source.oauthToken(instanceId) : source.cloudflareOAuth?.(instanceId, config)?.loadToken();
 }
 
 function rowLabel(source: PanelSource, instance: ResolvedInstance, service?: PanelService): string {
@@ -1126,7 +1126,7 @@ async function resolveLogoutTargetInstance(
 
 	const choices = loggedInIds.map((id) => {
 		if (id === LEGACY_OAUTH_TARGET) return { id, label: "旧版 OAuth 授权" };
-		const token = stored[id] ?? instanceOAuthToken(options.source, id, config);
+		const token = Object.hasOwn(stored, id) ? stored[id] : instanceOAuthToken(options.source, id, config);
 		return { id, label: token?.account_id ? `${id}（accountId ${token.account_id}）` : id };
 	});
 	const picked = await ctx.ui.select("选择要退出的 Cloudflare OAuth 实例", choices.map((item) => item.label));

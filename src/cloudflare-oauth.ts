@@ -2,7 +2,6 @@ import { createHash, randomBytes, randomUUID } from "node:crypto";
 import {
 	closeSync,
 	existsSync,
-	mkdirSync,
 	openSync,
 	readdirSync,
 	readFileSync,
@@ -12,7 +11,7 @@ import {
 	writeFileSync,
 } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { ConfigStore, type BackfillCloudflareOptions, type CloudflareOAuthConfig } from "./config.ts";
 import { withOAuthLock } from "./oauth-lock.ts";
@@ -238,13 +237,20 @@ export function readInstanceOAuthToken(
 }
 
 /** 读取令牌目录下全部有效实例令牌，按实例 ID 映射。 */
-export function readAllInstanceOAuthTokens(tokenDir: string): Record<string, OAuthToken> {
+export function readAllInstanceOAuthTokens(
+	tokenDir: string,
+	onError?: (instanceId: string | undefined, error: unknown) => void,
+): Record<string, OAuthToken> {
+	const tokens: Record<string, OAuthToken> = Object.create(null);
 	let entries: string[];
 	try {
 		entries = readdirSync(tokenDir);
 	} catch (error) {
-		if (isEnoent(error)) return {};
-		throw error;
+		if (!isEnoent(error)) {
+			if (!onError) throw error;
+			onError(undefined, error);
+		}
+		return tokens;
 	}
 
 	const ids = new Set<string>();
@@ -253,10 +259,15 @@ export function readAllInstanceOAuthTokens(tokenDir: string): Record<string, OAu
 		if (id) ids.add(id);
 	}
 
-	const tokens: Record<string, OAuthToken> = Object.create(null);
 	for (const id of [...ids].sort()) {
-		const found = readInstanceOAuthToken(tokenDir, id);
-		if (found) tokens[id] = found.token;
+		try {
+			const found = readInstanceOAuthToken(tokenDir, id);
+			if (found) tokens[id] = found.token;
+			else onError?.(id, new Error("未读到有效的 OAuth 令牌文件"));
+		} catch (error) {
+			if (!onError) throw error;
+			onError(id, error);
+		}
 	}
 	return tokens;
 }
@@ -322,7 +333,7 @@ export function migrateLegacyOAuthToken(options: {
 	const ids = [...new Set(options.instanceIds)];
 	if (targetId !== undefined && !ids.includes(targetId)) throw new Error(`不是已启用的 OAuth 实例：${targetId}`);
 	const id = targetId ?? (ids.length === 1 ? ids[0] : undefined);
-	if (!id || !existsSync(legacyTokenPath)) return [];
+	if (!id || !statSync(legacyTokenPath, { throwIfNoEntry: false })) return [];
 	assertInstanceId(id);
 	return withOAuthLock(tokenDir, () => {
 		const legacy = readTokenFile(legacyTokenPath);
@@ -353,7 +364,7 @@ export function migrateLegacyOAuthToken(options: {
 export async function logoutLegacyOAuth(options: {
 	legacyTokenPath: string; tokenDir: string; config: CloudflareOAuthConfig; fetch?: typeof globalThis.fetch; revokeUrl?: string;
 }): Promise<LogoutResult> {
-	if (!existsSync(options.legacyTokenPath)) return {};
+	if (!statSync(options.legacyTokenPath, { throwIfNoEntry: false })) return {};
 	const token = withOAuthLock(options.tokenDir, () => {
 		const stored = readTokenFile(options.legacyTokenPath);
 		if (!stored) throw new Error("无法读取旧版 OAuth 凭据，原文件已保留");
@@ -438,8 +449,9 @@ function readTokenFile(path: string): OAuthToken | undefined {
 	let text: string;
 	try {
 		text = readFileSync(path, "utf8");
-	} catch {
-		return undefined;
+	} catch (error) {
+		if (isEnoent(error)) return undefined;
+		throw error;
 	}
 	let parsed: unknown;
 	try {
@@ -463,7 +475,6 @@ function readTokenFile(path: string): OAuthToken | undefined {
 
 /** 原子写入令牌文件；目录权限 0700，临时文件以 0600 创建，rename 后权限随之保留。 */
 function writeTokenFile(path: string, token: OAuthToken, beforePublish?: BeforeTokenPublish): void {
-	mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
 	const temp = `${path}.${randomUUID()}.tmp`;
 	const payload = `${JSON.stringify(token, null, 2)}\n`;
 	const fd = openSync(temp, "wx", 0o600);
