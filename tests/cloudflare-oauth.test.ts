@@ -1,7 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ServerResponse } from "node:http";
@@ -18,9 +21,10 @@ import {
 	isInstanceTokenFile,
 	migrateLegacyOAuthToken,
 	parseAuthorizationCode,
+	saveInstanceOAuthToken,
 } from "../src/cloudflare-oauth.ts";
 import { ConfigStore, type CloudflareOAuthConfig } from "../src/config.ts";
-import { sendJson, startMockServer, type MockServer, type RecordedRequest } from "./mock-server.ts";
+import { barrier, sendJson, startMockServer, type MockServer, type RecordedRequest } from "./mock-server.ts";
 
 const SCOPES = "browser-rendering.write account-settings.read offline_access";
 const EPOCH = Date.parse("2026-01-01T00:00:00Z");
@@ -109,6 +113,72 @@ async function oauthRejection(promise: Promise<unknown>): Promise<OAuthError> {
 	}
 	assert.fail("预期 OAuth 失败，但成功返回了");
 }
+
+test("刷新期间退出或重新登录后不再采用旧请求的结果", async (t) => {
+	for (const action of ["logout", "relogin"] as const) {
+		await t.test(action, async (t) => {
+			const entered = barrier();
+			const release = barrier();
+			const fixture = await setup(async (req, res) => {
+				if (formOf(req).get("grant_type") === "refresh_token") {
+					entered.open();
+					await release.wait;
+					return sendJson(res, 200, { ...TOKEN_BODY, access_token: "refreshed" });
+				}
+				if (req.path.endsWith("/accounts")) return sendJson(res, 200, ACCOUNTS_BODY);
+				sendJson(res, 200, req.path.endsWith("/revoke") ? {} : TOKEN_BODY);
+			});
+			t.after(() => fixture.server.close());
+			t.after(() => rmSync(fixture.dir, { recursive: true, force: true }));
+			writeToken(fixture.tokenFile("old"), { access_token: "before", refresh_token: "old-refresh", expires_at: 1, account_id: "old" });
+			const refresh = fixture.oauth.accessToken();
+			await entered.wait;
+			try {
+				if (action === "logout") await fixture.oauth.logout();
+				else await fixture.oauth.completeLogin("code", fixture.oauth.beginLogin().state);
+			} finally { release.open(); }
+			assert.equal((await oauthRejection(refresh)).code, "credentials_changed");
+			assert.equal(fixture.oauth.loadToken()?.access_token, action === "logout" ? undefined : TOKEN_BODY.access_token);
+		});
+	}
+});
+
+test("两个 pi 进程同时登录同一实例时只提交一个账户", async (t) => {
+	const dir = mkdtempSync(join(tmpdir(), "pi-oauth-writers-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const both = barrier();
+	let arrived = 0;
+	const server = await startMockServer(async (req, res) => {
+		if (req.path === "/token") {
+			if (++arrived === 2) both.open();
+			await both.wait;
+			return sendJson(res, 200, { ...TOKEN_BODY, access_token: formOf(req).get("code") });
+		}
+		sendJson(res, 200, { result: [{ id: req.headers.authorization?.split(" ")[1] }] });
+	});
+	t.after(() => server.close());
+	const store = join(dir, "search-oauth");
+	const worker = fileURLToPath(new URL("./fixtures/oauth-login.ts", import.meta.url));
+	const run = (code: string) => promisify(execFile)(process.execPath, [
+		worker, server.base, store, join(dir, "search.json"), code,
+	], { timeout: 15_000 });
+	const results = await Promise.all([run("first"), run("second")]);
+	assert.deepEqual(results.map(result => result.stdout.trim()).sort(), ["saved", "superseded"]);
+	assert.equal(readdirSync(store).length, 1);
+});
+
+test("写入收紧已有目录权限，且不接管大小写不同的实例", (t) => {
+	const dir = mkdtempSync(join(tmpdir(), "pi-oauth-case-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const store = join(dir, "search-oauth");
+	mkdirSync(store);
+	chmodSync(store, 0o755);
+	const token = { access_token: "fixture", refresh_token: "", account_id: "a", scopes: [], expires_at: 1 };
+	saveInstanceOAuthToken(store, "Cf", token);
+	if (process.platform !== "win32") assert.equal(statSync(store).mode & 0o777, 0o700);
+	assert.throws(() => saveInstanceOAuthToken(store, "cf", token), /大小写/);
+	assert.deepEqual(readdirSync(store), ["Cf+a.json"]);
+});
 
 test("code_verifier 为 32 字节 base64url，S256 挑战值与之对应", () => {
 	const verifier = createCodeVerifier();
@@ -220,7 +290,7 @@ test("同一份混合配置只回填当前登录实例，切号重新登录更�
 	assert.equal(statSync(firstFile).mode & 0o777, 0o600);
 	assert.equal(statSync(fixture.tokenDir).mode & 0o777, 0o700);
 	assert.deepEqual(readdirSync(fixture.tokenDir), ["defaults+acct-42.json"]);
-	assert.deepEqual(readdirSync(fixture.dir).sort(), ["search-oauth", "search.json"]);
+	assert.deepEqual(readdirSync(fixture.dir).sort(), ["search-oauth", "search-oauth.lock.sqlite", "search.json"]);
 
 	const written = readFileSync(fixture.configPath, "utf8");
 	assert.match(written, /保留注释/);

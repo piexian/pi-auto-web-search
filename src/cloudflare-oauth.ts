@@ -13,7 +13,9 @@ import {
 } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { ConfigStore, type BackfillCloudflareOptions, type CloudflareOAuthConfig } from "./config.ts";
+import { withOAuthLock } from "./oauth-lock.ts";
 
 /** 默认多实例 OAuth 令牌目录。 */
 export const DEFAULT_TOKEN_DIR = join(homedir(), ".pi", "agent", "search-oauth");
@@ -256,11 +258,18 @@ export function readAllInstanceOAuthTokens(tokenDir: string): Record<string, OAu
 	return tokens;
 }
 
-/** 将实例令牌原子写入 <instanceId>+<accountId>.json，并清理同实例的旧文件名。 */
-export function saveInstanceOAuthToken(tokenDir: string, instanceId: string, token: OAuthToken): string {
+/** 在持锁期间安装令牌，不能接管仅大小写不同的其他实例的文件名。 */
+function installToken(tokenDir: string, instanceId: string, token: OAuthToken): string {
 	assertInstanceId(instanceId);
+	for (const name of readdirSync(tokenDir)) {
+		const id = instanceIdFromTokenFile(name);
+		if (id && id !== instanceId && id.toLowerCase() === instanceId.toLowerCase()) {
+			throw new Error(`OAuth 实例名与已存凭据仅大小写不同：${instanceId}、${id}`);
+		}
+	}
 	const existing = findInstanceTokenFiles(tokenDir, instanceId);
-	const target = join(tokenDir, instanceTokenFileName(instanceId, token.account_id));
+	const requested = join(tokenDir, instanceTokenFileName(instanceId, token.account_id));
+	const target = existing.find(path => path.toLowerCase() === requested.toLowerCase()) ?? requested;
 	writeTokenFile(target, token);
 	for (const path of existing) {
 		if (path !== target) unlinkIfExists(path);
@@ -268,11 +277,27 @@ export function saveInstanceOAuthToken(tokenDir: string, instanceId: string, tok
 	return target;
 }
 
-/** 删除指定实例在令牌目录下的全部文件。 */
+/** 将实例令牌原子写入并清理该实例的旧文件名。 */
+export function saveInstanceOAuthToken(tokenDir: string, instanceId: string, token: OAuthToken): string {
+	return withOAuthLock(tokenDir, () => installToken(tokenDir, instanceId, token));
+}
+
+function removeTokenFiles(tokenDir: string, instanceId: string): void {
+	for (const path of findInstanceTokenFiles(tokenDir, instanceId)) unlinkIfExists(path);
+}
+
+/** 在同一次写锁内清理实例文件并取出需要撤销的授权。 */
+function takeInstanceToken(tokenDir: string, instanceId: string): OAuthToken | undefined {
+	if (!existsSync(tokenDir)) return undefined;
+	return withOAuthLock(tokenDir, () => {
+		const token = readInstanceOAuthToken(tokenDir, instanceId)?.token;
+		removeTokenFiles(tokenDir, instanceId);
+		return token;
+	});
+}
+
 export function clearInstanceOAuthTokens(tokenDir: string, instanceId: string): void {
-	for (const path of findInstanceTokenFiles(tokenDir, instanceId)) {
-		unlinkIfExists(path);
-	}
+	takeInstanceToken(tokenDir, instanceId);
 }
 
 /** 将旧版全局 search-oauth.json 直接转换为各实例独立文件后删除旧文件；损坏或无目标实例时保留原文件。 */
@@ -495,7 +520,7 @@ export class CloudflareOAuth {
 	/** 用粘贴回来的授权码换令牌，按 <instanceId>+<accountId>.json 落盘并回填当前实例的 accountId。 */
 	async completeLogin(code: string, state: string): Promise<LoginResult> {
 		const verifier = this.takeVerifier(state);
-		const previousAccountId = this.loadToken()?.account_id || undefined;
+		const previous = this.loadToken();
 		const token = await this.exchangeCode(code, verifier);
 
 		let warning: string | undefined;
@@ -504,14 +529,14 @@ export class CloudflareOAuth {
 		} catch (error) {
 			warning = `accountId 回填失败：${errorMessage(error)}`;
 		}
-		this.saveToken(token);
+		this.saveIfCurrent(previous, token);
 
 		let updatedInstances: string[] = [];
 		if (token.account_id) {
 			try {
 				updatedInstances = backfillAccountId(this.configPath, token.account_id, this.env, {
 					instanceId: this.instanceId,
-					replaceAccountId: previousAccountId,
+					replaceAccountId: previous?.account_id || undefined,
 				});
 			} catch (error) {
 				const detail = `配置回填失败：${errorMessage(error)}`;
@@ -550,7 +575,7 @@ export class CloudflareOAuth {
 
 	/** 撤销远端授权并删除当前实例的本地令牌；撤销失败也清除本地文件。 */
 	async logout(): Promise<LogoutResult> {
-		const token = this.loadToken();
+		const token = takeInstanceToken(this.tokenDir, this.instanceId);
 		let warning: string | undefined;
 		if (token?.refresh_token) {
 			try {
@@ -563,7 +588,6 @@ export class CloudflareOAuth {
 				warning = `撤销授权失败：${errorMessage(error)}`;
 			}
 		}
-		this.clearToken();
 		return { token, warning };
 	}
 
@@ -589,7 +613,7 @@ export class CloudflareOAuth {
 			this.clock(),
 		);
 		granted.account_id = current.account_id;
-		this.saveToken(granted);
+		this.saveIfCurrent(current, granted);
 		return granted;
 	}
 
@@ -619,8 +643,13 @@ export class CloudflareOAuth {
 		return isRecord(first) && typeof first.id === "string" ? first.id : "";
 	}
 
-	private saveToken(token: OAuthToken): void {
-		saveInstanceOAuthToken(this.tokenDir, this.instanceId, token);
+	private saveIfCurrent(previous: OAuthToken | undefined, token: OAuthToken): void {
+		withOAuthLock(this.tokenDir, () => {
+			if (!isDeepStrictEqual(previous, this.loadToken())) {
+				throw new OAuthError("credentials_changed", "此实例的 OAuth 凭据已变更，本次结果未使用");
+			}
+			installToken(this.tokenDir, this.instanceId, token);
+		});
 	}
 
 	private isExpiring(token: OAuthToken): boolean {
