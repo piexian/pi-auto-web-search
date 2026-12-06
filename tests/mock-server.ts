@@ -26,6 +26,12 @@ export function sendJson(
 	response.end(JSON.stringify(data));
 }
 
+export function barrier() {
+	let open!: () => void;
+	const wait = new Promise<void>((resolve) => { open = resolve; });
+	return { wait, open };
+}
+
 /** 本地服务记录每个请求的方法、路径、请求头与 JSON body。 */
 export async function startMockServer(
 	handler: (request: RecordedRequest, response: ServerResponse) => void | Promise<void>,

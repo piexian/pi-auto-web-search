@@ -408,7 +408,7 @@ export function failureText(error: unknown, configPath: string): string {
 		return `读取配置或请求失败：${messageOf(error)}。运行 /search 查看实例状态（${configPath}）`;
 	}
 	const summary = error.code === "aborted" && error.instance ? `请求已取消：${error.instance}` : error.message;
-	const parts = [error.attempts.length > 0 && error.code !== "aborted" ? "请求失败" : summary, ...localDiagnostics(error, error.unattempted)];
+	const parts = [error.attempts.length > 0 && error.code !== "aborted" && !error.quotaStorageError ? "请求失败" : summary, ...localDiagnostics(error, error.unattempted)];
 	if (error.requestId) parts.push(`请求 ${error.requestId}`);
 	if (error.retryAfter !== undefined) parts.push(`建议 ${error.retryAfter}s 后重试`);
 	const text = parts.join("；");
@@ -432,6 +432,11 @@ function localDiagnostics(trace: { skipped: string[]; attempts: ProviderAttempt[
 function publicErrorMessage(error: unknown): string {
 	if (error instanceof ToolRequestError) return error.publicMessage;
 	if (!(error instanceof ProviderError)) return "本地处理请求失败，请查看工具详情";
+	if (error.quotaStorageError) {
+		return error.quotaStorageError.operation === "结算"
+			? "本地配额结算失败，已停止切换；请核对供应商用量后校准，不要直接重发请求"
+			: "本地配额台账不可用，已停止请求；请检查用量记录或稍后重试";
+	}
 	if (error.code === "aborted") return "请求已取消";
 	const last = error.attempts.at(-1);
 	if (last?.stage === "build" && error.code === "invalidRequest") {

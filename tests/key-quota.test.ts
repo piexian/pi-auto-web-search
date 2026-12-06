@@ -13,7 +13,7 @@ import {
 	UsageStore,
 } from "../src/key-quota.ts";
 import { SearchService } from "../src/search-service.ts";
-import { sendJson, startMockServer } from "./mock-server.ts";
+import { barrier, sendJson, startMockServer } from "./mock-server.ts";
 
 const TENCENT_OK = {
 	Response: {
@@ -135,7 +135,7 @@ test("修改 limit 保留当前周期计数，切换周期后重新起算", () =
 	assert.equal(switched.exhausted, false);
 });
 
-test("用量文件 0600 权限落盘、仅存 SHA-256 指纹、多进程不丢计数、损坏文件直接报错", (t) => {
+test("用量文件 0600 权限落盘、仅存 SHA-256 指纹、多个存储实例共享计数、损坏文件直接报错", (t) => {
 	const dir = mkdtempSync(join(tmpdir(), "pi-search-usage-"));
 	t.after(() => rmSync(dir, { recursive: true, force: true }));
 	const usagePath = join(dir, "search-usage.json");
@@ -235,7 +235,9 @@ test("多密钥单 key 达限后自动换下一把 key，全部达限后零请�
 
 test("并发请求受预占硬拦截不超发；业务失败与 HTTP 失败不扣额度，超时保守扣额度", async (t) => {
 	let mode: "slow-ok" | "biz-error" | "http-429" | "timeout" = "slow-ok";
-	const server = await startMockServer((request, response) => {
+	const admitted = barrier();
+	const respond = barrier();
+	const server = await startMockServer(async (request, response) => {
 		if (mode === "biz-error") {
 			if (request.headers.authorization === "Bearer sk-bad") {
 				sendJson(response, 200, {
@@ -251,12 +253,12 @@ test("并发请求受预占硬拦截不超发；业务失败与 HTTP 失败不�
 			return;
 		}
 		if (mode === "timeout") {
-			setTimeout(() => {
-				if (!response.writableEnded) sendJson(response, 200, TENCENT_OK);
-			}, 250);
+			// 专门的超时场景不返回响应，由客户端的超时信号结束。
 			return;
 		}
-		setTimeout(() => sendJson(response, 200, TENCENT_OK), 40);
+		if (server.requests.length === 2) admitted.open();
+		await respond.wait;
+		sendJson(response, 200, TENCENT_OK);
 	});
 	t.after(() => server.close());
 
@@ -274,14 +276,20 @@ test("并发请求受预占硬拦截不超发；业务失败与 HTTP 失败不�
 				keyQuota: { limit: 2, period: "month" },
 			},
 		],
-		limits: { timeoutMs: 80 },
 	});
 	const service = new SearchService(loaded, new HttpClient(loaded, { usage, clock: () => now }));
 
 	// 1. 并发 5 个请求，单 key 限额 2：只发 2 个真实请求，其余 3 个立即被 quota 拦截。
-	const results = await Promise.allSettled(
+	const pending = Promise.allSettled(
 		Array.from({ length: 5 }, (_, index) => service.search({ query: `并发${index}`, instance: "tc" })),
 	);
+	try {
+		await Promise.race([admitted.wait, pending.then(() => assert.fail("预期两个请求同时到达本机服务"))]);
+		assert.equal(usage.snapshotOne("tencent", "sk-only", { limit: 2, period: "month" }).inFlight, 2);
+	} finally {
+		respond.open();
+	}
+	const results = await pending;
 	assert.equal(results.filter((r) => r.status === "fulfilled").length, 2);
 	const rejected = results.filter((r): r is PromiseRejectedResult => r.status === "rejected");
 	assert.equal(rejected.length, 3);
@@ -303,7 +311,6 @@ test("并发请求受预占硬拦截不超发；业务失败与 HTTP 失败不�
 				keyQuota: { limit: 3, period: "month" },
 			},
 		],
-		limits: { timeoutMs: 80 },
 	});
 	const service2 = new SearchService(loaded2, new HttpClient(loaded2, { usage, clock: () => now }));
 

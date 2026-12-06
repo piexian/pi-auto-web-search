@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import {
 	closeSync,
 	existsSync,
+	lstatSync,
 	mkdirSync,
 	openSync,
 	readFileSync,
@@ -12,7 +13,7 @@ import {
 } from "node:fs";
 import { dirname } from "node:path";
 import { maskKey } from "./key-pool.ts";
-import type { PresetId } from "./presets.ts";
+import { isPresetId, type PresetId } from "./presets.ts";
 import { resolveSecret } from "./secrets.ts";
 
 /** 单密钥调用限额配置。 */
@@ -162,7 +163,9 @@ interface StoredKeyUsage {
 	windowKey: string;
 	windowStart: number;
 	windowEnd: number;
+	/** 总占用，包括 pending 中尚未结算的预占。 */
 	count: number;
+	pending?: string[];
 	updatedAt: number;
 }
 
@@ -207,7 +210,7 @@ function emptyUsageFile(): StoredUsageFile {
 function parseStoredEntry(value: unknown): StoredKeyUsage | undefined {
 	if (!isRecord(value)) return undefined;
 	if (
-		typeof value.preset !== "string"
+		typeof value.preset !== "string" || !isPresetId(value.preset)
 		|| typeof value.masked !== "string"
 		|| typeof value.period !== "string"
 		|| typeof value.windowKey !== "string"
@@ -218,25 +221,39 @@ function parseStoredEntry(value: unknown): StoredKeyUsage | undefined {
 	) {
 		return undefined;
 	}
-	if (!Number.isInteger(value.count) || value.count < 0) return undefined;
+	const period = parseQuotaPeriod(value.period);
+	if (!period || period.canonical !== value.period || !Number.isSafeInteger(value.count) || value.count < 0) return undefined;
+	if (!Number.isSafeInteger(value.updatedAt) || !Number.isSafeInteger(value.windowStart)
+		|| !Number.isSafeInteger(value.windowEnd) || value.windowEnd <= value.windowStart) return undefined;
+	if (period.kind === "duration") {
+		if (value.windowKey !== `${value.period}:${value.windowStart}` || value.windowEnd - value.windowStart !== period.durationMs) return undefined;
+	} else if (!value.windowKey.startsWith(`${period.unit}:`)) return undefined;
+	const pending = value.pending;
+	if (pending !== undefined && (!Array.isArray(pending) || pending.length > value.count
+		|| !pending.every((id) => typeof id === "string" && /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/.test(id))
+		|| new Set(pending).size !== pending.length)) return undefined;
 	return {
-		preset: value.preset as PresetId,
+		preset: value.preset,
 		masked: value.masked,
 		period: value.period,
 		windowKey: value.windowKey,
 		windowStart: value.windowStart,
 		windowEnd: value.windowEnd,
 		count: value.count,
+		...(pending === undefined ? {} : { pending }),
 		updatedAt: value.updatedAt,
 	};
 }
 
-function fileSignature(path: string): string {
-	try {
-		const stats = statSync(path);
-		return `${stats.ino}:${stats.mtimeMs}:${stats.size}`;
-	} catch {
-		return "missing";
+type LedgerOperation = "读取" | "预占" | "结算" | "校准";
+
+export class QuotaStorageError extends Error {
+	readonly operation: LedgerOperation;
+
+	constructor(operation: LedgerOperation, path: string, cause: unknown) {
+		super(`本地配额台账${operation}失败（${path}）：${cause instanceof Error ? cause.message : String(cause)}`, { cause });
+		this.name = "QuotaStorageError";
+		this.operation = operation;
 	}
 }
 
@@ -244,9 +261,7 @@ function fileSignature(path: string): string {
 export class UsageStore {
 	readonly filePath?: string;
 	private readonly clock: () => number;
-	private readonly inFlight = new Map<string, number>();
-	private memory: StoredUsageFile = emptyUsageFile();
-	private cache?: { signature: string; data: StoredUsageFile };
+	private readonly memory: StoredUsageFile = emptyUsageFile();
 
 	constructor(options: UsageStoreOptions = {}) {
 		this.filePath = options.filePath;
@@ -257,49 +272,59 @@ export class UsageStore {
 	tryReserve(presetId: PresetId, resolvedKey: string, quota: KeyQuotaConfig): QuotaReservation | undefined {
 		const parsed = this.requirePeriod(quota.period);
 		const fp = keyFingerprint(presetId, resolvedKey);
-		const now = this.clock();
-		const data = this.readFile();
-		const active = this.resolveActive(data.keys[fp], parsed, now);
-		const inflight = this.inFlight.get(fp) ?? 0;
+		const id = randomUUID();
+		const windowKey = this.access("预占", (data) => {
+			const now = this.clock();
+			const entry = this.activeEntry(data.keys[fp], parsed, now) ?? this.newEntry(presetId, resolvedKey, parsed, now);
+			if (entry.count >= quota.limit) return undefined;
+			(entry.pending ??= []).push(id);
+			entry.count++;
+			entry.updatedAt = now;
+			data.keys[fp] = entry;
+			this.writeFile(data);
+			return entry.windowKey;
+		});
+		if (windowKey === undefined) return undefined;
 
-		if (active.count + inflight >= quota.limit) return undefined;
-
-		this.inFlight.set(fp, inflight + 1);
 		let settled = false;
-
-		const decrementInFlight = (): void => {
-			const next = (this.inFlight.get(fp) ?? 1) - 1;
-			if (next > 0) this.inFlight.set(fp, next);
-			else this.inFlight.delete(fp);
+		const settle = (refund: boolean): void => {
+			if (settled) return;
+			this.access("结算", (data) => {
+				const entry = data.keys[fp];
+				if (entry?.windowKey !== windowKey || entry.period !== parsed.canonical || !entry.pending) return;
+				const index = entry.pending.indexOf(id);
+				if (index === -1) return;
+				entry.pending.splice(index, 1);
+				if (!entry.pending.length) delete entry.pending;
+				if (refund) entry.count--;
+				entry.updatedAt = this.clock();
+				if (entry.count === 0) delete data.keys[fp];
+				this.writeFile(data);
+			});
+			settled = true;
 		};
-
-		return {
-			commit: () => {
-				if (settled) return;
-				settled = true;
-				try {
-					this.mutateEntry(fp, presetId, resolvedKey, parsed, (current) => current + 1);
-				} finally {
-					decrementInFlight();
-				}
-			},
-			release: () => {
-				if (settled) return;
-				settled = true;
-				decrementInFlight();
-			},
-		};
+		return { commit: () => settle(false), release: () => settle(true) };
 	}
 
 	/** 手动校准或清零某把密钥在当前周期的已用次数。 */
 	setUsage(presetId: PresetId, resolvedKey: string, quota: KeyQuotaConfig, count: number): KeyUsageSnapshot {
-		if (!Number.isInteger(count) || count < 0) {
-			throw new Error("已用次数必须是不小于 0 的整数");
-		}
+		if (!Number.isSafeInteger(count) || count < 0) throw new Error("已用次数必须是不小于 0 的安全整数");
 		const parsed = this.requirePeriod(quota.period);
 		const fp = keyFingerprint(presetId, resolvedKey);
-		this.mutateEntry(fp, presetId, resolvedKey, parsed, () => count);
-		return this.snapshotOne(presetId, resolvedKey, quota);
+		return this.access("校准", (data) => {
+			const now = this.clock();
+			if (count === 0) {
+				delete data.keys[fp];
+			} else {
+				const entry = this.activeEntry(data.keys[fp], parsed, now) ?? this.newEntry(presetId, resolvedKey, parsed, now);
+				entry.count = count;
+				entry.updatedAt = now;
+				delete entry.pending;
+				data.keys[fp] = entry;
+			}
+			this.writeFile(data);
+			return this.keySnapshot(data.keys[fp], resolvedKey, quota, parsed, now);
+		});
 	}
 
 	/** 读取单把密钥在当前周期的用量快照。 */
@@ -310,25 +335,10 @@ export class UsageStore {
 	/** 读取一组已解析密钥在当前周期的用量快照。 */
 	snapshot(presetId: PresetId, resolvedKeys: readonly string[], quota: KeyQuotaConfig): KeyUsageSnapshot[] {
 		const parsed = this.requirePeriod(quota.period);
-		const now = this.clock();
-		const data = this.readFile();
-		return resolvedKeys.map((key) => {
-			const fp = keyFingerprint(presetId, key);
-			const active = this.resolveActive(data.keys[fp], parsed, now);
-			const inflight = this.inFlight.get(fp) ?? 0;
-			const used = active.count;
-			const remaining = Math.max(0, quota.limit - used - inflight);
-			return {
-				masked: maskKey(key),
-				used,
-				inFlight: inflight,
-				limit: quota.limit,
-				remaining,
-				exhausted: used + inflight >= quota.limit,
-				period: parsed.canonical,
-				windowStart: active.windowStart,
-				windowEnd: active.windowEnd,
-			};
+		if (!resolvedKeys.length) return [];
+		return this.access("读取", (data) => {
+			const now = this.clock();
+			return resolvedKeys.map((key) => this.keySnapshot(data.keys[keyFingerprint(presetId, key)], key, quota, parsed, now));
 		});
 	}
 
@@ -347,9 +357,9 @@ export class UsageStore {
 		const totalLimit = items.length * quota.limit;
 		const resets = items.map((item) => item.windowEnd).filter((value): value is number => value !== undefined);
 		const earliest = resets.length > 0 ? Math.min(...resets) : undefined;
-		const inflightHint = totalInFlight > 0 ? `，含 ${totalInFlight} 个进行中请求` : "";
+		const inflightHint = totalInFlight > 0 ? `，含 ${totalInFlight} 笔待结算预占` : "";
 		const resetHint = earliest === undefined ? "" : `，最早 ${formatResetTime(earliest)} 重置`;
-		return `实例 ${instanceId} 所有凭证均已达到本地调用限额（${totalUsed}/${totalLimit}${inflightHint}，单密钥 ${quota.limit} 次/${periodLabel}${resetHint}）`;
+		return `实例 ${instanceId} 所有凭证均已达到本地调用限额（${totalUsed + totalInFlight}/${totalLimit}${inflightHint}，单密钥 ${quota.limit} 次/${periodLabel}${resetHint}）`;
 	}
 
 	private requirePeriod(period: string): ParsedQuotaPeriod {
@@ -358,119 +368,89 @@ export class UsageStore {
 		return parsed;
 	}
 
-	private resolveActive(
-		entry: StoredKeyUsage | undefined,
-		parsed: ParsedQuotaPeriod,
-		now: number,
-	): { count: number; windowKey?: string; windowStart?: number; windowEnd?: number } {
-		if (parsed.kind === "calendar") {
-			const window = calendarWindow(parsed.unit, now);
-			if (entry && entry.period === parsed.canonical && entry.windowKey === window.windowKey) {
-				return { count: entry.count, ...window };
-			}
-			return { count: 0, ...window };
-		}
-
-		if (entry && entry.period === parsed.canonical && now >= entry.windowStart && now < entry.windowEnd) {
-			return {
-				count: entry.count,
-				windowKey: entry.windowKey,
-				windowStart: entry.windowStart,
-				windowEnd: entry.windowEnd,
-			};
-		}
-		return { count: 0 };
+	private activeEntry(entry: StoredKeyUsage | undefined, period: ParsedQuotaPeriod, now: number): StoredKeyUsage | undefined {
+		if (!entry || entry.period !== period.canonical) return undefined;
+		return now >= entry.windowStart && now < entry.windowEnd ? entry : undefined;
 	}
 
-	private mutateEntry(
-		fp: string,
-		presetId: PresetId,
-		resolvedKey: string,
-		parsed: ParsedQuotaPeriod,
-		updater: (current: number) => number,
-	): void {
-		const now = this.clock();
-		const data = this.readFile(true);
-		const active = this.resolveActive(data.keys[fp], parsed, now);
-		const nextCount = updater(active.count);
-
-		if (nextCount <= 0) {
-			delete data.keys[fp];
-		} else {
-			let windowStart = active.windowStart;
-			let windowEnd = active.windowEnd;
-			let windowKey = active.windowKey;
-			if (parsed.kind === "duration" && (windowStart === undefined || windowEnd === undefined || !windowKey)) {
-				windowStart = now;
-				windowEnd = now + parsed.durationMs;
-				windowKey = `${parsed.canonical}:${windowStart}`;
-			}
-			data.keys[fp] = {
-				preset: presetId,
-				masked: maskKey(resolvedKey),
-				period: parsed.canonical,
-				windowKey: windowKey!,
-				windowStart: windowStart!,
-				windowEnd: windowEnd!,
-				count: nextCount,
-				updatedAt: now,
-			};
-		}
-
-		this.writeFile(data);
+	private newEntry(preset: PresetId, key: string, period: ParsedQuotaPeriod, now: number): StoredKeyUsage {
+		const window = period.kind === "calendar" ? calendarWindow(period.unit, now) : {
+			windowKey: `${period.canonical}:${now}`, windowStart: now, windowEnd: now + period.durationMs,
+		};
+		return { preset, masked: maskKey(key), period: period.canonical, ...window, count: 0, updatedAt: now };
 	}
 
-	private readFile(force = false): StoredUsageFile {
-		if (!this.filePath) {
-			return { version: 1, keys: { ...this.memory.keys } };
-		}
+	private keySnapshot(raw: StoredKeyUsage | undefined, key: string, quota: KeyQuotaConfig, period: ParsedQuotaPeriod, now: number): KeyUsageSnapshot {
+		const entry = this.activeEntry(raw, period, now);
+		const window = entry ?? (period.kind === "calendar" ? calendarWindow(period.unit, now) : undefined);
+		const occupied = entry?.count ?? 0;
+		const inFlight = entry?.pending?.length ?? 0;
+		return {
+			masked: maskKey(key), used: occupied - inFlight, inFlight, limit: quota.limit,
+			remaining: Math.max(0, quota.limit - occupied), exhausted: occupied >= quota.limit,
+			period: period.canonical, windowStart: window?.windowStart, windowEnd: window?.windowEnd,
+		};
+	}
 
-		const sig = fileSignature(this.filePath);
-		if (!force && this.cache?.signature === sig) {
-			return this.cache.data;
+	/** SQLite 只持有进程间写锁，JSON 仍是唯一台账；关闭连接会释放事务锁。 */
+	private access<T>(operation: LedgerOperation, action: (data: StoredUsageFile) => T): T {
+		const path = this.filePath;
+		if (!path) return action(this.memory);
+		const lock = `${path}.lock.sqlite`;
+		try {
+			if (operation === "读取" && !statSync(path, { throwIfNoEntry: false }) && !statSync(lock, { throwIfNoEntry: false })) {
+				return action(emptyUsageFile());
+			}
+			const sqlite = process.getBuiltinModule("node:sqlite") as typeof import("node:sqlite") | undefined;
+			if (!sqlite) throw new Error("持久配额需要 Node 内置的 node:sqlite");
+			mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+			try {
+				closeSync(openSync(lock, "wx", 0o600));
+			} catch (error) {
+				if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+				const info = lstatSync(lock);
+				if (!info.isFile() || (process.platform !== "win32" && (info.mode & 0o077) !== 0)) {
+					throw new Error("配额锁必须是私有普通文件");
+				}
+			}
+			const db = new sqlite.DatabaseSync(lock);
+			try {
+				db.exec("PRAGMA busy_timeout = 1000; BEGIN IMMEDIATE");
+				return action(this.readFile(path, operation !== "结算"));
+			} finally {
+				db.close();
+			}
+		} catch (cause) {
+			throw new QuotaStorageError(operation, path, cause);
 		}
-		if (sig === "missing" || !existsSync(this.filePath)) {
-			const empty = emptyUsageFile();
-			this.cache = { signature: "missing", data: empty };
-			return empty;
-		}
+	}
 
-		const text = readFileSync(this.filePath, "utf8");
-		if (!text.trim()) {
-			const empty = emptyUsageFile();
-			this.cache = { signature: sig, data: empty };
-			return empty;
+	private readFile(path: string, allowMissing: boolean): StoredUsageFile {
+		let text: string;
+		try {
+			text = readFileSync(path, "utf8");
+		} catch (error) {
+			if (allowMissing && (error as NodeJS.ErrnoException).code === "ENOENT") return emptyUsageFile();
+			throw error;
 		}
-
 		let parsed: unknown;
 		try {
 			parsed = JSON.parse(text);
 		} catch {
-			throw new Error(`用量记录文件无法解析：${this.filePath}`);
+			throw new Error("用量记录文件无法解析");
 		}
-		if (!isRecord(parsed) || parsed.version !== 1 || !isRecord(parsed.keys)) {
-			throw new Error(`用量记录文件格式无效：${this.filePath}`);
+		if (!isRecord(parsed) || parsed.version !== 1 || !isRecord(parsed.keys)) throw new Error("用量记录文件格式无效");
+		const data = emptyUsageFile();
+		for (const [fp, raw] of Object.entries(parsed.keys)) {
+			const entry = parseStoredEntry(raw);
+			if (!/^[\da-f]{64}$/.test(fp) || !entry) throw new Error("用量记录文件包含损坏条目");
+			data.keys[fp] = entry;
 		}
-
-		const keys: Record<string, StoredKeyUsage> = {};
-		for (const [fp, rawEntry] of Object.entries(parsed.keys)) {
-			const entry = parseStoredEntry(rawEntry);
-			if (!entry) throw new Error(`用量记录文件包含损坏条目（${fp.slice(0, 8)}）：${this.filePath}`);
-			keys[fp] = entry;
-		}
-
-		const data: StoredUsageFile = { version: 1, keys };
-		this.cache = { signature: sig, data };
 		return data;
 	}
 
 	private writeFile(data: StoredUsageFile): void {
-		if (!this.filePath) {
-			this.memory = { version: 1, keys: { ...data.keys } };
-			return;
-		}
-
-		mkdirSync(dirname(this.filePath), { recursive: true });
+		if (!this.filePath) return;
 		const temp = `${this.filePath}.${randomUUID()}.tmp`;
 		const content = `${JSON.stringify(data, null, 2)}\n`;
 		const fd = openSync(temp, "wx", 0o600);
@@ -481,7 +461,6 @@ export class UsageStore {
 				closeSync(fd);
 			}
 			renameSync(temp, this.filePath);
-			this.cache = { signature: fileSignature(this.filePath), data };
 		} finally {
 			if (existsSync(temp)) unlinkSync(temp);
 		}
@@ -510,22 +489,15 @@ export function formatInstanceQuotaSummary(
 	}
 	try {
 		const items = usage.snapshot(instance.preset.id, resolved, quota);
-		if (items.length === 1) {
-			const item = items[0]!;
-			return item.exhausted
-				? `额度已满 ${item.used}/${item.limit}（${periodLabel}）`
-				: `额度 ${item.used}/${item.limit}（${periodLabel}）`;
-		}
-		const totalUsed = items.reduce((sum, item) => sum + item.used, 0);
+		const occupied = items.reduce((sum, item) => sum + item.used + item.inFlight, 0);
+		const pending = items.reduce((sum, item) => sum + item.inFlight, 0);
 		const totalLimit = items.length * quota.limit;
 		const fullCount = items.filter((item) => item.exhausted).length;
-		if (fullCount === items.length) {
-			return `额度已满 ${totalUsed}/${totalLimit}（${periodLabel}）`;
-		}
-		if (fullCount > 0) {
-			return `额度 ${totalUsed}/${totalLimit}（${periodLabel}，${fullCount}/${items.length} 组已满）`;
-		}
-		return `额度 ${totalUsed}/${totalLimit}（${periodLabel}）`;
+		const label = fullCount === items.length ? "额度已满" : "额度";
+		const hints = [periodLabel];
+		if (pending) hints.push(`待结算 ${pending}`);
+		if (fullCount > 0 && fullCount < items.length) hints.push(`${fullCount}/${items.length} 组已满`);
+		return `${label} ${occupied}/${totalLimit}（${hints.join("，")}）`;
 	} catch {
 		return `额度异常（${quota.limit}/${periodLabel}）`;
 	}

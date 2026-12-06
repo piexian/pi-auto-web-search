@@ -5,7 +5,7 @@ import { joinUrl } from "./base-url.ts";
 import { callableInstance } from "./config.ts";
 import type { ErrorClass, LoadedConfig, ResolvedInstance } from "./config.ts";
 import { KeyPool, KeyPoolExhausted, maskKey, type KeyState } from "./key-pool.ts";
-import { UsageStore, type QuotaReservation } from "./key-quota.ts";
+import { QuotaStorageError, UsageStore, type QuotaReservation } from "./key-quota.ts";
 import type { PresetId } from "./presets.ts";
 import { resolveSecret } from "./secrets.ts";
 
@@ -34,6 +34,7 @@ export class ProviderError extends Error {
 	readonly instance: string;
 	readonly status?: number;
 	readonly code: ErrorClass;
+	readonly quotaStorageError?: QuotaStorageError;
 	readonly retryAfter?: number;
 	readonly requestId?: string;
 	/** 链上没有尝试的实例，failover 提前结束或取消时一并带出。 */
@@ -47,6 +48,7 @@ export class ProviderError extends Error {
 		code: ErrorClass;
 		message: string;
 		status?: number;
+		quotaStorageError?: QuotaStorageError;
 		retryAfter?: number;
 		requestId?: string;
 		unattempted?: ProviderSkip[];
@@ -58,6 +60,7 @@ export class ProviderError extends Error {
 		this.instance = init.instance;
 		this.code = init.code;
 		this.status = init.status;
+		this.quotaStorageError = init.quotaStorageError;
 		this.retryAfter = init.retryAfter;
 		this.requestId = init.requestId;
 		this.unattempted = init.unattempted ?? [];
@@ -373,22 +376,27 @@ export class HttpClient {
 				if (tried > 1) response.degraded = true;
 				return response;
 			} catch (error) {
+				const stopForStorage = (storage: QuotaStorageError) => new ProviderError({
+					instance: instance.id, code: "invalidRequest", message: storage.message, quotaStorageError: storage,
+					attempts, skipped: options.skipped, unattempted: skipsOf(candidates.slice(dispatched ? tried : tried - 1)),
+				});
+				if (error instanceof QuotaStorageError) throw stopForStorage(error);
 				const failure = toProviderError(instance.id, error);
 				// 取消不是供应商失败：已发生的尝试照常带出，取消本身只报一次。
-				if (failure.code === "aborted" || options.signal?.aborted) {
+				if (!failure.quotaStorageError && (failure.code === "aborted" || options.signal?.aborted)) {
 					const remaining = candidates.slice(dispatched ? tried : tried - 1);
 					throw abortedRequest(instance.id, skipsOf(remaining), attempts, options.skipped);
 				}
-				const hop: ProviderAttempt = {
-					stage: dispatched ? "request" : spec ? "prepare" : "build",
-					instance: instance.id,
-					provider: instance.preset.id,
-					code: failure.code,
-					status: failure.status,
-					message: failure.message,
-				};
-				attempts.push(hop);
-				this.onInstanceFailure?.(hop);
+				if (failure.code !== "aborted") {
+					const hop: ProviderAttempt = {
+						stage: dispatched ? "request" : spec ? "prepare" : "build",
+						instance: instance.id, provider: instance.preset.id,
+						code: failure.code, status: failure.status, message: failure.message,
+					};
+					attempts.push(hop);
+					this.onInstanceFailure?.(hop);
+				}
+				if (failure.quotaStorageError) throw stopForStorage(failure.quotaStorageError);
 				lastError = failure;
 				if (!this.shouldContinue(instance, failure)) break;
 			}
@@ -468,6 +476,10 @@ export class HttpClient {
 				key = picked.key;
 				reservation = picked.reservation;
 			} catch (error) {
+				if (error instanceof QuotaStorageError) {
+					if (lastError) throw new ProviderError({ ...lastError, message: lastError.message, quotaStorageError: error });
+					throw error;
+				}
 				if (error instanceof KeyPoolExhausted && quotaBlocked.size > 0 && !lastError && instance.keyQuota) {
 					throw new ProviderError({
 						instance: instance.id,
@@ -479,7 +491,7 @@ export class HttpClient {
 			}
 
 			let sameKeyRetries = 0;
-			let settled = false;
+			let settlementStarted = false;
 			try {
 				for (;;) {
 					let response: ProviderResponse;
@@ -498,21 +510,26 @@ export class HttpClient {
 						}
 
 						// 超时时请求可能已到达上游并计费，保守计入额度；其他明确未计费错误释放预占。
-						settled = true;
-						if (failure.code === "timeout") reservation?.commit();
-						else reservation?.release();
+						settlementStarted = true;
+						try {
+							if (failure.code === "timeout") reservation?.commit();
+							else reservation?.release();
+						} catch (storage) {
+							if (!(storage instanceof QuotaStorageError)) throw storage;
+							throw new ProviderError({ ...failure, message: failure.message, quotaStorageError: storage });
+						}
 
 						if (!pool || !ROTATABLE.has(failure.code)) throw failure;
 						break;
 					}
 
 					if (pool && key !== undefined) pool.markSuccess(key);
-					settled = true;
+					settlementStarted = true;
 					reservation?.commit();
 					return response;
 				}
 			} finally {
-				if (!settled) reservation?.release();
+				if (!settlementStarted) reservation?.release();
 			}
 		}
 	}
@@ -532,12 +549,7 @@ export class HttpClient {
 				attempted.add(key);
 				return { key };
 			}
-			let reservation: QuotaReservation | undefined;
-			try {
-				reservation = this.usage.tryReserve(instance.preset.id, key, instance.keyQuota);
-			} catch (error) {
-				throw invalidRequest(instance.id, errorMessage(error));
-			}
+			const reservation = this.usage.tryReserve(instance.preset.id, key, instance.keyQuota);
 			if (reservation) {
 				attempted.add(key);
 				return { key, reservation };

@@ -7,6 +7,7 @@
 - 搜索会在请求前跳过不能兑现域名过滤或 Markdown 正文的实例。xAI 不再截断超过 5 个域名的列表；带域名过滤的请求会跳过固定启用 `x_search` 的实例。
 - `web-fetch` 保留 Tavily 原生纯文本，只转换 Markdown。`json` 和 `links` 序列化后超过 12,000 字符会报本地输出错误，不返回残缺内容或切换供应商。
 - `failover.maxAttempts` 默认 3，不再用当前链长校验；超时默认在 `stopOn` 中。Cloudflare 按实际端点检查账号，缺账号的操作不发请求。`limits.maxPages` 保留为配置字段，三个工具都不使用。
+- 多个进程共用同一 `search-usage.json` 时，发送前在 SQLite 旁文件锁内持久预占。崩溃后保守占用至周期结束，旧计数保留；本地结算失败不重发请求。
 
 ## 0.1.1
 
