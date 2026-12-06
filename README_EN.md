@@ -31,7 +31,7 @@ Connect multiple search and scraping services behind one interface with automati
 | DeepSeek | `deepseek` | Yes | Yes | No | Official Search and Fetch endpoints |
 | xAI | `xai` | Yes | No | No | Responses API `web_search`; set `xSearch: true` on an instance to also enable `x_search` |
 
-`web-fetch` supports `markdown` (default), `text`, `html`, `json`, and `links`. Responses longer than 12,000 characters are truncated with a marker.
+`web-fetch` limits the returned content to 12,000 characters (JavaScript string length). Oversized `markdown`, `text`, and `html` responses return a marked preview. `json` and `links` are returned only in full: exceeding the limit after serialization produces a local output error without retrying or switching providers.
 
 ## Installation
 
@@ -149,7 +149,7 @@ Remove `instance` and `chain` from existing tool calls; both inputs are rejected
 | Parameter | Description |
 | --- | --- |
 | `url` | Required HTTP(S) URL to fetch |
-| `format` | `markdown` (default), `text`, `html`, `json`, `links`. `text` is fulfilled by Tavily's native `format=text`; other instances fetch markdown and convert locally; `html` / `json` / `links` are fulfilled only by Firecrawl and Cloudflare, other instances on the chain are skipped |
+| `format` | `markdown` (default), `text`, `html`, `json`, `links`. Tavily's native text preserves literal Markdown characters and whitespace; Markdown returned by other instances is converted locally when `text` is requested; `html` / `json` / `links` are fulfilled only by Firecrawl and Cloudflare, other instances on the chain are skipped |
 | `schema` | JSON scrape schema; treated as `json` when given alone. Firecrawl and Cloudflare only |
 | `provider` | Optional: `tavily`, `exa`, `firecrawl`, `deepseek`, `cloudflare`, `anysearch` |
 

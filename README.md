@@ -31,7 +31,7 @@
 | DeepSeek | `deepseek` | 支持 | 支持 | 不支持 | 支持官方 Search 与 Fetch 接口 |
 | xAI | `xai` | 支持 | 不支持 | 不支持 | 基于 Responses API `web_search`，实例配置 `xSearch: true` 时固定附加 `x_search` |
 
-`web-fetch` 支持输出 `markdown`（默认）、`text`、`html`、`json` 与 `links`；超过 12,000 字符的正文会自动截断并附带提示。
+`web-fetch` 的正文输出上限为 12,000 字符（按 JavaScript 字符串长度计算）。`markdown`、`text`、`html` 超限时返回带截断提示的预览；`json` 和 `links` 只返回完整结果，序列化后超限会报本地输出错误，不重试或切换供应商。
 
 ## 安装
 
@@ -149,7 +149,7 @@ pi -e .
 | 参数 | 说明 |
 | --- | --- |
 | `url` | 必填，要抓取的 HTTP(S) 地址 |
-| `format` | `markdown`（默认）、`text`、`html`、`json`、`links`。`text` 由 Tavily 原生 `format=text` 兑现，其余实例抓 markdown 再本地转换；`html` / `json` / `links` 仅 Firecrawl 与 Cloudflare 兑现，链上其余实例跳过 |
+| `format` | `markdown`（默认）、`text`、`html`、`json`、`links`。Tavily 的原生纯文本保留字面 Markdown 符号和空白；其他实例返回的 Markdown 在请求 `text` 时转为纯文本；`html` / `json` / `links` 仅 Firecrawl 与 Cloudflare 兑现，链上其余实例跳过 |
 | `schema` | JSON 抓取结构；单独出现时当作 `json`。仅 Firecrawl、Cloudflare |
 | `provider` | 可选：`tavily`、`exa`、`firecrawl`、`deepseek`、`cloudflare`、`anysearch` |
 

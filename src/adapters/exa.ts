@@ -146,7 +146,7 @@ export const exaAdapter: SearchAdapter = {
 	mapExtract(response: ProviderResponse): ExtractOutput {
 		const data = asRecord(response.data) ?? {};
 		const first = asRecord(asArray(data.results)[0]) ?? {};
-		return { title: asString(first.title), content: asString(first.text) ?? "" };
+		return { format: "markdown", title: asString(first.title), content: asString(first.text) ?? "" };
 	},
 
 	unsupportedExtract: markdownOnlyExtract,

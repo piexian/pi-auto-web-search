@@ -1,5 +1,5 @@
 import { callableInstance, type LoadedConfig, type ResolvedInstance } from "./config.ts";
-import { ProviderError, type HttpClient, type ProviderAttempt, type RateLimitInfo } from "./http.ts";
+import { ProviderError, type HttpClient, type ProviderAttempt, type ProviderSkip, type RateLimitInfo } from "./http.ts";
 import type { KeyState } from "./key-pool.ts";
 import type { PresetId } from "./presets.ts";
 import { ADAPTERS } from "./adapters/index.ts";
@@ -77,6 +77,8 @@ export interface ExtractRequest extends ServiceRoute {
 export interface ExtractResponse extends RouteDiagnostics {
 	url: string;
 	title?: string;
+	format: FetchOutputFormat;
+	unattempted: ProviderSkip[];
 	content: string;
 	instance: string;
 	providerUsed: PresetId;
@@ -121,6 +123,20 @@ export class ToolRequestError extends ProviderError {
 
 function requestError(reason: string, detail = reason): ToolRequestError {
 	return new ToolRequestError(`参数错误：${reason}`, detail);
+}
+
+/** markdown 转纯文本：去掉标题、强调、链接与代码围栏标记，保留正文。 */
+function toPlainText(markdown: string): string {
+	return markdown
+		.replace(/```[^\n]*\n([\s\S]*?)```/g, "$1")
+		.replace(/!\[([^\]]*)\]\([^)]*\)/g, "$1")
+		.replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")
+		.replace(/^\s{0,3}#{1,6}\s+/gm, "")
+		.replace(/(\*\*|__)(.*?)\1/g, "$2")
+		.replace(/`([^`]*)`/g, "$1")
+		.replace(/^\s*>\s?/gm, "")
+		.replace(/\n{3,}/g, "\n\n")
+		.trim();
 }
 
 function normalizeUrl(raw: string): string {
@@ -270,10 +286,7 @@ export class SearchService {
 
 	async extract(request: ExtractRequest): Promise<ExtractResponse> {
 		const url = normalizeUrl(request.url);
-		const format: FetchOutputFormat =
-			request.schema !== undefined && request.format === undefined
-				? "json"
-				: (request.format ?? "markdown");
+		const format = request.format ?? (request.schema === undefined ? "markdown" : "json");
 		if (format === "json" && request.schema === undefined) {
 			throw requestError("format json 需要 schema");
 		}
@@ -295,16 +308,19 @@ export class SearchService {
 		);
 		const instance = this.instanceOf(response.instance);
 		const output = this.adapterFor(instance).mapExtract(response, params);
+		const attempts = response.attempts ?? [];
 		return {
 			url,
 			title: output.title,
-			content: output.content,
+			format,
+			content: format === "text" && output.format === "markdown" ? toPlainText(output.content) : output.content,
 			instance: instance.id,
 			providerUsed: instance.preset.id,
 			degraded: response.degraded === true,
 			notes: [],
 			skipped,
-			attempts: response.attempts ?? [],
+			attempts,
+			unattempted: chain.slice(attempts.length + 1).map((id) => ({ instance: id, provider: this.instanceOf(id).preset.id })),
 			requestId: response.requestId,
 			rateLimit: response.rateLimit,
 		};

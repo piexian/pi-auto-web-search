@@ -12,12 +12,12 @@ import {
 	readOAuthToken,
 	type OAuthToken,
 } from "./cloudflare-oauth.ts";
-import { HttpClient, ProviderError, type ProviderAttempt } from "./http.ts";
+import { HttpClient, ProviderError, type ProviderAttempt, type ProviderSkip } from "./http.ts";
 import { formatInstanceQuotaSummary, UsageStore } from "./key-quota.ts";
 import { SearchService, ToolRequestError, type ExtractResponse, type MapResponse, type SearchResponse } from "./search-service.ts";
 import { openSearchPanel, runCloudflareLogin, runCloudflareLogout } from "./settings-ui.ts";
 import { ADAPTERS } from "./adapters/index.ts";
-import type { AdapterCapabilities, MapLink, SearchResult } from "./adapters/types.ts";
+import { FETCH_FORMATS, type AdapterCapabilities, type MapLink, type SearchResult } from "./adapters/types.ts";
 
 /** 单条摘要在工具输出里的上限，避免把长正文全部塞回模型上下文。 */
 const SNIPPET_CHARS = 400;
@@ -25,13 +25,8 @@ const SNIPPET_CHARS = 400;
 /** contents 为 markdown 时单条结果的正文上限。 */
 const CONTENT_CHARS = 2_000;
 
-/** 抓取正文上限；超出部分截断并在结果里标注。 */
+/** 公共抓取正文预算；结构化内容必须能完整返回。 */
 const FETCH_CHARS = 12_000;
-
-/** 工具支持的搜索与抓取结果格式。 */
-const FETCH_FORMATS = ["markdown", "text", "html", "json", "links"] as const;
-
-type FetchFormat = (typeof FETCH_FORMATS)[number];
 
 /** 配置文件路径：默认 ~/.pi/agent/search.json，PI_SEARCH_CONFIG 供测试与临时配置覆盖。 */
 export function resolveConfigPath(env: NodeJS.ProcessEnv = process.env): string {
@@ -413,8 +408,7 @@ export function failureText(error: unknown, configPath: string): string {
 		return `读取配置或请求失败：${messageOf(error)}。运行 /search 查看实例状态（${configPath}）`;
 	}
 	const summary = error.code === "aborted" && error.instance ? `请求已取消：${error.instance}` : error.message;
-	const parts = [error.attempts.length > 0 && error.code !== "aborted" ? "请求失败" : summary, ...localDiagnostics(error)];
-	if (error.unattempted.length > 0) parts.push(`未尝试：${error.unattempted.map((item) => item.instance).join("、")}`);
+	const parts = [error.attempts.length > 0 && error.code !== "aborted" ? "请求失败" : summary, ...localDiagnostics(error, error.unattempted)];
 	if (error.requestId) parts.push(`请求 ${error.requestId}`);
 	if (error.retryAfter !== undefined) parts.push(`建议 ${error.retryAfter}s 后重试`);
 	const text = parts.join("；");
@@ -425,11 +419,13 @@ export function failureText(error: unknown, configPath: string): string {
 }
 
 /** 实例级记录只供本地详情、面板和命令使用。 */
-function localDiagnostics(trace: { skipped: string[]; attempts: ProviderAttempt[] }): string[] {
-	return [...trace.skipped, ...trace.attempts.map((hop) => {
+function localDiagnostics(trace: { skipped: string[]; attempts: ProviderAttempt[] }, remaining: ProviderSkip[] = []): string[] {
+	const lines = [...trace.skipped, ...trace.attempts.map((hop) => {
 		const state = hop.stage === "request" ? "请求失败" : "请求前跳过";
 		return `${state}：${hop.instance}（${hop.provider}）${failureLabel(hop.code, hop.status)}：${hop.message}`;
 	})];
+	if (remaining.length > 0) lines.push(`未尝试：${remaining.map((item) => item.instance).join("、")}`);
+	return lines;
 }
 
 /** 公共错误只使用已知分类和供应商元数据，不复用上游消息或本地诊断。 */
@@ -452,14 +448,16 @@ function publicErrorMessage(error: unknown): string {
 }
 
 function publicFailure(error: unknown) {
-	const message = publicErrorMessage(error);
-	const hops = error instanceof ProviderError ? error.attempts : [];
+	const failure = error instanceof ProviderError ? error : undefined;
+	return failureResult(publicErrorMessage(error), failure?.attempts ?? [], failure?.unattempted ?? [], failure?.code === "aborted");
+}
+
+function failureResult(message: string, hops: ProviderAttempt[], remaining: ProviderSkip[], cancelled = false) {
 	const attempts = hops.filter((hop) => hop.stage === "request").map((hop) => ({
 		provider: hop.provider, code: hop.code, ...(hop.status === undefined ? {} : { status: hop.status }),
 	}));
-	const unattempted = [...hops.filter((hop) => hop.stage !== "request"), ...(error instanceof ProviderError ? error.unattempted : [])]
+	const unattempted = [...hops.filter((hop) => hop.stage !== "request"), ...remaining]
 		.map(({ provider }) => ({ provider }));
-	const cancelled = error instanceof ProviderError && error.code === "aborted";
 	const chain = attempts.map((hop) => `${hop.provider} ${failureLabel(hop.code, hop.status)}`).join(" → ");
 	return {
 		content: [{ type: "text" as const, text: chain && !cancelled ? `${message}；尝试链：${chain}` : message }],
@@ -480,20 +478,6 @@ function clip(text: string, limit: number): string {
 /** 秒级与毫秒级的时长写法。 */
 function formatDuration(elapsedMs: number): string {
 	return elapsedMs < 1_000 ? `${elapsedMs} ms` : `${(elapsedMs / 1_000).toFixed(1)} s`;
-}
-
-/** markdown 转纯文本：去掉标题、强调、链接与代码围栏标记，保留正文。 */
-function toPlainText(markdown: string): string {
-	return markdown
-		.replace(/```[^\n]*\n([\s\S]*?)```/g, "$1")
-		.replace(/!\[([^\]]*)\]\([^)]*\)/g, "$1")
-		.replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")
-		.replace(/^\s{0,3}#{1,6}\s+/gm, "")
-		.replace(/(\*\*|__)(.*?)\1/g, "$2")
-		.replace(/`([^`]*)`/g, "$1")
-		.replace(/^\s*>\s?/gm, "")
-		.replace(/\n{3,}/g, "\n\n")
-		.trim();
 }
 
 /** 单条站点地图链接的 JSON 形态，作为 structuredContent 的一部分。 */
@@ -579,11 +563,12 @@ function searchSummary(details: SearchDetails, theme: Theme, expanded: boolean):
 
 /** 抓取结果的 TUI 摘要：实例、供应商、字符数、耗时。 */
 function fetchSummary(details: FetchDetails, theme: Theme, expanded: boolean): string {
-	if (details.error) return theme.fg("error", `失败：${details.error}`);
+	if (details.error && !details.providerUsed) return theme.fg("error", `失败：${details.error}`);
 	let text =
 		theme.fg("accent", details.instance) +
 		theme.fg("dim", `（${details.providerUsed}） · ${details.chars} 字符 · ${formatDuration(details.elapsedMs)}`);
 	if (details.degraded) text += theme.fg("warning", " · 已切换");
+	if (details.error) text += theme.fg("error", ` · ${details.error}`);
 	if (expanded && details.title) text += `\n${theme.fg("muted", details.title)}`;
 	if (expanded && details.diagnostics?.length) text += `\n${details.diagnostics.join("\n")}`;
 	return text;
@@ -677,12 +662,12 @@ export function createSearchTool(runtime: SearchRuntime): ToolDefinition<typeof 
 	};
 }
 
-/** 抓取工具：支持 markdown、text、html、json、links，正文截断后返回。 */
+/** 抓取工具：文本可返回预览，结构化内容只完整返回。 */
 export function createFetchTool(runtime: SearchRuntime): ToolDefinition<typeof fetchParameters, FetchDetails> {
 	return {
 		name: "web-fetch",
 		label: "Web Fetch",
-		description: "抓取单个网页正文，默认返回实时 Markdown，也可转为纯文本，或按 html / json / links 提取；支持多实例自动故障切换。",
+		description: `抓取单个网页正文，支持多实例自动故障切换。markdown、text 和 html 超过 ${FETCH_CHARS} 字符时返回预览；json 和 links 必须完整返回。`,
 		promptSnippet: "Fetch a web page as markdown, text, html, json, or links",
 		promptGuidelines: [PROVIDER_GUIDELINE],
 		prepareArguments: (args) => fetchRouting.prepareArguments(args, fetchParameters),
@@ -693,33 +678,41 @@ export function createFetchTool(runtime: SearchRuntime): ToolDefinition<typeof f
 
 			try {
 				fetchRouting.checkInput(params, fetchParameters);
-				const format: FetchFormat = params.schema !== undefined && params.format === undefined
-					? "json"
-					: (params.format ?? "markdown");
 				const service = configuredService(runtime);
 				const response = await service.extract({
 					url: params.url,
-					format,
+					format: params.format,
 					provider: params.provider,
 					signal,
 					...(params.schema === undefined ? {} : { schema: params.schema }),
 				});
-				const body = format === "text" ? toPlainText(response.content) : response.content;
-				const truncated = body.length > FETCH_CHARS;
+				runtime.recordSuccess(response.instance);
+				const { content: body, format } = response;
+				const overBudget = body.length > FETCH_CHARS;
+				const structured = format === "json" || format === "links";
+				const exceedsStructuredLimit = overBudget && structured;
+				const truncated = overBudget && !structured;
 				const content = truncated ? body.slice(0, FETCH_CHARS) : body;
 				const elapsedMs = Date.now() - started;
-				runtime.recordSuccess(response.instance);
+				const details: FetchDetails = {
+					diagnostics: localDiagnostics(response, exceedsStructuredLimit ? response.unattempted : []),
+					instance: response.instance,
+					providerUsed: response.providerUsed,
+					chars: content.length,
+					elapsedMs,
+					degraded: response.degraded,
+					...(response.title === undefined ? {} : { title: response.title }),
+				};
+				if (exceedsStructuredLimit) {
+					const message = `本地输出超限：${format} 正文有 ${body.length} 个字符，超过 ${FETCH_CHARS} 字符上限，无法完整返回`;
+					return {
+						...failureResult(message, response.attempts, response.unattempted),
+						details: { ...details, error: message },
+					};
+				}
 				return {
 					content: [{ type: "text", text: fetchText(response, content, truncated) }],
-					details: {
-						diagnostics: localDiagnostics(response),
-						instance: response.instance,
-						providerUsed: response.providerUsed,
-						chars: content.length,
-						elapsedMs,
-						degraded: response.degraded,
-						...(response.title === undefined ? {} : { title: response.title }),
-					},
+					details,
 					structuredContent: {
 						url: response.url,
 						providerUsed: response.providerUsed,

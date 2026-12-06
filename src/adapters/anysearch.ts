@@ -92,7 +92,7 @@ export const anysearchAdapter: SearchAdapter = {
 
 	mapExtract(response: ProviderResponse): ExtractOutput {
 		const data = envelope(response);
-		return { title: asString(data.title), content: asString(data.content) ?? "" };
+		return { format: "markdown", title: asString(data.title), content: asString(data.content) ?? "" };
 	},
 
 	unsupportedExtract: markdownOnlyExtract,

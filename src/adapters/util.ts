@@ -1,7 +1,7 @@
 import type { ErrorClass, ResolvedInstance } from "../config.ts";
 import { ProviderError, type ProviderResponse } from "../http.ts";
 import type { PresetId } from "../presets.ts";
-import type { ExtractParams, SearchParams, SearchQuality, SourceMode, Topic } from "./types.ts";
+import type { ExtractParams, FetchOutputFormat, SearchParams, SearchQuality, SourceMode, Topic } from "./types.ts";
 
 export function asRecord(value: unknown): Record<string, unknown> | undefined {
 	return typeof value === "object" && value !== null && !Array.isArray(value)
@@ -64,7 +64,12 @@ export function rejectNoMap(instanceId: string, preset: string): never {
 	});
 }
 
-/** markdown 与 text 都视为可兑现；text 由工具层从 markdown 转出。其余 format 原样交给 search-service 裁链。 */
+/** 没有原生纯文本的多格式抓取接口用 Markdown 兑现 text。 */
+export function markdownForText(format: FetchOutputFormat) {
+	return format === "text" ? "markdown" : format;
+}
+
+/** 只返回 Markdown 的接口也能满足 text 请求，其他格式在预筛时跳过。 */
 export function markdownOnlyExtract(params: ExtractParams): string[] {
 	return params.format === "markdown" || params.format === "text" ? [] : [params.format];
 }

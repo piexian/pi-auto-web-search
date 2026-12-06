@@ -93,7 +93,7 @@ export const deepseekAdapter: SearchAdapter = {
 
 	mapExtract(response: ProviderResponse): ExtractOutput {
 		const data = asRecord(response.data) ?? {};
-		return { title: asString(data.title), content: asString(data.content) ?? "" };
+		return { format: "markdown", title: asString(data.title), content: asString(data.content) ?? "" };
 	},
 
 	unsupportedExtract: markdownOnlyExtract,

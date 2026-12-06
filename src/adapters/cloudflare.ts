@@ -1,7 +1,7 @@
 import type { ResolvedInstance } from "../config.ts";
 import type { ProviderResponse, RequestSpec } from "../http.ts";
 import type { ExtractOutput, ExtractParams, SearchAdapter, SearchHit, SearchOutput, SearchParams } from "./types.ts";
-import { asArray, asRecord, asString, businessFailure, countryGapNote, qualityGapNote, rejectNoMap, rejectUnsupported, sourceModeGapNote, topicGapNote } from "./util.ts";
+import { asArray, asRecord, asString, businessFailure, countryGapNote, markdownForText, qualityGapNote, rejectNoMap, rejectUnsupported, sourceModeGapNote, topicGapNote } from "./util.ts";
 
 const MAX_RESULTS = 10;
 
@@ -10,7 +10,6 @@ const GATEWAY_ID = "default";
 
 const EXTRACT_PATH = {
 	markdown: "markdown",
-	text: "markdown",
 	html: "content",
 	json: "json",
 	links: "links",
@@ -112,7 +111,7 @@ export const cloudflareAdapter: SearchAdapter = {
 		if (params.format === "json") {
 			body.response_format = { type: "json_schema", json_schema: params.schema };
 		}
-		return { instance, path: EXTRACT_PATH[params.format], method: "POST", body };
+		return { instance, path: EXTRACT_PATH[markdownForText(params.format)], method: "POST", body };
 	},
 
 	checkExtract(response: ProviderResponse, params: ExtractParams): void {
@@ -122,7 +121,8 @@ export const cloudflareAdapter: SearchAdapter = {
 	},
 
 	mapExtract(response: ProviderResponse, params: ExtractParams): ExtractOutput {
-		return { content: extractContent(resultOf(response), params) ?? "" };
+		const format = markdownForText(params.format);
+		return { format, content: extractContent(resultOf(response), params) ?? "" };
 	},
 
 	/** 已兑现 markdown、html、json 与 links，不按格式裁链。 */

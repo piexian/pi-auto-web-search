@@ -11,7 +11,7 @@ import type {
 	SearchOutput,
 	SearchParams,
 } from "./types.ts";
-import { asArray, asRecord, asString, businessFailure, exclusiveDomainGaps, qualityGapNote, rejectUnsupported, sourceModeGapNote } from "./util.ts";
+import { asArray, asRecord, asString, businessFailure, exclusiveDomainGaps, markdownForText, qualityGapNote, rejectUnsupported, sourceModeGapNote } from "./util.ts";
 
 const MAX_RESULTS = 100;
 
@@ -144,7 +144,7 @@ export const firecrawlAdapter: SearchAdapter = {
 		const formats =
 			params.format === "json"
 				? [{ type: "json", schema: params.schema }]
-				: [params.format === "text" ? "markdown" : params.format];
+				: [markdownForText(params.format)];
 		return { instance, path: "scrape", method: "POST", body: { url: params.url, formats, maxAge: 0 } };
 	},
 
@@ -158,7 +158,8 @@ export const firecrawlAdapter: SearchAdapter = {
 	mapExtract(response: ProviderResponse, params: ExtractParams): ExtractOutput {
 		const data = envelope(response);
 		const metadata = asRecord(data.metadata) ?? {};
-		return { title: asString(metadata.title), content: extractContent(data, params) ?? "" };
+		const format = markdownForText(params.format);
+		return { format, title: asString(metadata.title), content: extractContent(data, params) ?? "" };
 	},
 
 	/** 已兑现 markdown、html、json 与 links，不按格式裁链。 */

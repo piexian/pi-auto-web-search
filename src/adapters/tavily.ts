@@ -44,6 +44,12 @@ function hitOf(value: unknown, params: SearchParams): SearchHit | undefined {
 	return hit;
 }
 
+function extractedBody(data: Record<string, unknown>, params: ExtractParams): string | undefined {
+	const raw = asRecord(asArray(data.results)[0])?.raw_content;
+	if (params.format === "text") return typeof raw === "string" && raw.length > 0 ? raw : undefined;
+	return asString(raw);
+}
+
 /** Tavily：Bearer 鉴权，search 与 extract 都是 POST；结果字段见官方 API 参考。 */
 export const tavilyAdapter: SearchAdapter = {
 	preset: "tavily",
@@ -99,7 +105,7 @@ export const tavilyAdapter: SearchAdapter = {
 		return { instance, path: "extract", method: "POST", body };
 	},
 
-	checkExtract(response: ProviderResponse): void {
+	checkExtract(response: ProviderResponse, params: ExtractParams): void {
 		const data = asRecord(response.data);
 		if (!data) throw businessFailure(response, "tavily 响应格式无法解析");
 
@@ -110,14 +116,13 @@ export const tavilyAdapter: SearchAdapter = {
 			const reason = asString(first?.error) ?? "未知原因";
 			throw businessFailure(response, `tavily 提取失败：${url}（${reason}）`, "network");
 		}
-		const raw = asString(asRecord(asArray(data.results)[0])?.raw_content);
-		if (!raw) throw businessFailure(response, "tavily 提取未返回正文", "network");
+		if (extractedBody(data, params) === undefined) throw businessFailure(response, "tavily 提取未返回正文", "network");
 	},
 
-	mapExtract(response: ProviderResponse): ExtractOutput {
+	mapExtract(response: ProviderResponse, params: ExtractParams): ExtractOutput {
 		const data = asRecord(response.data) ?? {};
-		const content = asString(asRecord(asArray(data.results)[0])?.raw_content) ?? "";
-		return { content };
+		const format = params.format === "text" ? "text" : "markdown";
+		return { format, content: extractedBody(data, params) ?? "" };
 	},
 
 	unsupportedExtract(params) {
