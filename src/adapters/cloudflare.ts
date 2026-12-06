@@ -16,13 +16,14 @@ const EXTRACT_PATH = {
 	links: "links",
 } as const;
 
-/** 域名、时间与答案过滤都没有对应请求字段。 */
+/** Web Search 返回网页摘要，不返回 Markdown 正文。 */
 function unsupportedParams(params: SearchParams): string[] {
 	const names: string[] = [];
 	if (params.domains?.length) names.push("domains");
 	if (params.excludeDomains?.length) names.push("excludeDomains");
 	if (params.freshness) names.push("freshness");
 	if (params.answer) names.push("answer");
+	if (params.contents === "markdown") names.push("contents=markdown");
 	return names;
 }
 

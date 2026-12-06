@@ -123,6 +123,9 @@ pi -e .
 
 #### 跨供应商参数映射
 
+- **域名过滤**：Firecrawl、xAI 和腾讯云不支持同时使用 `domains` 和 `excludeDomains`。xAI 每个列表最多 5 个域名，不会截断；腾讯云最多包含 1 个或排除 5 个。请求带有任一域名列表时，工具会跳过启用 `xSearch` 的 xAI 实例，因为 X 搜索不支持网站域名过滤；链内未启用 `xSearch` 的实例仍可用。
+- **搜索正文**：`contents=markdown` 会跳过只返回网页摘要的 Cloudflare Web Search，不会额外发起抓取。以上硬条件都在发送请求前检查。
+
 - **搜索质量（`quality`）**：
 
   | `quality` | Exa `type` | Tavily `search_depth` | xAI `reasoning.effort` |

@@ -105,6 +105,29 @@ test("域名过滤放进 web_search 工具，模型可用实例配置覆盖", as
 	});
 });
 
+test("点名 xAI 时跳过启用 x_search 的实例，另一个实例完整发送 5 个域名", async (t) => {
+	const server = await startMockServer((_request, response) => sendJson(response, 200, RESPONSE_BODY));
+	t.after(() => server.close());
+	const search = service(config([
+		xai(`${server.base}/with-x`, { id: "with-x", xSearch: true }),
+		xai(`${server.base}/web-only`, { id: "web-only" }),
+	], { defaultChain: ["with-x", "web-only"] }));
+	const domains = Array.from({ length: 5 }, (_, index) => `site${index}.example`);
+	for (const [field, filter] of [["domains", "allowed_domains"], ["excludeDomains", "excluded_domains"]] as const) {
+		const result = await search.search({ query: "q", provider: "xai", [field]: domains });
+		assert.equal(result.instance, "web-only");
+		assert.equal(result.degraded, false);
+		const body = server.requests.at(-1)?.json as Record<string, unknown>;
+		assert.deepEqual(body.tools, [{ type: "web_search", filters: { [filter]: domains } }]);
+	}
+	assert.deepEqual(server.requests.map(({ path }) => path), ["/web-only/v1/responses", "/web-only/v1/responses"]);
+
+	const unfiltered = await search.search({ query: "q", provider: "xai" });
+	assert.equal(unfiltered.instance, "with-x");
+	const body = server.requests.at(-1)?.json as Record<string, unknown>;
+	assert.deepEqual(body.tools, [{ type: "web_search" }, { type: "x_search" }]);
+});
+
 test("401 保留状态码与上游消息", async (t) => {
 	const server = await startMockServer((request, response) =>
 		sendJson(response, 401, { error: { message: "Invalid API key", type: "authentication_error" } }, {

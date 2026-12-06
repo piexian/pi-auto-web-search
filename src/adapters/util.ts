@@ -1,7 +1,7 @@
 import type { ErrorClass, ResolvedInstance } from "../config.ts";
 import { ProviderError, type ProviderResponse } from "../http.ts";
 import type { PresetId } from "../presets.ts";
-import type { ExtractParams, SearchQuality, SourceMode, Topic } from "./types.ts";
+import type { ExtractParams, SearchParams, SearchQuality, SourceMode, Topic } from "./types.ts";
 
 export function asRecord(value: unknown): Record<string, unknown> | undefined {
 	return typeof value === "object" && value !== null && !Array.isArray(value)
@@ -36,7 +36,12 @@ export function businessFailure(
 	});
 }
 
-/** 显式指定实例时不经链过滤，在请求构造处拦住该供应商兑现不了的参数。 */
+/** 仅用于不能同时接收包含和排除列表的搜索接口。 */
+export function exclusiveDomainGaps(params: SearchParams): string[] {
+	return params.domains?.length && params.excludeDomains?.length ? ["domains 与 excludeDomains 同时使用"] : [];
+}
+
+/** 请求构造与服务预筛使用同一份不支持参数清单。 */
 export function rejectUnsupported(
 	instance: ResolvedInstance,
 	preset: PresetId,

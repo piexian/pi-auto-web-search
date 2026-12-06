@@ -237,7 +237,7 @@ export class SearchService {
 		const { chain, skipped } = this.resolveChain(
 			request,
 			"web-search",
-			(instance) => this.adapterFor(instance).unsupported(params),
+			(instance) => this.adapterFor(instance).unsupported(params, instance),
 		);
 		const response = await this.client.execute(
 			chain,

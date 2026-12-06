@@ -123,6 +123,9 @@ Remove `instance` and `chain` from existing tool calls; both inputs are rejected
 
 #### Cross-provider parameter mapping
 
+- **Domain filters:** Firecrawl, xAI, and Tencent cannot combine `domains` with `excludeDomains`. xAI accepts up to five domains in either list without truncation; Tencent accepts one included domain or up to five excluded domains. When a domain filter is set, xAI instances with `xSearch` enabled are skipped because X results cannot be filtered by website domain. Other xAI instances on the chain remain eligible.
+- **Search content:** `contents=markdown` skips Cloudflare Web Search, which returns page descriptions rather than full text. These requirements are checked before sending a request; no extra fetch is made.
+
 - **Quality (`quality`)**:
 
   | `quality` | Exa `type` | Tavily `search_depth` | xAI `reasoning.effort` |

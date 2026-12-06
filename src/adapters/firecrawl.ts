@@ -1,5 +1,5 @@
 import type { ResolvedInstance } from "../config.ts";
-import { ProviderError, type ProviderResponse, type RequestSpec } from "../http.ts";
+import type { ProviderResponse, RequestSpec } from "../http.ts";
 import type {
 	ExtractOutput,
 	ExtractParams,
@@ -11,16 +11,17 @@ import type {
 	SearchOutput,
 	SearchParams,
 } from "./types.ts";
-import { asArray, asRecord, asString, businessFailure, qualityGapNote, rejectUnsupported, sourceModeGapNote } from "./util.ts";
+import { asArray, asRecord, asString, businessFailure, exclusiveDomainGaps, qualityGapNote, rejectUnsupported, sourceModeGapNote } from "./util.ts";
 
 const MAX_RESULTS = 100;
 
 /** 官方 tbs 的预置时间范围。 */
 const FRESHNESS_TBS = { day: "qdr:d", week: "qdr:w", month: "qdr:m", year: "qdr:y" } as const;
 
-/** 搜索响应里没有 answer 字段。 */
 function unsupportedParams(params: SearchParams): string[] {
-	return params.answer ? ["answer"] : [];
+	const names = exclusiveDomainGaps(params);
+	if (params.answer) names.push("answer");
+	return names;
 }
 
 /** 上游用 success 判成败，错误在 error 与 code 里。 */
@@ -102,13 +103,6 @@ export const firecrawlAdapter: SearchAdapter = {
 
 	buildSearch(instance: ResolvedInstance, params: SearchParams): RequestSpec {
 		rejectUnsupported(instance, "firecrawl", unsupportedParams(params));
-		if (params.domains?.length && params.excludeDomains?.length) {
-			throw new ProviderError({
-				instance: instance.id,
-				code: "invalidRequest",
-				message: "firecrawl 不能同时指定 domains 与 excludeDomains",
-			});
-		}
 
 		const body: Record<string, unknown> = {
 			query: params.query,

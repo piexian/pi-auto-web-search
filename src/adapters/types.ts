@@ -105,8 +105,8 @@ export interface AdapterCapabilities {
 export interface SearchAdapter {
 	readonly preset: PresetId;
 	readonly capabilities: AdapterCapabilities;
-	/** 该供应商无法兑现的搜索参数；search-service 据此跳过实例。 */
-	unsupported(params: SearchParams): string[];
+	/** 当前实例无法兑现的搜索参数；search-service 据此跳过实例。 */
+	unsupported(params: SearchParams, instance: ResolvedInstance): string[];
 	buildSearch(instance: ResolvedInstance, params: SearchParams): RequestSpec;
 	/** HTTP 200 里的业务失败在这里抛 ProviderError。 */
 	checkSearch?(response: ProviderResponse, params: SearchParams): void;

@@ -8,7 +8,7 @@ import type {
 	SearchParams,
 	SourceMode,
 } from "./types.ts";
-import { asArray, asNumber, asRecord, asString, businessFailure, countryGapNote, qualityGapNote, rejectNoMap, rejectUnsupported } from "./util.ts";
+import { asArray, asNumber, asRecord, asString, businessFailure, countryGapNote, exclusiveDomainGaps, qualityGapNote, rejectNoMap, rejectUnsupported } from "./util.ts";
 
 /** SearchPro 只按 10/20 条档位返回，超出 10 条的一律请求 20 条。 */
 const CNT_TIERS = [10, 20] as const;
@@ -31,7 +31,7 @@ function unsupportedParams(params: SearchParams): string[] {
 	const domains = params.domains ?? [];
 	const excluded = params.excludeDomains ?? [];
 	if (domains.length > 1) names.push("多个 domains");
-	if (domains.length > 0 && excluded.length > 0) names.push("domains 与 excludeDomains 同时使用");
+	names.push(...exclusiveDomainGaps(params));
 	if (excluded.length > MAX_EXCLUDE_DOMAINS) names.push(`超过 ${MAX_EXCLUDE_DOMAINS} 个 excludeDomains`);
 	if (params.answer) names.push("answer");
 	if (params.contents === "markdown") names.push("contents=markdown");

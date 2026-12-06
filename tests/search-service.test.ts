@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { resolveConfig, type ConfigFile, type LoadedConfig } from "../src/config.ts";
 import { HttpClient, ProviderError } from "../src/http.ts";
-import { SearchService } from "../src/search-service.ts";
+import { SearchService, ToolRequestError, type SearchRequest } from "../src/search-service.ts";
 import { sendJson, startMockServer } from "./mock-server.ts";
 
 const ENV: NodeJS.ProcessEnv = { KEY_A: "key-a", KEY_B: "key-b", CF_ACCOUNT_ID: "acct-1" };
@@ -57,6 +57,66 @@ const OK_SEARCH = {
 	results: [{ title: "Node.js 26", url: "https://example.com/node", content: "Summary." }],
 	request_id: "req-ok",
 };
+
+test("不能兑现的域名过滤和正文要求在业务请求前筛除", async (t) => {
+	const mixed = { domains: ["allow.example"], excludeDomains: ["deny.example"] };
+	const six = Array.from({ length: 6 }, (_, index) => `site${index}.example`);
+	const cases: {
+		provider: "firecrawl" | "xai" | "cloudflare";
+		params: Pick<SearchRequest, "domains" | "excludeDomains" | "contents">;
+		reason: string;
+		xSearch?: boolean;
+	}[] = [
+		{ provider: "firecrawl", params: mixed, reason: "domains 与 excludeDomains 同时使用" },
+		{ provider: "xai", params: mixed, reason: "domains 与 excludeDomains 同时使用" },
+		{ provider: "xai", params: { domains: six }, reason: "超过 5 个 domains" },
+		{ provider: "xai", params: { excludeDomains: six }, reason: "超过 5 个 excludeDomains" },
+		{ provider: "xai", xSearch: true, params: { domains: mixed.domains }, reason: "同时搜索 X 并按网站域名过滤" },
+		{ provider: "xai", xSearch: true, params: { excludeDomains: mixed.excludeDomains }, reason: "同时搜索 X 并按网站域名过滤" },
+		{ provider: "cloudflare", params: { contents: "markdown" }, reason: "contents=markdown" },
+	];
+	for (const { provider, params, reason, xSearch } of cases) {
+		await t.test(`${provider} ${Object.keys(params).join("+")}：${reason}`, async (t) => {
+			const server = await startMockServer((_request, response) => sendJson(response, 200, {
+				results: [{ title: "Page", url: "https://example.com/page", raw_content: "# Page" }],
+			}));
+			t.after(() => server.close());
+			const preferred = {
+				id: "first", preset: provider, mode: "sdk", baseUrl: `${server.base}/first`,
+				keys: ["${KEY_A}"], accountId: "acct", xSearch,
+			};
+			const search = service(config([preferred, tavily("next", `${server.base}/next`)], {
+				defaultChain: ["first", "next"], failover: { enabled: false },
+			}));
+			const request = { query: "page", ...params };
+			const byProvider = await rejection(search.search({ ...request, provider }));
+			assert.ok(byProvider instanceof ToolRequestError);
+			assert.ok(byProvider.publicMessage.includes(provider) && byProvider.publicMessage.includes(reason));
+			assert.deepEqual(byProvider.attempts, []);
+			const byInstance = await rejection(search.search({ ...request, instance: "first" }));
+			assert.ok(byInstance.message.includes(`实例 first 不支持 ${reason}`));
+			assert.deepEqual(byInstance.attempts, []);
+			const only = service(config([preferred], { defaultChain: ["first"] }));
+			const empty = await rejection(only.search(request));
+			assert.ok(empty instanceof ToolRequestError && empty.publicMessage.includes(reason));
+			assert.deepEqual(empty.attempts, []);
+			assert.equal(server.requests.length, 0);
+
+			const result = await search.search(request);
+			assert.equal(result.instance, "next");
+			assert.equal(result.degraded, false);
+			assert.deepEqual(result.skipped, [`已跳过 first：不支持 ${reason}`]);
+			assert.deepEqual(server.requests.map(({ path }) => path), ["/next/search"]);
+			const body = server.requests[0]?.json as Record<string, unknown>;
+			assert.deepEqual(body.include_domains, params.domains);
+			assert.deepEqual(body.exclude_domains, params.excludeDomains);
+			if (params.contents === "markdown") {
+				assert.equal(body.include_raw_content, true);
+				assert.equal(result.results[0]?.content, "# Page");
+			}
+		});
+	}
+});
 
 test("链上 5xx 后换下一个实例并标记 degraded", async (t) => {
 	const first = await startMockServer((request, response) => sendJson(response, 500, { detail: "boom" }));

@@ -11,7 +11,7 @@ import type {
 	SourceMode,
 	Topic,
 } from "./types.ts";
-import { asArray, asRecord, asString, businessFailure, rejectNoMap, rejectUnsupported } from "./util.ts";
+import { asArray, asRecord, asString, businessFailure, exclusiveDomainGaps, rejectNoMap, rejectUnsupported } from "./util.ts";
 
 /** Responses API 必须带模型名；官方示例用 grok-4.7，实例可用 model 覆盖。 */
 export const DEFAULT_XAI_MODEL = "grok-4.7";
@@ -28,9 +28,15 @@ const QUALITY_EFFORT: Record<SearchQuality, string> = {
 
 const NO_FETCH = "xai 没有独立抓取接口";
 
-/** 没有正文返回，contents 只能取 none；官方没有发布时间字段，freshness 走提示词软约束。 */
-function unsupportedParams(params: SearchParams): string[] {
-	return params.contents !== undefined && params.contents !== "none" ? ["contents"] : [];
+function unsupportedParams(params: SearchParams, instance: ResolvedInstance): string[] {
+	const names = exclusiveDomainGaps(params);
+	const included = params.domains?.length ?? 0;
+	const excluded = params.excludeDomains?.length ?? 0;
+	if (included > MAX_DOMAINS) names.push(`超过 ${MAX_DOMAINS} 个 domains`);
+	if (excluded > MAX_DOMAINS) names.push(`超过 ${MAX_DOMAINS} 个 excludeDomains`);
+	if (instance.xSearch && (included > 0 || excluded > 0)) names.push("同时搜索 X 并按网站域名过滤");
+	if (params.contents !== undefined && params.contents !== "none") names.push("contents");
+	return names;
 }
 
 /** freshness 在官方参数里没有对应字段，只能写进提示词。 */
@@ -69,27 +75,22 @@ function invalid(instance: ResolvedInstance, message: string): ProviderError {
 }
 
 /** 域名过滤放在 web_search 工具的 filters 里，两者官方互斥。 */
-function toolOf(instance: ResolvedInstance, params: SearchParams): Record<string, unknown> {
+function toolOf(params: SearchParams): Record<string, unknown> {
 	const tool: Record<string, unknown> = { type: "web_search" };
-	const domains = params.domains?.slice(0, MAX_DOMAINS);
-	const excluded = params.excludeDomains?.slice(0, MAX_DOMAINS);
-	if (domains?.length && excluded?.length) {
-		throw invalid(instance, "xai 不能同时指定 domains 与 excludeDomains");
-	}
-	if (domains?.length) tool.filters = { allowed_domains: domains };
-	else if (excluded?.length) tool.filters = { excluded_domains: excluded };
+	if (params.domains?.length) tool.filters = { allowed_domains: params.domains };
+	else if (params.excludeDomains?.length) tool.filters = { excluded_domains: params.excludeDomains };
 	return tool;
 }
 
 /** x_search 由实例固定开关决定；域名过滤只作用于 web_search。 */
 function toolsOf(instance: ResolvedInstance, params: SearchParams): Record<string, unknown>[] {
-	const tools: Record<string, unknown>[] = [toolOf(instance, params)];
+	const tools: Record<string, unknown>[] = [toolOf(params)];
 	if (instance.xSearch) tools.push({ type: "x_search" });
 	return tools;
 }
 
 /** 正文在 output 的 output_text 里，来源在 annotations 与 citations 里。 */
-function collect(data: Record<string, unknown>, params: SearchParams): SearchOutput {
+function collect(data: Record<string, unknown>): SearchOutput {
 	const texts: string[] = [];
 	const hits: SearchHit[] = [];
 	const seen = new Set<string>();
@@ -120,11 +121,7 @@ function collect(data: Record<string, unknown>, params: SearchParams): SearchOut
 		addHit(typeof citation === "string" ? citation : asRecord(citation)?.url);
 	}
 
-	const notes: string[] = [];
-	if ((params.domains?.length ?? 0) > MAX_DOMAINS || (params.excludeDomains?.length ?? 0) > MAX_DOMAINS) {
-		notes.push(`xai 每次最多过滤 ${MAX_DOMAINS} 个域名，超出的已忽略`);
-	}
-	return { hits, answer: texts.join("\n\n") || undefined, notes };
+	return { hits, answer: texts.join("\n\n") || undefined };
 }
 
 /** xAI：走 Responses API 的 web_search 工具，返回答案与引用来源。 */
@@ -135,7 +132,7 @@ export const xaiAdapter: SearchAdapter = {
 	unsupported: unsupportedParams,
 
 	buildSearch(instance: ResolvedInstance, params: SearchParams): RequestSpec {
-		rejectUnsupported(instance, "xai", unsupportedParams(params));
+		rejectUnsupported(instance, "xai", unsupportedParams(params, instance));
 
 		const body: Record<string, unknown> = {
 			model: instance.model ?? DEFAULT_XAI_MODEL,
@@ -153,9 +150,9 @@ export const xaiAdapter: SearchAdapter = {
 		}
 	},
 
-	mapSearch(response: ProviderResponse, params: SearchParams): SearchOutput {
+	mapSearch(response: ProviderResponse): SearchOutput {
 		const data = asRecord(response.data) ?? {};
-		return { ...collect(data, params), rateLimit: response.rateLimit };
+		return { ...collect(data), rateLimit: response.rateLimit };
 	},
 
 	buildExtract(instance: ResolvedInstance): RequestSpec {
