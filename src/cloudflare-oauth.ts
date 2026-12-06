@@ -23,6 +23,9 @@ export const DEFAULT_TOKEN_DIR = join(homedir(), ".pi", "agent", "search-oauth")
 /** 旧版全局单令牌文件路径，检测到后按目标实例自动转换。 */
 export const DEFAULT_LEGACY_TOKEN_PATH = join(homedir(), ".pi", "agent", "search-oauth.json");
 
+/** 旧授权的退出目标，与合法实例 ID 不重名。 */
+export const LEGACY_OAUTH_TARGET = "@legacy";
+
 /** 默认配置文件路径，登录后回填 accountId。 */
 export const DEFAULT_CONFIG_PATH = join(homedir(), ".pi", "agent", "search.json");
 
@@ -250,7 +253,7 @@ export function readAllInstanceOAuthTokens(tokenDir: string): Record<string, OAu
 		if (id) ids.add(id);
 	}
 
-	const tokens: Record<string, OAuthToken> = {};
+	const tokens: Record<string, OAuthToken> = Object.create(null);
 	for (const id of [...ids].sort()) {
 		const found = readInstanceOAuthToken(tokenDir, id);
 		if (found) tokens[id] = found.token;
@@ -300,27 +303,64 @@ export function clearInstanceOAuthTokens(tokenDir: string, instanceId: string): 
 	takeInstanceToken(tokenDir, instanceId);
 }
 
-/** 将旧版全局 search-oauth.json 直接转换为各实例独立文件后删除旧文件；损坏或无目标实例时保留原文件。 */
+function ownerOfGrant(tokenDir: string, token: OAuthToken): string | undefined {
+	return Object.entries(readAllInstanceOAuthTokens(tokenDir)).find(([, other]) =>
+		other.access_token === token.access_token || (!!token.refresh_token && other.refresh_token === token.refresh_token),
+	)?.[0];
+}
+
+/** 只有唯一或明确选定的实例能认领旧授权，读回成功后才删除源文件。 */
 export function migrateLegacyOAuthToken(options: {
 	legacyTokenPath: string;
 	tokenDir: string;
 	instanceIds: readonly string[];
+	targetId?: string;
 }): string[] {
-	if (!existsSync(options.legacyTokenPath)) return [];
-	const legacy = readTokenFile(options.legacyTokenPath);
-	if (!legacy) return [];
+	const { legacyTokenPath, tokenDir, targetId } = options;
+	const ids = [...new Set(options.instanceIds)];
+	if (targetId !== undefined && !ids.includes(targetId)) throw new Error(`不是已启用的 OAuth 实例：${targetId}`);
+	const id = targetId ?? (ids.length === 1 ? ids[0] : undefined);
+	if (!id || !existsSync(legacyTokenPath)) return [];
+	assertInstanceId(id);
+	return withOAuthLock(tokenDir, () => {
+		const legacy = readTokenFile(legacyTokenPath);
+		if (!legacy) return [];
+		const files = findInstanceTokenFiles(tokenDir, id);
+		const owner = ownerOfGrant(tokenDir, legacy);
+		if (owner && owner !== id) throw new Error(`旧授权已经由实例 ${owner} 使用，未迁移`);
+		if (files.length > 0) {
+			if (files.length !== 1 || !isDeepStrictEqual(readTokenFile(files[0]!), legacy)) {
+				throw new Error(`实例 ${id} 已有凭据文件，未覆盖，旧文件已保留`);
+			}
+			unlinkSync(legacyTokenPath);
+			return [id];
+		}
+		const target = installToken(tokenDir, id, legacy);
+		try {
+			if (!isDeepStrictEqual(readTokenFile(target), legacy)) throw new Error("迁移后未能读回相同的 OAuth 凭据");
+			unlinkSync(legacyTokenPath);
+		} catch (error) {
+			unlinkIfExists(target);
+			throw error;
+		}
+		return [id];
+	});
+}
 
-	const targets = [...new Set(options.instanceIds)].filter((id) => INSTANCE_ID_RE.test(id));
-	if (targets.length === 0) return [];
-
-	const migrated: string[] = [];
-	for (const id of targets) {
-		if (findInstanceTokenFiles(options.tokenDir, id).length > 0) continue;
-		saveInstanceOAuthToken(options.tokenDir, id, legacy);
-		migrated.push(id);
-	}
-	unlinkIfExists(options.legacyTokenPath);
-	return migrated;
+/** 退出仍在旧文件中的授权，无需创建或启用实例。 */
+export async function logoutLegacyOAuth(options: {
+	legacyTokenPath: string; tokenDir: string; config: CloudflareOAuthConfig; fetch?: typeof globalThis.fetch; revokeUrl?: string;
+}): Promise<LogoutResult> {
+	if (!existsSync(options.legacyTokenPath)) return {};
+	const token = withOAuthLock(options.tokenDir, () => {
+		const stored = readTokenFile(options.legacyTokenPath);
+		if (!stored) throw new Error("无法读取旧版 OAuth 凭据，原文件已保留");
+		const owner = ownerOfGrant(options.tokenDir, stored);
+		if (owner) throw new Error(`旧授权仍由实例 ${owner} 使用，请先完成迁移`);
+		unlinkSync(options.legacyTokenPath);
+		return stored;
+	});
+	return new OAuthHttp(options.fetch).revoke(token, options.config.clientId, options.revokeUrl ?? DEFAULT_REVOKE_URL);
 }
 
 /** 读取指定路径的 OAuth 令牌文件；缺失或损坏时返回 undefined。 */
@@ -466,6 +506,97 @@ function requestIdOf(headers: Headers, body: Record<string, unknown>): string | 
 	return undefined;
 }
 
+class OAuthHttp {
+	private readonly fetchImpl: typeof globalThis.fetch;
+	private readonly timeoutMs: number;
+
+	constructor(fetchImpl = globalThis.fetch, timeoutMs = DEFAULT_TIMEOUT_MS) {
+		this.fetchImpl = fetchImpl;
+		this.timeoutMs = timeoutMs;
+	}
+
+	async revoke(token: OAuthToken | undefined, clientId: string, url: string): Promise<LogoutResult> {
+		let warning: string | undefined;
+		if (token?.refresh_token) {
+			try {
+				await this.postForm(url, {
+					token: token.refresh_token,
+					token_type_hint: "refresh_token",
+					client_id: clientId,
+				});
+			} catch (error) {
+				warning = `撤销授权失败：${errorMessage(error)}`;
+			}
+		}
+		return { token, warning };
+	}
+
+	/** 非 2xx 或带 error 字段的统一错误；消息只保留状态码、错误码与 request_id。 */
+	rejected(
+		code: string,
+		status: number,
+		requestId: string | undefined,
+		body: Record<string, unknown>,
+	): OAuthError {
+		const description = descriptionOf(body);
+		const detail = description ? `：${description}` : "";
+		const request = requestId ? `（request_id=${requestId}）` : "";
+		const label = code.startsWith("http_") ? code : `${code} HTTP ${status}`;
+		const message = `OAuth 请求被拒绝（${label}）${detail}${request}`;
+		return new OAuthError(code, message, { status, requestId });
+	}
+
+	/** 表单 POST：application/x-www-form-urlencoded，公共客户端不带 secret。 */
+	async postForm(url: string, form: Record<string, string>): Promise<Record<string, unknown>> {
+		const { status, body, requestId } = await this.send(url, {
+			method: "POST",
+			headers: { "Content-Type": "application/x-www-form-urlencoded" },
+			body: new URLSearchParams(form).toString(),
+		});
+		const error = typeof body.error === "string" ? body.error.trim() : "";
+		if (status >= 400 || error) throw this.rejected(error || `http_${status}`, status, requestId, body);
+		return body;
+	}
+
+	async send(
+		url: string,
+		init: { method?: string; headers?: Record<string, string>; body?: string },
+	): Promise<{ status: number; body: Record<string, unknown>; requestId?: string }> {
+		let response: Response;
+		let text: string;
+		try {
+			response = await this.fetchImpl(url, {
+				method: init.method ?? "GET",
+				headers: { Accept: "application/json", ...init.headers },
+				body: init.body,
+				signal: AbortSignal.timeout(this.timeoutMs),
+			});
+			text = await response.text();
+		} catch (error) {
+			throw new OAuthError("network_error", `OAuth 请求失败：${errorMessage(error)}`);
+		}
+
+		let body: Record<string, unknown> = {};
+		if (text.trim()) {
+			let parsed: unknown;
+			try {
+				parsed = JSON.parse(text);
+			} catch {
+				throw new OAuthError("invalid_response", `OAuth 响应不是 JSON（HTTP ${response.status}）`, {
+					status: response.status,
+				});
+			}
+			if (!isRecord(parsed)) {
+				throw new OAuthError("invalid_response", `OAuth 响应不是对象（HTTP ${response.status}）`, {
+					status: response.status,
+				});
+			}
+			body = parsed;
+		}
+		return { status: response.status, body, requestId: requestIdOf(response.headers, body) };
+	}
+}
+
 /** Cloudflare 授权码 + 粘贴流程：PKCE、令牌换发与刷新、账号回填、撤销与按实例独立存放的令牌文件。 */
 export class CloudflareOAuth {
 	readonly instanceId: string;
@@ -473,11 +604,10 @@ export class CloudflareOAuth {
 	readonly configPath: string;
 
 	private readonly config: CloudflareOAuthConfig;
-	private readonly fetchImpl: typeof globalThis.fetch;
+	private readonly http: OAuthHttp;
 	private readonly clock: () => number;
 	private readonly accountsUrl: string;
 	private readonly revokeUrl: string;
-	private readonly timeoutMs: number;
 	private readonly env: NodeJS.ProcessEnv;
 	private readonly pending = new Map<string, PendingLogin>();
 	private refreshing: Promise<OAuthToken> | undefined;
@@ -487,11 +617,10 @@ export class CloudflareOAuth {
 		this.config = options.config;
 		this.tokenDir = options.tokenDir ?? DEFAULT_TOKEN_DIR;
 		this.configPath = options.configPath ?? DEFAULT_CONFIG_PATH;
-		this.fetchImpl = options.fetch ?? globalThis.fetch;
+		this.http = new OAuthHttp(options.fetch, options.timeoutMs);
 		this.clock = options.clock ?? Date.now;
 		this.accountsUrl = options.accountsUrl ?? DEFAULT_ACCOUNTS_URL;
 		this.revokeUrl = options.revokeUrl ?? DEFAULT_REVOKE_URL;
-		this.timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
 		this.env = options.env ?? process.env;
 	}
 
@@ -576,19 +705,7 @@ export class CloudflareOAuth {
 	/** 撤销远端授权并删除当前实例的本地令牌；撤销失败也清除本地文件。 */
 	async logout(): Promise<LogoutResult> {
 		const token = takeInstanceToken(this.tokenDir, this.instanceId);
-		let warning: string | undefined;
-		if (token?.refresh_token) {
-			try {
-				await this.postForm(this.revokeUrl, {
-					token: token.refresh_token,
-					token_type_hint: "refresh_token",
-					client_id: this.config.clientId,
-				});
-			} catch (error) {
-				warning = `撤销授权失败：${errorMessage(error)}`;
-			}
-		}
-		return { token, warning };
+		return this.http.revoke(token, this.config.clientId, this.revokeUrl);
 	}
 
 	/** 读当前实例令牌文件；文件缺失或内容不合法时返回 undefined。 */
@@ -602,7 +719,7 @@ export class CloudflareOAuth {
 	}
 
 	private async refresh(current: OAuthToken): Promise<OAuthToken> {
-		const body = await this.postForm(this.config.tokenUrl, {
+		const body = await this.http.postForm(this.config.tokenUrl, {
 			grant_type: "refresh_token",
 			refresh_token: current.refresh_token,
 			client_id: this.config.clientId,
@@ -618,7 +735,7 @@ export class CloudflareOAuth {
 	}
 
 	private async exchangeCode(code: string, verifier: string): Promise<OAuthToken> {
-		const body = await this.postForm(this.config.tokenUrl, {
+		const body = await this.http.postForm(this.config.tokenUrl, {
 			grant_type: "authorization_code",
 			code,
 			redirect_uri: this.config.redirectUri,
@@ -632,12 +749,12 @@ export class CloudflareOAuth {
 	private async fetchAccountId(accessToken: string): Promise<string> {
 		const url = new URL(this.accountsUrl);
 		url.searchParams.set("per_page", "50");
-		const { status, body, requestId } = await this.send(url.toString(), {
+		const { status, body, requestId } = await this.http.send(url.toString(), {
 			headers: { Authorization: `Bearer ${accessToken}` },
 		});
 		const result = body.result;
 		if (status >= 400 || !Array.isArray(result)) {
-			throw this.rejected("accounts_request_failed", status, requestId, body);
+			throw this.http.rejected("accounts_request_failed", status, requestId, body);
 		}
 		const first = result.find((item) => isRecord(item) && typeof item.id === "string");
 		return isRecord(first) && typeof first.id === "string" ? first.id : "";
@@ -675,68 +792,4 @@ export class CloudflareOAuth {
 		);
 	}
 
-	/** 非 2xx 或带 error 字段的统一错误；消息只保留状态码、错误码与 request_id。 */
-	private rejected(
-		code: string,
-		status: number,
-		requestId: string | undefined,
-		body: Record<string, unknown>,
-	): OAuthError {
-		const description = descriptionOf(body);
-		const detail = description ? `：${description}` : "";
-		const request = requestId ? `（request_id=${requestId}）` : "";
-		const label = code.startsWith("http_") ? code : `${code} HTTP ${status}`;
-		const message = `OAuth 请求被拒绝（${label}）${detail}${request}`;
-		return new OAuthError(code, message, { status, requestId });
-	}
-
-	/** 表单 POST：application/x-www-form-urlencoded，公共客户端不带 secret。 */
-	private async postForm(url: string, form: Record<string, string>): Promise<Record<string, unknown>> {
-		const { status, body, requestId } = await this.send(url, {
-			method: "POST",
-			headers: { "Content-Type": "application/x-www-form-urlencoded" },
-			body: new URLSearchParams(form).toString(),
-		});
-		const error = typeof body.error === "string" ? body.error.trim() : "";
-		if (status >= 400 || error) throw this.rejected(error || `http_${status}`, status, requestId, body);
-		return body;
-	}
-
-	private async send(
-		url: string,
-		init: { method?: string; headers?: Record<string, string>; body?: string },
-	): Promise<{ status: number; body: Record<string, unknown>; requestId?: string }> {
-		let response: Response;
-		let text: string;
-		try {
-			response = await this.fetchImpl(url, {
-				method: init.method ?? "GET",
-				headers: { Accept: "application/json", ...init.headers },
-				body: init.body,
-				signal: AbortSignal.timeout(this.timeoutMs),
-			});
-			text = await response.text();
-		} catch (error) {
-			throw new OAuthError("network_error", `OAuth 请求失败：${errorMessage(error)}`);
-		}
-
-		let body: Record<string, unknown> = {};
-		if (text.trim()) {
-			let parsed: unknown;
-			try {
-				parsed = JSON.parse(text);
-			} catch {
-				throw new OAuthError("invalid_response", `OAuth 响应不是 JSON（HTTP ${response.status}）`, {
-					status: response.status,
-				});
-			}
-			if (!isRecord(parsed)) {
-				throw new OAuthError("invalid_response", `OAuth 响应不是对象（HTTP ${response.status}）`, {
-					status: response.status,
-				});
-			}
-			body = parsed;
-		}
-		return { status: response.status, body, requestId: requestIdOf(response.headers, body) };
-	}
 }

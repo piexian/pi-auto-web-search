@@ -722,19 +722,24 @@ test("migrateLegacyOAuthToken 按情况直接转换或保留旧版 search-oauth.
 		assert.deepEqual(migrateLegacyOAuthToken({ legacyTokenPath: brokenPath, tokenDir, instanceIds: ["cf-1"] }), []);
 		assert.equal(readFileSync(brokenPath, "utf8"), "{ broken");
 
-		// 3. 已有新文件（即便损坏）时跳过对应实例，其余实例正常转换并删除旧文件。
+		const options = { legacyTokenPath, tokenDir, instanceIds: ["cf-1", "cf-2"] };
+		assert.deepEqual(migrateLegacyOAuthToken(options), []);
 		mkdirSync(tokenDir, { recursive: true, mode: 0o700 });
+		const old = readFileSync(legacyTokenPath);
 		writeFileSync(join(tokenDir, "cf-1.json"), "{ corrupted");
-		const migrated = migrateLegacyOAuthToken({
-			legacyTokenPath,
-			tokenDir,
-			instanceIds: ["cf-1", "cf-2", "cf-2"],
-		});
-		assert.deepEqual(migrated, ["cf-2"]);
+		assert.throws(() => migrateLegacyOAuthToken({ ...options, instanceIds: ["cf-1"] }), /未覆盖/);
+		assert.deepEqual(readFileSync(legacyTokenPath), old);
+		writeToken(join(tokenDir, "cf-1.json"), { access_token: "newer", expires_at: 99 });
+		assert.throws(() => migrateLegacyOAuthToken({ ...options, targetId: "cf-1" }), /未覆盖/);
+		assert.deepEqual(readFileSync(legacyTokenPath), old);
+		assert.deepEqual(migrateLegacyOAuthToken({ ...options, targetId: "cf-2" }), ["cf-2"]);
 		assert.equal(readdirSync(dir).includes("search-oauth.json"), false);
-		assert.equal(readFileSync(join(tokenDir, "cf-1.json"), "utf8"), "{ corrupted");
 		assert.deepEqual(readdirSync(tokenDir).sort(), ["cf-1.json", "cf-2+acct-legacy.json"]);
 		assert.equal(statSync(join(tokenDir, "cf-2+acct-legacy.json")).mode & 0o777, 0o600);
+
+		writeFileSync(legacyTokenPath, old);
+		assert.deepEqual(migrateLegacyOAuthToken({ ...options, instanceIds: ["cf-2"] }), ["cf-2"]);
+		assert.equal(readdirSync(dir).includes("search-oauth.json"), false);
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}

@@ -95,7 +95,8 @@ pi -e .
   - `proxy`：通过自定义代理转发请求（需填写 `baseUrl`），仍由插件本地做多 Key 轮换与冷却（支持添加或逐条移除多个 Key）。
 - **`baseUrl` 填写层级**：只需填到域名或反代前缀（例如 `https://proxy.example.com`），不要包含 `/search`、`/extract`、`/responses` 等具体接口路径；结尾的 `/v1`、`/v2`、`/v4` 版本段会自动归一化处理。Cloudflare 可填到 `/client` 或 `/client/v4`。
 - **凭证与环境变量**：腾讯云元宝搜索采用服务 API KEY 兼容模式（`api.wsa.cloud.tencent.com/SearchPro`，在控制台「概览 > 服务 API KEY 方式」创建 `sk-...` 密钥，推荐使用 `${TENCENTCLOUD_WSA_APIKEY}`）。没有可用凭据的实例会标为“未配置”并跳过。
-- **Cloudflare OAuth**：只有启用的 Cloudflare `sdk` 实例在使用 `bearer` 且没有配置静态 `keys` 时才使用 OAuth。静态 key 变量失效不会改用 OAuth。每个启用 OAuth 的实例各自使用独立令牌文件（`~/.pi/agent/search-oauth/<实例名>+<accountId>.json`），登录、刷新、回填和登出互不影响；登录只回填当前实例，并在重新登录切换账号时更新由 OAuth 写入的字面量 `accountId`（保留 `${VAR}` 变量引用）。读取配置和测试连接都不回填。旧版 `~/.pi/agent/search-oauth.json` 会自动按目标实例转换并移除旧文件。
+- **Cloudflare OAuth**：只有启用、使用 `bearer` 且没有配置静态 `keys` 的 Cloudflare `sdk` 实例才使用 OAuth。每个实例独立登录、刷新和退出，实例名不能与已有 OAuth 凭据仅大小写不同。读取配置和测试连接不回填账号。
+- **旧版授权**：`search-oauth.json` 只自动迁移给唯一且账号无冲突的合格实例。多个候选时，用 `/search migrate cloudflare <实例>` 指定一个；其他实例需独立登录。已有不同或损坏的目标凭据不会被覆盖。未迁移的授权可用 `/search logout cloudflare @legacy` 撤销。
 - **Cloudflare 账号**：未绑定账号的 OAuth 实例可使用令牌中的账号。显式账号或变量引用优先；如果账号变量未设置，就只能使用不含 `{accountId}` 的自定义端点。面板会区分“未配置”和“部分可用”，连通性测试使用 Markdown 抓取端点。
 - **按密钥调用次数限额（`keyQuota`）**：支持为任意实例配置 `{ "limit": 2000, "period": "month" }`，周期支持自然周期（`day`、`week`、`month`、`year`）与固定时长（`24h`、`7d`、`30d`、`2w` 等），用量以密钥 SHA-256 指纹持久化在配置同目录的 `search-usage.json`（权限 `0600`）。由于腾讯云元宝搜索属于后付费服务且超出免费额度不会自动停服，`tencent` 实例默认启用单密钥每自然月 `2000` 次硬拦截（可设为 `keyQuota: false` 关闭或在 `/search` 面板修改/校准）；单密钥达到上限后自动切换到池内下一把未满密钥，全部用满时直接停止发请求并触发故障切换。
 - **多进程共用配额**：所有客户端都应升级，共用同一个本地 `search-usage.json`，并为同一密钥设置一致的周期。已有 v1 计数继续有效；同目录的 `search-usage.json.lock.sqlite` 只用于互斥，不保存用量，不要删除。锁竞争最多等待 1 秒，网络请求期间不持锁。请求发送前先持久预占；成功或超时保留计数，明确失败或取消退回。锁或台账不可用时停止请求；本地结算失败不会触发重发。
@@ -183,6 +184,7 @@ pi -e .
 /search test [实例]         发起一次连通性测试请求
 /search login cloudflare [实例]    打开 Cloudflare OAuth 授权登录页面
 /search logout cloudflare [实例]   撤销并清除对应实例的 Cloudflare OAuth 令牌
+/search migrate cloudflare <实例>  将旧版授权迁移到指定实例
 ```
 
 ## 相关文件
@@ -191,7 +193,7 @@ pi -e .
 | --- | --- |
 | `~/.pi/agent/search.json` | 默认配置文件 |
 | `PI_SEARCH_CONFIG` | 覆盖配置文件路径的环境变量 |
-| `~/.pi/agent/search-oauth/<实例名>+<accountId>.json` | Cloudflare OAuth 按实例存放的令牌文件（权限 `0600`；旧版 `search-oauth.json` 会自动转换） |
+| `~/.pi/agent/search-oauth/<实例名>+<accountId>.json` | 实例 OAuth 令牌（目录 `0700`、文件 `0600`） |
 
 ## 开发检查
 

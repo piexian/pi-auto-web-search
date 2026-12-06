@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 import type { ExtensionCommandContext, ExtensionToolContext } from "@earendil-works/pi-coding-agent";
+import { saveInstanceOAuthToken } from "../src/cloudflare-oauth.ts";
 import { instanceRows } from "../src/settings-ui.ts";
 import { createFetchTool, createSearchCommand, createSearchTool, SearchRuntime, statusText } from "../src/tools.ts";
 import { sendJson, startMockServer } from "./mock-server.ts";
@@ -96,7 +97,7 @@ test("无账号的 Cloudflare 网关按实际搜索和抓取端点决定状态�
 	}
 });
 
-test("旧版 OAuth 令牌自动转换并仅供匹配的实例使用，显式账号优先，读取与测试连接不回填文件", async (t) => {
+test("旧授权只交给明确选择的实例，各账号独立发请求且测试连接不回填", async (t) => {
 	const server = await startMockServer((_request, response) => sendJson(response, 200, { success: true, result: "page" }));
 	t.after(() => server.close());
 	const base = { preset: "cloudflare", baseUrl: server.base };
@@ -110,13 +111,18 @@ test("旧版 OAuth 令牌自动转换并仅供匹配的实例使用，显式账�
 	writeFileSync(runtime.legacyTokenPath, JSON.stringify({ access_token: "local-oauth", expires_at: Math.floor(Date.now() / 1000) + 3600, account_id: "acct-token" }));
 	const original = readFileSync(runtime.configPath, "utf8");
 	const mtime = statSync(runtime.configPath, { bigint: true }).mtimeNs;
-	const { config } = runtime.snapshot();
+	assert.match(statusText(runtime), /migrate cloudflare/);
+	assert.equal(existsSync(runtime.legacyTokenPath), true);
+	let notice = "";
+	const commandCtx = { ui: { notify: (message: string) => { notice = message; } } } as ExtensionCommandContext;
+	await createSearchCommand(runtime).handler("migrate cloudflare oauth", commandCtx);
+	assert.match(notice, /已迁移到 oauth/);
 	assert.equal(existsSync(runtime.legacyTokenPath), false);
-	assert.deepEqual(readdirSync(runtime.oauthDir).sort(), [
-		"bound+acct-token.json",
-		"explicit+acct-token.json",
-		"oauth+acct-token.json",
-	]);
+	assert.deepEqual(readdirSync(runtime.oauthDir), ["oauth+acct-token.json"]);
+	for (const id of ["explicit", "bound"]) {
+		saveInstanceOAuthToken(runtime.oauthDir, id, { access_token: id, refresh_token: "", expires_at: 4e9, scopes: [], account_id: "acct-another" });
+	}
+	const { config } = runtime.snapshot();
 	assert.deepEqual(config.fetchChain, ["oauth", "explicit", "bound"]);
 	for (const id of ["static", "proxy", "bound"]) assert.match(await connectionTest(runtime, id), /缺少 accountId/);
 	assert.equal(server.requests.length, 0);
@@ -124,7 +130,7 @@ test("旧版 OAuth 令牌自动转换并仅供匹配的实例使用，显式账�
 	assert.deepEqual(server.requests.map(({ path }) => path), [
 		"/v4/accounts/acct-token/browser-rendering/markdown", "/v4/accounts/acct-explicit/browser-rendering/markdown",
 	]);
-	assert.ok(server.requests.every((request) => request.headers.authorization === "Bearer local-oauth"));
+	assert.deepEqual(server.requests.map(request => request.headers.authorization), ["Bearer local-oauth", "Bearer explicit"]);
 	assert.equal(config.instances.find((instance) => instance.id === "bound")?.accountId, undefined);
 	const html = await runtime.snapshot().service.extract({ instance: "bound", url, format: "html" });
 	assert.equal(html.content, "page");
@@ -133,7 +139,26 @@ test("旧版 OAuth 令牌自动转换并仅供匹配的实例使用，显式账�
 	runtime.reload();
 	assert.match(await connectionTest(runtime, "bound"), /连接正常/);
 	assert.equal(server.requests.at(-1)?.path, "/v4/accounts/acct-restored/browser-rendering/markdown");
-	assert.equal(server.requests.at(-1)?.headers.authorization, "Bearer local-oauth");
+	assert.equal(server.requests.at(-1)?.headers.authorization, "Bearer bound");
 	assert.equal(readFileSync(runtime.configPath, "utf8"), original);
 	assert.equal(statSync(runtime.configPath, { bigint: true }).mtimeNs, mtime);
+});
+
+test("没有启用实例时退出旧版授权会撤销原凭据，显式退出旧授权不触发自动迁移", async (t) => {
+	const server = await startMockServer((_req, res) => sendJson(res, 200, {}));
+	t.after(() => server.close());
+	for (const enabled of [false, true]) {
+		const initial = runtimeFor(t, [{ id: "cf", preset: "cloudflare", enabled }], []);
+		const runtime = new SearchRuntime({ configPath: initial.configPath, env: {}, oauthRevokeUrl: `${server.base}/revoke` });
+		writeFileSync(runtime.legacyTokenPath, JSON.stringify({ access_token: "fixture", refresh_token: "old-grant", expires_at: 4e9 }));
+		let notice = "";
+		const commandCtx = { ui: { notify: (value: string) => { notice = value; } } } as ExtensionCommandContext;
+		await createSearchCommand(runtime).handler(enabled ? "logout cloudflare @legacy" : "logout cloudflare", commandCtx);
+		assert.match(notice, /已退出/);
+		assert.equal(existsSync(runtime.legacyTokenPath), false);
+		assert.deepEqual(readdirSync(runtime.oauthDir), []);
+	}
+	assert.deepEqual(server.requests.map(req => [req.path, new URLSearchParams(req.body).get("token")]), [
+		["/revoke", "old-grant"], ["/revoke", "old-grant"],
+	]);
 });

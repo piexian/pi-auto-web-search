@@ -9,6 +9,8 @@ import { ConfigStore, type LoadedConfig, type ResolveConfigOptions } from "./con
 import {
 	CloudflareOAuth,
 	DEFAULT_CONFIG_PATH,
+	LEGACY_OAUTH_TARGET,
+	logoutLegacyOAuth,
 	migrateLegacyOAuthToken,
 	readAllInstanceOAuthTokens,
 	readInstanceOAuthToken,
@@ -84,33 +86,54 @@ export class SearchRuntime {
 		this.oauthRevokeUrl = options.oauthRevokeUrl;
 	}
 
-	/** 将旧版全局 search-oauth.json 直接转换为各 OAuth 实例的独立令牌文件。 */
-	migrateLegacyTokens(): string[] {
+	private migrationError?: string;
+
+	migrateLegacyTokens(targetId?: string): string[] {
 		if (!existsSync(this.legacyTokenPath)) return [];
+		const eligible = this.store.load(this.env).instances.filter(instance => instance.usesCloudflareOAuth);
+		const only = eligible.length === 1 ? eligible[0] : undefined;
+		if (!targetId && only?.accountIdSetting && (!only.accountId || only.accountId !== this.legacyToken()?.account_id)) return [];
+		return migrateLegacyOAuthToken({
+			legacyTokenPath: this.legacyTokenPath, tokenDir: this.oauthDir,
+			instanceIds: eligible.map(instance => instance.id), targetId,
+		});
+	}
+
+	legacyToken(): OAuthToken | undefined {
+		return readOAuthToken(this.legacyTokenPath);
+	}
+
+	logoutLegacy() {
+		return logoutLegacyOAuth({
+			legacyTokenPath: this.legacyTokenPath, tokenDir: this.oauthDir, config: this.store.load(this.env).cloudflareOAuth,
+			fetch: this.oauthFetch, revokeUrl: this.oauthRevokeUrl,
+		});
+	}
+
+	legacyNotice(): string | undefined {
+		if (this.migrationError) return this.migrationError;
+		if (this.legacyToken()) return `旧版 OAuth 授权尚未迁移：/search migrate cloudflare <实例> 认领，或 /search logout cloudflare ${LEGACY_OAUTH_TARGET} 撤销`;
+		return undefined;
+	}
+
+	private autoMigrate(): void {
 		try {
-			const config = this.store.load(this.env);
-			const instanceIds = config.instances
-				.filter((instance) => instance.usesCloudflareOAuth)
-				.map((instance) => instance.id);
-			return migrateLegacyOAuthToken({
-				legacyTokenPath: this.legacyTokenPath,
-				tokenDir: this.oauthDir,
-				instanceIds,
-			});
-		} catch {
-			return [];
+			this.migrateLegacyTokens();
+			this.migrationError = undefined;
+		} catch (error) {
+			this.migrationError = `旧版 OAuth 迁移失败：${messageOf(error)}`;
 		}
 	}
 
 	/** 读取指定实例当前保存的 Cloudflare OAuth 令牌。 */
 	oauthToken(instanceId: string): OAuthToken | undefined {
-		this.migrateLegacyTokens();
+		this.autoMigrate();
 		return readInstanceOAuthToken(this.oauthDir, instanceId)?.token;
 	}
 
 	/** 读取所有已保存的 Cloudflare OAuth 实例令牌。 */
 	oauthTokens(): Record<string, OAuthToken> {
-		this.migrateLegacyTokens();
+		this.autoMigrate();
 		return readAllInstanceOAuthTokens(this.oauthDir);
 	}
 
@@ -126,7 +149,7 @@ export class SearchRuntime {
 
 	/** 按实例复用 CloudflareOAuth 客户端，保留 beginLogin → completeLogin 之间的内存 state。 */
 	cloudflareOAuth(instanceId: string, config?: LoadedConfig): CloudflareOAuth {
-		this.migrateLegacyTokens();
+		this.autoMigrate();
 		const oauthConfig = (config ?? this.store.load(this.env, this.resolveOptions())).cloudflareOAuth;
 		const key = JSON.stringify(oauthConfig);
 		const cached = this.oauthCache.get(instanceId);
@@ -150,7 +173,7 @@ export class SearchRuntime {
 
 	/** 读取配置并返回服务；配置或 OAuth 令牌文件改动后重建，解析失败时直接抛出配置错误。 */
 	snapshot(): { config: LoadedConfig; service: SearchService } {
-		this.migrateLegacyTokens();
+		this.autoMigrate();
 		const signature = this.signature();
 		if (this.loaded?.signature !== signature) {
 			const config = this.store.load(this.env, this.resolveOptions());
@@ -904,6 +927,7 @@ export function statusText(runtime: SearchRuntime): string {
 	if (config.instances.length === 0) {
 		return [
 			header,
+			...(runtime.legacyNotice() ? [runtime.legacyNotice()!] : []),
 			"还没有实例。在该文件里加入，例如：",
 			'{"instances": [{"id": "anysearch", "preset": "anysearch", "mode": "sdk", "keys": []}]}',
 			"保存后运行 /search 查看状态，/search test [实例] 发一次真实请求。",
@@ -934,8 +958,10 @@ export function statusText(runtime: SearchRuntime): string {
 			return token.account_id ? `${id} 已登录（accountId ${token.account_id}）` : `${id} 已登录`;
 		});
 		lines.push(`Cloudflare OAuth：${items.join("；")}`);
-	} else if (readOAuthToken(runtime.legacyTokenPath)) {
-		lines.push("Cloudflare OAuth：检测到旧版单文件令牌，将在新建 Cloudflare OAuth 实例后自动转换");
+	}
+	const notice = runtime.legacyNotice();
+	if (notice) {
+		lines.push(notice);
 	}
 	if (runtime.lastSuccess) lines.push(`上次命中：${runtime.lastSuccess}`);
 	lines.push(`搜索链：${config.searchChain.join(" → ") || "（空）"}`);
@@ -968,11 +994,25 @@ export function createSearchCommand(runtime: SearchRuntime): {
 	handler: (args: string, ctx: ExtensionCommandContext) => Promise<void>;
 } {
 	return {
-		description: "打开设置面板、查看状态、测试连接或登录 Cloudflare OAuth：/search [status|test [实例]|login cloudflare [实例]|logout cloudflare [实例]]",
+		description: "打开设置面板、查看状态、测试连接或登录 Cloudflare OAuth：/search [status|test [实例]|login cloudflare [实例]|logout cloudflare [实例|@legacy]|migrate cloudflare <实例>]",
 		async handler(args, ctx) {
 			const [action, target, instanceArg] = args.trim().split(/\s+/).filter(Boolean);
 			if (action === "test") {
 				await testConnection(runtime, target, ctx);
+				return;
+			}
+			if (action === "migrate") {
+				if (target !== "cloudflare" || !instanceArg) {
+					ctx.ui.notify("用法：/search migrate cloudflare <实例>", "warning");
+					return;
+				}
+				try {
+					const claimed = runtime.migrateLegacyTokens(instanceArg);
+					runtime.reload();
+					ctx.ui.notify(claimed.length ? `旧版 OAuth 授权已迁移到 ${instanceArg}` : "没有可迁移的旧版 OAuth 授权", claimed.length ? "info" : "warning");
+				} catch (error) {
+					ctx.ui.notify(`旧版 OAuth 迁移失败：${messageOf(error)}`, "error");
+				}
 				return;
 			}
 			if (action === "login") {
@@ -1008,7 +1048,7 @@ export function createSearchCommand(runtime: SearchRuntime): {
 			}
 			if (action !== "status") {
 				ctx.ui.notify(
-					"用法：/search 打开设置面板；/search status 查看状态；/search test [实例] 测试连接；/search login|logout cloudflare [实例]",
+					"用法：/search 打开设置面板；/search status 查看状态；/search test [实例] 测试连接；/search login|logout cloudflare [实例]；/search migrate cloudflare <实例>",
 					"warning",
 				);
 				return;

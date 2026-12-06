@@ -95,7 +95,8 @@ When no configuration file exists yet, the extension includes an anonymous `anys
   - `proxy`: Routes requests through a custom proxy (`baseUrl` required) while keeping local multi-key rotation and cooldowns (supports adding and removing multiple keys in `/search`).
 - **`baseUrl` path level**: Provide only the origin or proxy prefix (for example `https://proxy.example.com`) without endpoint paths such as `/search`, `/extract`, or `/responses`; trailing version segments (`/v1`, `/v2`, `/v4`) are normalized automatically. For Cloudflare, point to the origin or `/client` (or `/client/v4`).
 - **Credentials & environment variables**: Tencent Yuanbao uses the Service API KEY compatibility mode (`api.wsa.cloud.tencent.com/SearchPro`, Bearer `sk-...` key created under Console → Overview → Service API KEY, e.g. `${TENCENTCLOUD_WSA_APIKEY}`). Instances without usable credentials are marked as unconfigured and skipped automatically.
-- **Cloudflare OAuth:** Only enabled Cloudflare `sdk` instances with `bearer` auth and no configured static `keys` use OAuth. An unresolved static key never falls back to OAuth. Each OAuth-enabled instance stores its own token file (`~/.pi/agent/search-oauth/<id>+<accountId>.json`), so login, refresh, backfill, and logout are isolated per instance. Login backfills only the target instance and updates a literal `accountId` written by OAuth when switching accounts on re-login (preserving `${VAR}` references). Reading the configuration and testing connectivity do not fill it. Any legacy `~/.pi/agent/search-oauth.json` is automatically migrated into per-instance files and removed.
+- **Cloudflare OAuth:** Only enabled Cloudflare `sdk` instances using `bearer` without static `keys` use OAuth. Each instance logs in, refreshes, and logs out independently. Instance IDs must not differ from a stored OAuth ID only by case. Reading configuration or testing a connection does not backfill an account.
+- **Legacy authorization:** `search-oauth.json` migrates automatically only to a single eligible instance with no conflicting account. For multiple candidates, choose one with `/search migrate cloudflare <id>`; other instances require separate logins. Existing different or damaged credentials are never overwritten. Use `/search logout cloudflare @legacy` to revoke an unmigrated grant.
 - **Cloudflare account:** An OAuth instance with no account binding can use the account from its token. An explicit account or variable reference takes precedence. If the variable is unset, only custom endpoints without `{accountId}` are usable. The panel distinguishes unconfigured from partially available instances; connectivity tests use Markdown fetch.
 - **Per-key call quota (`keyQuota`)**: Any instance can enforce a client-side per-key hard limit via `{ "limit": 2000, "period": "month" }`. Supported periods are calendar cycles (`day`, `week`, `month`, `year`) and fixed durations (`24h`, `7d`, `30d`, `2w`, etc.). Counters are persisted by SHA-256 key fingerprint in `search-usage.json` (mode `0600`) next to `search.json`. Because Tencent Yuanbao Search is postpaid and keeps billing past its free tier, `tencent` enables a default limit of `2000` calls per key per calendar month (set `keyQuota: false` to disable, or adjust/calibrate in `/search`). Exhausted keys are skipped for other keys in the pool; once all keys reach their limit, no upstream request is sent and failover advances to the next provider.
 - **Shared quotas:** Upgrade every client, use the same local `search-usage.json`, and configure the same period for each shared key. Existing v1 counters remain valid. The private sibling `search-usage.json.lock.sqlite` is a lock file, not a usage database; leave it in place. Lock contention waits at most one second, and no lock is held across a network request. Each request reserves capacity on disk before dispatch. Success and timeout consume it; explicit failure and cancellation refund it. Storage or lock failures stop dispatch, and a local settlement failure never triggers a resend.
@@ -183,6 +184,7 @@ All three tools return `content` (model-facing text), `details` (TUI summary), a
 /search test [id]           Run a live connectivity test request
 /search login cloudflare [id]    Open the Cloudflare OAuth login dialog
 /search logout cloudflare [id]   Revoke and remove the Cloudflare OAuth token for an instance
+/search migrate cloudflare <id>  Move the legacy grant to the specified instance
 ```
 
 ## Files
@@ -191,7 +193,7 @@ All three tools return `content` (model-facing text), `details` (TUI summary), a
 | --- | --- |
 | `~/.pi/agent/search.json` | Default search configuration |
 | `PI_SEARCH_CONFIG` | Overrides the configuration file path |
-| `~/.pi/agent/search-oauth/<id>+<accountId>.json` | Per-instance Cloudflare OAuth token stores (`0600` permissions; legacy `search-oauth.json` is migrated automatically) |
+| `~/.pi/agent/search-oauth/<id>+<accountId>.json` | Per-instance OAuth token (`0700` directory, `0600` file) |
 
 ## Development Checks
 

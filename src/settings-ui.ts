@@ -13,6 +13,7 @@ import {
 	type ResolvedInstance,
 } from "./config.ts";
 import {
+	LEGACY_OAUTH_TARGET,
 	parseAuthorizationCode,
 	type LoginResult,
 	type LogoutResult,
@@ -72,6 +73,8 @@ export interface PanelSource {
 	lastFailure(instance: string): string | undefined;
 	oauthToken?(instanceId: string): OAuthToken | undefined;
 	oauthTokens?(): Record<string, OAuthToken>;
+	legacyToken?(): OAuthToken | undefined;
+	logoutLegacy?(): Promise<LogoutResult>;
 	cloudflareOAuth?(instanceId: string, config?: LoadedConfig): PanelOAuth;
 	resolveOptions?(): ResolveConfigOptions;
 }
@@ -1104,6 +1107,7 @@ async function resolveLogoutTargetInstance(
 			ids.add(item.id);
 		}
 	}
+	if (options.source.legacyToken?.()) ids.add(LEGACY_OAUTH_TARGET);
 	const loggedInIds = [...ids];
 	if (loggedInIds.length === 0) {
 		ctx.ui.notify("当前未登录 Cloudflare OAuth", "info");
@@ -1120,6 +1124,7 @@ async function resolveLogoutTargetInstance(
 	}
 
 	const choices = loggedInIds.map((id) => {
+		if (id === LEGACY_OAUTH_TARGET) return { id, label: "旧版 OAuth 授权" };
 		const token = stored[id] ?? instanceOAuthToken(options.source, id, config);
 		return { id, label: token?.account_id ? `${id}（accountId ${token.account_id}）` : id };
 	});
@@ -1182,21 +1187,26 @@ export async function runCloudflareLogout(
 	options: PanelOptions,
 	instanceId?: string,
 ): Promise<void> {
-	const loaded = loadPanel(options.source);
-	if (!loaded.ok) {
-		ctx.ui.notify(`读取配置失败：${loaded.error}`, "error");
+	let targetId = instanceId;
+	let result: LogoutResult;
+	try {
+		if (targetId !== LEGACY_OAUTH_TARGET) {
+			const loaded = loadPanel(options.source);
+			if (!loaded.ok) throw new Error(`读取配置失败：${loaded.error}`);
+			targetId = await resolveLogoutTargetInstance(ctx, options, loaded.config, instanceId);
+			if (!targetId) return;
+		}
+		if (targetId === LEGACY_OAUTH_TARGET && options.source.logoutLegacy) {
+			result = await options.source.logoutLegacy();
+		} else {
+			const oauth = options.source.cloudflareOAuth?.(targetId);
+			if (!oauth) throw new Error("当前运行环境未启用 Cloudflare OAuth");
+			result = await oauth.logout();
+		}
+	} catch (error) {
+		ctx.ui.notify(`Cloudflare OAuth 退出失败：${messageOf(error)}`, "error");
 		return;
 	}
-	const targetId = await resolveLogoutTargetInstance(ctx, options, loaded.config, instanceId);
-	if (!targetId) return;
-
-	const oauth = options.source.cloudflareOAuth?.(targetId, loaded.config);
-	if (!oauth) {
-		ctx.ui.notify("当前运行环境未启用 Cloudflare OAuth", "error");
-		return;
-	}
-
-	const result = await oauth.logout();
 	options.source.reload();
 	if (!result.token) {
 		ctx.ui.notify(`实例 ${targetId} 当前未登录 Cloudflare OAuth`, "info");
