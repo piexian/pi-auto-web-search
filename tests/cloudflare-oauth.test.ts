@@ -299,7 +299,7 @@ test("同一份混合配置只回填当前登录实例，切号重新登录更�
 	assert.equal(statSync(fixture.configPath).mode & 0o777, 0o600);
 	const actual = new ConfigStore(fixture.configPath).load({}).file.instances;
 	assert.deepEqual(JSON.parse(JSON.stringify(actual)), instances.map((entry) => entry.id === "defaults"
-		? { ...entry, accountId: "acct-42" } : entry));
+		? { ...entry, accountId: "acct-42", oauthBackfilledAccountId: "acct-42" } : entry));
 
 	// 重新登录并切换账号时，清理旧令牌文件，只更新由 OAuth 写入的字面量 accountId。
 	loginAccount = "acct-other";
@@ -310,7 +310,7 @@ test("同一份混合配置只回填当前登录实例，切号重新登录更�
 	assert.deepEqual(readdirSync(fixture.tokenDir), ["defaults+acct-other.json"]);
 	const afterRelogin = new ConfigStore(fixture.configPath).load({}).file.instances;
 	assert.deepEqual(JSON.parse(JSON.stringify(afterRelogin)), instances.map((entry) => entry.id === "defaults"
-		? { ...entry, accountId: "acct-other" } : entry));
+		? { ...entry, accountId: "acct-other", oauthBackfilledAccountId: "acct-other" } : entry));
 
 	// 手动固定了 accountId 的实例登录时，不覆盖其手动绑定。
 	const pinnedOAuth = new CloudflareOAuth({
@@ -331,6 +331,38 @@ test("同一份混合配置只回填当前登录实例，切号重新登录更�
 	assert.deepEqual(readFileSync(fixture.configPath), beforeContent);
 	assert.equal(statSync(fixture.configPath, { bigint: true }).mtimeNs, beforePinned.mtimeNs);
 	assert.deepEqual(readdirSync(fixture.tokenDir).sort(), ["defaults+acct-other.json", "pinned+acct-other.json"]);
+});
+
+test("切号查询、配置回填或令牌发布失败时保留原令牌和绑定", async (t) => {
+	let account = "A";
+	let accountError = false;
+	const fixture = await setup((req, res) => {
+		if (req.path.endsWith("/accounts")) return sendJson(res, accountError ? 403 : 200, { result: [{ id: account }] });
+		sendJson(res, 200, { ...TOKEN_BODY, access_token: `token-${account}` });
+	});
+	t.after(() => fixture.server.close());
+	t.after(() => rmSync(fixture.dir, { recursive: true, force: true }));
+	writeFileSync(fixture.configPath, '{ /* keep */ "instances": [{"id":"cf-main","preset":"cloudflare"}] }');
+	const login = () => fixture.oauth.completeLogin("code", fixture.oauth.beginLogin().state);
+	await login();
+	const original = readFileSync(fixture.configPath);
+	const oldToken = readFileSync(fixture.tokenFile("A"));
+	account = "B";
+	accountError = true;
+	await assert.rejects(login(), /未更改现有凭据/);
+	assert.deepEqual(readFileSync(fixture.configPath), original);
+	accountError = false;
+	writeFileSync(fixture.configPath, "{invalid config");
+	await assert.rejects(login(), /无法解析/);
+	assert.deepEqual(readdirSync(fixture.tokenDir), ["cf-main+A.json"]);
+	assert.equal(readFileSync(fixture.configPath, "utf8"), "{invalid config");
+	writeFileSync(fixture.configPath, original);
+	mkdirSync(fixture.tokenFile("B"));
+	utimesSync(fixture.tokenFile("B"), 1, 1);
+	await assert.rejects(login(), (error: NodeJS.ErrnoException) => ["EISDIR", "EPERM", "EACCES"].includes(error.code ?? ""));
+	assert.deepEqual(readFileSync(fixture.configPath), original);
+	assert.deepEqual(readFileSync(fixture.tokenFile("A")), oldToken);
+	assert.equal(fixture.oauth.loadToken()?.access_token, "token-A");
 });
 
 test("state 超过 10 分钟失效，且一次授权码只能换一次", async (t) => {

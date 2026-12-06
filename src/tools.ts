@@ -182,7 +182,7 @@ export class SearchRuntime {
 				new HttpClient(config, {
 					env: this.env,
 					cloudflareOAuth: {
-						accessToken: (instanceId) => this.cloudflareOAuth(instanceId, config).accessToken(),
+						accessToken: (id, account) => this.cloudflareOAuth(id, config).accessToken(account),
 					},
 					usage: this.usage,
 					onInstanceFailure: (hop) => this.recordFailure(hop.instance, failureLabel(hop.code, hop.status)),

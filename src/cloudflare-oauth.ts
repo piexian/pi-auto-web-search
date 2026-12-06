@@ -261,8 +261,10 @@ export function readAllInstanceOAuthTokens(tokenDir: string): Record<string, OAu
 	return tokens;
 }
 
+type BeforeTokenPublish = () => (() => void) | undefined;
+
 /** 在持锁期间安装令牌，不能接管仅大小写不同的其他实例的文件名。 */
-function installToken(tokenDir: string, instanceId: string, token: OAuthToken): string {
+function installToken(tokenDir: string, instanceId: string, token: OAuthToken, beforePublish?: BeforeTokenPublish): string {
 	assertInstanceId(instanceId);
 	for (const name of readdirSync(tokenDir)) {
 		const id = instanceIdFromTokenFile(name);
@@ -273,7 +275,7 @@ function installToken(tokenDir: string, instanceId: string, token: OAuthToken): 
 	const existing = findInstanceTokenFiles(tokenDir, instanceId);
 	const requested = join(tokenDir, instanceTokenFileName(instanceId, token.account_id));
 	const target = existing.find(path => path.toLowerCase() === requested.toLowerCase()) ?? requested;
-	writeTokenFile(target, token);
+	writeTokenFile(target, token, beforePublish);
 	for (const path of existing) {
 		if (path !== target) unlinkIfExists(path);
 	}
@@ -389,7 +391,7 @@ export function backfillAccountId(
 	options: BackfillCloudflareOptions = {},
 ): string[] {
 	if (!accountId.trim() || !configPath) return [];
-	return new ConfigStore(configPath).backfillCloudflareAccountId(accountId, env, options);
+	return new ConfigStore(configPath).backfillCloudflareAccountId(accountId, env, options).updatedInstances;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -460,7 +462,7 @@ function readTokenFile(path: string): OAuthToken | undefined {
 }
 
 /** 原子写入令牌文件；目录权限 0700，临时文件以 0600 创建，rename 后权限随之保留。 */
-function writeTokenFile(path: string, token: OAuthToken): void {
+function writeTokenFile(path: string, token: OAuthToken, beforePublish?: BeforeTokenPublish): void {
 	mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
 	const temp = `${path}.${randomUUID()}.tmp`;
 	const payload = `${JSON.stringify(token, null, 2)}\n`;
@@ -471,7 +473,13 @@ function writeTokenFile(path: string, token: OAuthToken): void {
 		} finally {
 			closeSync(fd);
 		}
-		renameSync(temp, path);
+		const rollback = beforePublish?.();
+		try {
+			renameSync(temp, path);
+		} catch (error) {
+			rollback?.();
+			throw error;
+		}
 	} finally {
 		if (existsSync(temp)) unlinkSync(temp);
 	}
@@ -658,30 +666,32 @@ export class CloudflareOAuth {
 		} catch (error) {
 			warning = `accountId 回填失败：${errorMessage(error)}`;
 		}
-		this.saveIfCurrent(previous, token);
-
 		let updatedInstances: string[] = [];
-		if (token.account_id) {
-			try {
-				updatedInstances = backfillAccountId(this.configPath, token.account_id, this.env, {
-					instanceId: this.instanceId,
-					replaceAccountId: previous?.account_id || undefined,
-				});
-			} catch (error) {
-				const detail = `配置回填失败：${errorMessage(error)}`;
-				warning = warning ? `${warning}；${detail}` : detail;
+		this.saveIfCurrent(previous, token, () => {
+			const store = new ConfigStore(this.configPath);
+			if (!token.account_id) {
+				warning ??= "Cloudflare 未返回可用账号";
+				if (previous || store.load(this.env).instances.find(item => item.id === this.instanceId)?.accountIdSetting) {
+					throw new OAuthError("account_lookup_failed", `${warning}，未更改现有凭据或账号绑定`);
+				}
+				return undefined;
 			}
-		}
+			const binding = store.backfillCloudflareAccountId(token.account_id, this.env, { instanceId: this.instanceId });
+			updatedInstances = binding.updatedInstances;
+			return binding.rollback;
+		});
 		return { token, updatedInstances, warning };
 	}
 
 	/** 取可用于请求的 access token；60 秒内到期先刷新。 */
-	async accessToken(): Promise<string> {
-		const token = this.loadToken();
-		if (!token) throw this.notLoggedIn();
-		if (!this.isExpiring(token)) return token.access_token;
-		const refreshed = await this.refreshToken();
-		return refreshed.access_token;
+	async accessToken(expectedAccountId?: string): Promise<string> {
+		const current = this.loadToken();
+		if (!current) throw this.notLoggedIn();
+		const token = this.isExpiring(current) ? await this.refreshToken() : current;
+		if (expectedAccountId !== undefined && token.account_id !== expectedAccountId) {
+			throw new OAuthError("credentials_changed", "OAuth 账号已切换，未向旧账号端点发送请求");
+		}
+		return token.access_token;
 	}
 
 	/** 刷新令牌；同一时刻只发一次请求，响应没有 refresh_token 时沿用旧值。 */
@@ -760,12 +770,12 @@ export class CloudflareOAuth {
 		return isRecord(first) && typeof first.id === "string" ? first.id : "";
 	}
 
-	private saveIfCurrent(previous: OAuthToken | undefined, token: OAuthToken): void {
+	private saveIfCurrent(previous: OAuthToken | undefined, token: OAuthToken, beforePublish?: BeforeTokenPublish): void {
 		withOAuthLock(this.tokenDir, () => {
 			if (!isDeepStrictEqual(previous, this.loadToken())) {
 				throw new OAuthError("credentials_changed", "此实例的 OAuth 凭据已变更，本次结果未使用");
 			}
-			installToken(this.tokenDir, this.instanceId, token);
+			installToken(this.tokenDir, this.instanceId, token, beforePublish);
 		});
 	}
 

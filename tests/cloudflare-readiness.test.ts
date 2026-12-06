@@ -144,6 +144,40 @@ test("旧授权只交给明确选择的实例，各账号独立发请求且测�
 	assert.equal(statSync(runtime.configPath, { bigint: true }).mtimeNs, mtime);
 });
 
+test("手工绑定保持原值，自动绑定退出后可切号，旧服务不向旧账号发请求", async (t) => {
+	const server = await startMockServer((req, res) => {
+		if (req.path === "/token") {
+			const account = new URLSearchParams(req.body).get("code");
+			return sendJson(res, 200, { access_token: `token-${account}`, refresh_token: `refresh-${account}`, token_type: "bearer", expires_in: 3600 });
+		}
+		if (req.path === "/accounts") return sendJson(res, 200, { result: [{ id: req.headers.authorization?.slice("Bearer token-".length) }] });
+		sendJson(res, 200, req.path === "/revoke" ? {} : { success: true, result: "page" });
+	});
+	t.after(() => server.close());
+	const base = { preset: "cloudflare", baseUrl: server.base };
+	const initial = runtimeFor(t, [{ ...base, id: "manual", accountId: "A" }, { ...base, id: "auto" }], ["auto", "manual"]);
+	initial.store.update(file => { file.cloudflareOAuth = { tokenUrl: `${server.base}/token` }; });
+	const runtime = new SearchRuntime({ configPath: initial.configPath, env: {}, oauthAccountsUrl: `${server.base}/accounts`, oauthRevokeUrl: `${server.base}/revoke` });
+	const login = (id: string, account: string) => {
+		const oauth = runtime.cloudflareOAuth(id);
+		return oauth.completeLogin(account, oauth.beginLogin().state);
+	};
+	await login("manual", "A");
+	await login("manual", "B");
+	await login("auto", "A");
+	const oldService = runtime.snapshot().service;
+	await runtime.cloudflareOAuth("auto").logout();
+	await login("auto", "B");
+	const before = server.requests.length;
+	await assert.rejects(oldService.extract({ instance: "auto", url }), /账号已切换/);
+	assert.equal(server.requests.length, before);
+	for (const [id, account] of [["manual", "A"], ["auto", "B"]] as const) {
+		assert.match(await connectionTest(runtime, id), /连接正常/);
+		assert.equal(server.requests.at(-1)?.path, `/v4/accounts/${account}/browser-rendering/markdown`);
+		assert.equal(server.requests.at(-1)?.headers.authorization, "Bearer token-B");
+	}
+});
+
 test("没有启用实例时退出旧版授权会撤销原凭据，显式退出旧授权不触发自动迁移", async (t) => {
 	const server = await startMockServer((_req, res) => sendJson(res, 200, {}));
 	t.after(() => server.close());

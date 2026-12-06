@@ -433,6 +433,7 @@ async function editInstance(ctx: ExtensionCommandContext, deps: Deps, id: string
 			const value = text.trim();
 			if (value) raw.accountId = value;
 			else delete raw.accountId;
+			delete raw.oauthBackfilledAccountId;
 		});
 		return;
 	}

@@ -61,6 +61,8 @@ export interface ResolvedInstance {
 	usesCloudflareOAuth: boolean;
 	/** 用户配置的账号绑定，保留未解析的变量引用。 */
 	accountIdSetting?: string;
+	/** 请求路径随实际 OAuth 令牌的账号变化。 */
+	accountIdFromOAuth: boolean;
 	accountId?: string;
 	/** 模型名，仅 xai 这类按模型调用的供应商使用。 */
 	model?: string;
@@ -100,8 +102,6 @@ export interface CloudflareOAuthTokenSummary {
 export interface BackfillCloudflareOptions {
 	/** 仅回填指定实例；未传时匹配所有使用 OAuth 的实例。 */
 	instanceId?: string;
-	/** 当实例当前绑定的字面量 accountId 等于该值时，允许在重新登录后替换为新账号。 */
-	replaceAccountId?: string;
 }
 
 /** 解析配置时的运行时上下文，保持 resolveConfig 纯函数且便于测试隔离。 */
@@ -322,7 +322,10 @@ function resolveInstance(
 
 	const paths = resolvePaths(raw.paths, preset, label);
 	const accountIdSetting = raw.accountId === undefined ? undefined : stringValue(raw.accountId, `${label}.accountId`).trim();
-	const accountId = (accountIdSetting ? resolveSecret(accountIdSetting, env) : oauthToken?.accountId)?.trim() || undefined;
+	const managed = !!accountIdSetting && raw.oauthBackfilledAccountId === accountIdSetting && !secretVariables(accountIdSetting).length;
+	const accountIdFromOAuth = usesCloudflareOAuth && (!accountIdSetting || managed);
+	const binding = accountIdFromOAuth && oauthToken ? oauthToken.accountId : resolveSecret(accountIdSetting, env);
+	const accountId = binding?.trim() || undefined;
 	const missingAccountFor = preset.requiresAccountId && !accountId
 		? CLOUDFLARE_OPERATIONS.filter((op) => paths[CLOUDFLARE_TOOL_PATHS[op]]?.includes("{accountId}"))
 		: [];
@@ -343,6 +346,7 @@ function resolveInstance(
 		auth,
 		usesCloudflareOAuth,
 		accountIdSetting,
+		accountIdFromOAuth,
 		accountId,
 		model: raw.model === undefined ? undefined : requiredString(raw.model, `${label}.model`),
 		xSearch: booleanValue(raw.xSearch, `${label}.xSearch`, false),
@@ -553,27 +557,25 @@ export class ConfigStore {
 		accountId: string,
 		env: NodeJS.ProcessEnv,
 		options: BackfillCloudflareOptions = {},
-	): string[] {
+	): { updatedInstances: string[]; rollback?: () => void } {
 		const { raw, text, exists } = this.read();
-		if (!exists) return [];
+		if (!exists) return { updatedInstances: [] };
 		const file = parseConfigText(text, this.path);
 		const { instances } = resolveConfig(file, env);
 		const updated: string[] = [];
-		if (!Array.isArray(file.instances)) return updated;
+		if (!Array.isArray(file.instances)) return { updatedInstances: updated };
 		for (const [index, instance] of instances.entries()) {
 			if (options.instanceId !== undefined && instance.id !== options.instanceId) continue;
 			if (!instance.usesCloudflareOAuth) continue;
 			const current = instance.accountIdSetting;
-			const canReplace = options.replaceAccountId !== undefined
-				&& current === options.replaceAccountId
-				&& current !== accountId
-				&& secretVariables(current).length === 0;
-			if (current && !canReplace) continue;
+			if (current && (!instance.accountIdFromOAuth || current === accountId)) continue;
 			file.instances[index].accountId = accountId;
+			file.instances[index].oauthBackfilledAccountId = accountId;
 			updated.push(instance.id);
 		}
-		if (updated.length > 0) this.write(file, raw, exists);
-		return updated;
+		if (!updated.length) return { updatedInstances: updated };
+		const written = this.write(file, raw, exists);
+		return { updatedInstances: updated, rollback: () => this.writeRaw(raw, written, true) };
 	}
 
 	save(file: ConfigFile, env: NodeJS.ProcessEnv = process.env, options?: ResolveConfigOptions): void {
@@ -588,11 +590,15 @@ export class ConfigStore {
 		return { raw, text: raw.replace(/^\uFEFF/, ""), exists };
 	}
 
-	private write(file: ConfigFile, previousRaw: string, existed: boolean): void {
+	private write(file: ConfigFile, previousRaw: string, existed: boolean): string {
 		const newline = previousRaw.includes("\r\n") ? "\r\n" : "\n";
 		const bom = previousRaw.startsWith("\uFEFF") ? "\uFEFF" : "";
 		const next = bom + `${stringify(file, null, 2)}\n`.replace(/\r?\n/g, newline);
+		this.writeRaw(next, previousRaw, existed);
+		return next;
+	}
 
+	private writeRaw(next: string, previousRaw: string, existed: boolean): void {
 		mkdirSync(dirname(this.path), { recursive: true });
 		const temp = `${this.path}.${randomUUID()}.tmp`;
 		const mode = existed ? statSync(this.path).mode & 0o777 : 0o600;
