@@ -1,6 +1,6 @@
 {
   "name": "pi-auto-web-search",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Multi-provider web search and page fetch extension for pi coding agent — failover, key pools, proxy support, and TUI settings",
   "keywords": [
     "pi-package",
