@@ -2,14 +2,17 @@ import { closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, s
 import { dirname } from "node:path";
 import { randomUUID } from "node:crypto";
 import { parse, stringify } from "comment-json";
+import { FETCH_FORMATS, type FetchOutputFormat } from "./adapters/types.ts";
 import { assertBaseUrl } from "./base-url.ts";
 import { parseQuotaPeriod, type KeyQuotaConfig } from "./key-quota.ts";
 import { resolveSecret, secretVariables } from "./secrets.ts";
-import { PRESETS, isPresetId, type AuthSetting, type AuthType, type ChainKind, type Preset } from "./presets.ts";
+import { CLOUDFLARE_TOOL_PATHS, PRESETS, isPresetId, type AuthSetting, type AuthType, type ChainKind, type Preset } from "./presets.ts";
 
 export type InstanceMode = "sdk" | "pool" | "proxy";
 
-export type InstanceStatus = "ready" | "unconfigured";
+export type InstanceStatus = "ready" | "partial" | "unconfigured";
+
+export type ToolOperation = "search" | "map" | FetchOutputFormat;
 
 export const ERROR_CLASSES = [
 	"auth",
@@ -69,6 +72,7 @@ export interface ResolvedInstance {
 	userAgent?: string;
 	/** 按密钥的调用次数硬限额；未配置时继承供应商默认限额，显式 false/null 关闭。 */
 	keyQuota?: KeyQuotaConfig;
+	missingAccountFor: ("search" | FetchOutputFormat)[];
 	status: InstanceStatus;
 	warnings: string[];
 }
@@ -101,6 +105,8 @@ export interface LoadedConfig {
 	userAgent?: string;
 	warnings: string[];
 }
+
+const CLOUDFLARE_OPERATIONS = ["search", ...FETCH_FORMATS] as const;
 
 const MODES: readonly InstanceMode[] = ["sdk", "pool", "proxy"];
 
@@ -296,21 +302,20 @@ function resolveInstance(
 		}
 	}
 
-	let accountId: string | undefined;
-	if (raw.accountId !== undefined) {
-		const value = requiredString(raw.accountId, `${label}.accountId`);
-		const resolved = resolveSecret(value, env);
-		if (resolved === undefined) {
-			const missing = missingVariables([value], env);
-			warnings.push(`accountId 变量未设置：${missing.join(", ") || value}`);
-		} else {
-			accountId = resolved;
-		}
+	const paths = resolvePaths(raw.paths, preset, label);
+	const accountSetting = raw.accountId === undefined ? undefined : stringValue(raw.accountId, `${label}.accountId`).trim();
+	const accountId = resolveSecret(accountSetting, env)?.trim()
+		|| (cloudflareOAuthEligible ? options?.cloudflareOAuthToken?.accountId?.trim() : undefined);
+	const missingAccountFor = preset.requiresAccountId && !accountId
+		? CLOUDFLARE_OPERATIONS.filter((op) => paths[CLOUDFLARE_TOOL_PATHS[op]]?.includes("{accountId}"))
+		: [];
+	if (missingAccountFor.length > 0) {
+		const missing = accountSetting ? missingVariables([accountSetting], env) : [];
+		if (missing.length) warnings.push(`accountId 变量未设置：${missing.join(", ")}`);
+		const allBlocked = missingAccountFor.length === CLOUDFLARE_OPERATIONS.length;
+		warnings.push(allBlocked ? "缺少 accountId" : `缺少 accountId，以下操作不可用：${missingAccountFor.join("、")}`);
+		if (status === "ready") status = allBlocked ? "unconfigured" : "partial";
 	}
-	if (!accountId && cloudflareOAuthEligible && options?.cloudflareOAuthToken?.accountId) {
-		accountId = options.cloudflareOAuthToken.accountId;
-	}
-	if (preset.requiresAccountId && !accountId) warnings.push("accountId 待回填，OAuth 登录后自动写入");
 
 	return {
 		id,
@@ -322,7 +327,8 @@ function resolveInstance(
 		accountId,
 		model: raw.model === undefined ? undefined : requiredString(raw.model, `${label}.model`),
 		xSearch: booleanValue(raw.xSearch, `${label}.xSearch`, false),
-		paths: resolvePaths(raw.paths, preset, label),
+		paths,
+		missingAccountFor,
 		concurrency: integerInRange(raw.concurrency, `${label}.concurrency`, 1, 64, 4),
 		cooldownSeconds: integerInRange(raw.cooldownSeconds, `${label}.cooldownSeconds`, 0, 86_400, 600),
 		enabled: booleanValue(raw.enabled, `${label}.enabled`, true),
@@ -341,12 +347,27 @@ function chainPosition(instance: ResolvedInstance, kind: ChainKind): number | un
 	return instance.priority ?? instance.preset.defaultPriority[kind];
 }
 
-/** 实例可被调用：已启用且凭证已配置；链构建与传输层都用这一条判断。 */
+/** 实例已启用且至少一个操作已就绪。 */
 export function callableInstance(instance: ResolvedInstance): boolean {
-	return instance.enabled && instance.status === "ready";
+	return instance.enabled && instance.status !== "unconfigured";
+}
+
+/** 返回本地可见的缺配置原因；部分可用的实例按本次操作判断。 */
+export function instanceUnavailableReason(instance: ResolvedInstance, operation: ToolOperation): string | undefined {
+	if (!instance.enabled) return "已禁用";
+	if (instance.status === "unconfigured") return instance.warnings.join("；") || "未配置";
+	if (operation !== "map" && instance.missingAccountFor.includes(operation)) {
+		return `缺少 accountId，${operation} 不可用`;
+	}
+	return undefined;
 }
 
 function buildChain(value: unknown, kind: ChainKind, field: string, instances: ResolvedInstance[]): string[] {
+	const available = (instance: ResolvedInstance): boolean => {
+		if (instance.status !== "partial") return callableInstance(instance);
+		if (kind === "search") return !instanceUnavailableReason(instance, "search");
+		return FETCH_FORMATS.some((format) => !instanceUnavailableReason(instance, format));
+	};
 	if (value !== undefined) {
 		if (!Array.isArray(value)) invalid(`${field} 必须是数组`);
 		const byId = new Map(instances.map((instance) => [instance.id, instance]));
@@ -356,13 +377,13 @@ function buildChain(value: unknown, kind: ChainKind, field: string, instances: R
 				if (!instance) invalid(`${field} 引用了不存在的实例：${id}`);
 				return instance;
 			})
-			.filter(callableInstance)
+			.filter(available)
 			.map((instance) => instance.id);
 	}
 
 	const order = new Map(instances.map((instance, index) => [instance.id, index]));
 	return instances
-		.filter((instance) => callableInstance(instance) && chainPosition(instance, kind) !== undefined)
+		.filter((instance) => available(instance) && chainPosition(instance, kind) !== undefined)
 		.sort((left, right) => {
 			const position = (chainPosition(left, kind) ?? 0) - (chainPosition(right, kind) ?? 0);
 			if (position !== 0) return position;
@@ -391,20 +412,18 @@ function errorClassList(value: unknown, label: string, fallback: readonly ErrorC
 	});
 }
 
-function resolveFailover(value: unknown, chainLength: number): FailoverConfig {
+function resolveFailover(value: unknown): FailoverConfig {
 	const raw = optionalRecord(value, "failover");
 	const on = errorClassList(raw.on, "failover.on", DEFAULT_FAILOVER.on);
 	const stopOn = errorClassList(raw.stopOn, "failover.stopOn", DEFAULT_FAILOVER.stopOn);
 	const overlap = on.filter((name) => stopOn.includes(name));
 	if (overlap.length) invalid(`failover.on 与 failover.stopOn 不能重叠：${overlap.join(", ")}`);
 
-	const ceiling = Math.max(1, chainLength);
-	const fallbackAttempts = Math.min(DEFAULT_FAILOVER.maxAttempts, ceiling);
 	return {
 		enabled: booleanValue(raw.enabled, "failover.enabled", DEFAULT_FAILOVER.enabled),
 		on,
 		stopOn,
-		maxAttempts: integerInRange(raw.maxAttempts, "failover.maxAttempts", 1, ceiling, fallbackAttempts),
+		maxAttempts: integerAtLeast(raw.maxAttempts, "failover.maxAttempts", 1, DEFAULT_FAILOVER.maxAttempts),
 		retrySameInstance: integerAtLeast(
 			raw.retrySameInstance,
 			"failover.retrySameInstance",
@@ -462,7 +481,7 @@ export function resolveConfig(
 		searchChain,
 		fetchChain,
 		limits: resolveLimits(file.limits),
-		failover: resolveFailover(file.failover, Math.max(searchChain.length, fetchChain.length)),
+		failover: resolveFailover(file.failover),
 		cloudflareOAuth: resolveCloudflareOAuth(file.cloudflareOAuth),
 		userAgent: file.userAgent === undefined ? undefined : stringValue(file.userAgent, "userAgent"),
 		warnings: instances.flatMap((instance) => instance.warnings.map((warning) => `${instance.id}: ${warning}`)),

@@ -11,7 +11,7 @@ Connect multiple search and scraping services behind one interface with automati
 | Capability | Description |
 | --- | --- |
 | Unified search, fetch & map | Provides `web-search` for web queries, `web-fetch` for single-page Markdown, plain text, html, json, or links extraction, and `web-map` to discover URLs on a site |
-| Automatic failover | Tries configured instances in priority or custom order and switches on rate limits, quota errors, timeouts, or server failures |
+| Automatic failover | By default, rate limits, quota, authentication, network, and server errors allow failover. A timeout is in `stopOn` and stops the chain. |
 | Key rotation & quotas | Supports multiple API keys per instance with failure cooldowns, per-key call quota hard limits, and concurrency limits |
 | Flexible connection modes | Supports direct vendor APIs (`sdk`), upstream key-pool gateways (`pool`), and custom proxies (`proxy`) |
 | Live content by default | Requests fresh page content instead of stale cached copies whenever providers expose freshness controls |
@@ -94,9 +94,11 @@ When no configuration file exists yet, the extension includes an anonymous `anys
   - `pool`: Connects to an upstream key-pool gateway (`baseUrl` required); the extension sends a single gateway key and delegates rotation upstream.
   - `proxy`: Routes requests through a custom proxy (`baseUrl` required) while keeping local multi-key rotation and cooldowns (supports adding and removing multiple keys in `/search`).
 - **`baseUrl` path level**: Provide only the origin or proxy prefix (for example `https://proxy.example.com`) without endpoint paths such as `/search`, `/extract`, or `/responses`; trailing version segments (`/v1`, `/v2`, `/v4`) are normalized automatically. For Cloudflare, point to the origin or `/client` (or `/client/v4`).
-- **Credentials & environment variables**: Tencent Yuanbao uses the Service API KEY compatibility mode (`api.wsa.cloud.tencent.com/SearchPro`, Bearer `sk-...` key created under Console → Overview → Service API KEY, e.g. `${TENCENTCLOUD_WSA_APIKEY}`). Instances with missing environment variables are marked as unconfigured and skipped automatically.
+- **Credentials & environment variables**: Tencent Yuanbao uses the Service API KEY compatibility mode (`api.wsa.cloud.tencent.com/SearchPro`, Bearer `sk-...` key created under Console → Overview → Service API KEY, e.g. `${TENCENTCLOUD_WSA_APIKEY}`). Instances without usable credentials are marked as unconfigured and skipped automatically.
+- **Cloudflare account:** Default search and fetch paths contain `{accountId}`. Set `accountId` or, for an OAuth instance, use the account from its existing token. Without an account, only search or fetch paths overridden in `paths` without the placeholder are usable. The panel distinguishes unconfigured from partially available instances. Cloudflare connectivity tests use the Markdown fetch endpoint.
 - **Per-key call quota (`keyQuota`)**: Any instance can enforce a client-side per-key hard limit via `{ "limit": 2000, "period": "month" }`. Supported periods are calendar cycles (`day`, `week`, `month`, `year`) and fixed durations (`24h`, `7d`, `30d`, `2w`, etc.). Counters are persisted by SHA-256 key fingerprint in `search-usage.json` (mode `0600`) next to `search.json`. Because Tencent Yuanbao Search is postpaid and keeps billing past its free tier, `tencent` enables a default limit of `2000` calls per key per calendar month (set `keyQuota: false` to disable, or adjust/calibrate in `/search`). Exhausted keys are skipped for other keys in the pool; once all keys reach their limit, no upstream request is sent and failover advances to the next provider.
 - **Advanced options**: Set `defaultChain` and `fetchChain` to customize fallback order, or configure `limits`, `failover`, `priority`, `concurrency`, `cooldownSeconds`, and `enabled`. An xAI instance supports setting `model` (default `grok-4.7`) and `xSearch: true` to always include `x_search` (disabled by default, independent of `quality`).
+- **Attempt and page limits:** `failover.maxAttempts` is a positive integer (default `3`), independent of instance readiness. Each call tries at most the smaller of that limit and its candidate count. `limits.maxPages` is accepted in the configuration but is not used by any of the three tools.
 
 ## Tools
 

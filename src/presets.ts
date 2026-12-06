@@ -1,3 +1,4 @@
+import type { FetchOutputFormat } from "./adapters/types.ts";
 import type { KeyQuotaConfig } from "./key-quota.ts";
 
 /** 供应商预设：描述一家供应商的默认接口形态，实例只声明差异项。 */
@@ -6,6 +7,16 @@ export type PresetId = "tavily" | "exa" | "firecrawl" | "deepseek" | "xai" | "cl
 export type AuthType = "bearer" | "header" | "query" | "body" | "none";
 
 export type ChainKind = "search" | "fetch";
+
+/** Cloudflare 搜索和各抓取格式实际使用的路径键。 */
+export const CLOUDFLARE_TOOL_PATHS = {
+	search: "search",
+	markdown: "markdown",
+	text: "markdown",
+	html: "content",
+	json: "json",
+	links: "links",
+} as const satisfies Record<"search" | FetchOutputFormat, string>;
 
 export interface AuthSetting {
 	type: AuthType;
@@ -21,7 +32,7 @@ export interface Preset {
 	defaultPriority: Partial<Record<ChainKind, number>>;
 	/** 供应商允许零凭证（匿名额度）。 */
 	anonymous: boolean;
-	/** 供应商要求账号 id，缺失时先标记待回填。 */
+	/** 供应商的默认端点是否使用账号 ID。 */
 	requiresAccountId: boolean;
 	/** 供应商默认的单密钥调用限额；后付费服务默认保护，实例可覆盖或显式设为 false 关闭。 */
 	defaultKeyQuota?: KeyQuotaConfig;

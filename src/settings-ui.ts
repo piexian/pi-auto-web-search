@@ -3,6 +3,7 @@ import type { ExtensionCommandContext, KeybindingsManager, Theme } from "@earend
 import { Container, hyperlink, Input, Spacer, Text, type Component, type TUI } from "@earendil-works/pi-tui";
 import { DEFAULT_XAI_MODEL } from "./adapters/xai.ts";
 import {
+	instanceUnavailableReason,
 	callableInstance,
 	type ConfigFile,
 	type ConfigStore,
@@ -234,12 +235,16 @@ function rowLabel(source: PanelSource, instance: ResolvedInstance, service?: Pan
 	return parts.join(" · ");
 }
 
-/** 状态词：已禁用、已配置、未配置（附上警告里的变量名）。 */
-function stateOf(instance: ResolvedInstance): string {
+export function instanceStatusLabel(instance: ResolvedInstance): string {
 	if (!instance.enabled) return "已禁用";
-	if (callableInstance(instance)) return "已配置";
+	if (instance.status === "partial") return "部分可用";
+	return instance.status === "ready" ? "已配置" : "未配置";
+}
+
+function stateOf(instance: ResolvedInstance): string {
+	const label = instanceStatusLabel(instance);
 	const reason = instance.warnings.join("；");
-	return reason ? `未配置（${reason}）` : "未配置";
+	return instance.enabled && instance.status !== "ready" && reason ? `${label}（${reason}）` : label;
 }
 
 async function manageInstance(ctx: ExtensionCommandContext, deps: Deps, id: string): Promise<void> {
@@ -472,8 +477,8 @@ async function testInstance(ctx: ExtensionCommandContext, deps: Deps, id: string
 	const instance = loaded.config.instances.find((item) => item.id === id);
 	if (instance === undefined) return;
 
-	if (!callableInstance(instance)) {
-		const reason = instance.warnings.join("；") || "已禁用";
+	const reason = instanceUnavailableReason(instance, instance.preset.id === "cloudflare" ? "markdown" : "search");
+	if (reason) {
 		ctx.ui.notify(`无法测试 ${id}：${reason}`, "warning");
 		return;
 	}
@@ -552,6 +557,7 @@ function createdSummary(instance: ResolvedInstance | undefined): string {
 	const quotaNote = instance.keyQuota
 		? `；单密钥限额 ${instance.keyQuota.limit} 次/${formatQuotaPeriod(instance.keyQuota.period)}（可在编辑页调整）`
 		: "";
+	if (instance.status === "partial") return `已创建 ${instance.id}，${stateOf(instance)}${quotaNote}`;
 	if (callableInstance(instance)) return `已创建 ${instance.id}，可以调用${quotaNote}`;
 	const reason = instance.warnings.join("；") || "凭证待填写";
 	return `已创建 ${instance.id}。${reason}${quotaNote}`;

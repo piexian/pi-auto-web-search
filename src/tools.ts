@@ -5,7 +5,7 @@ import { validateToolArguments, type JsonObject, type JsonValue } from "@earendi
 import { Text } from "@earendil-works/pi-tui";
 import { Type, type Static, type TSchema } from "typebox";
 import { Value } from "typebox/value";
-import { callableInstance, ConfigStore, type LoadedConfig, type ResolveConfigOptions } from "./config.ts";
+import { ConfigStore, type LoadedConfig, type ResolveConfigOptions } from "./config.ts";
 import {
 	CloudflareOAuth,
 	DEFAULT_CONFIG_PATH,
@@ -15,7 +15,7 @@ import {
 import { HttpClient, ProviderError, type ProviderAttempt, type ProviderSkip } from "./http.ts";
 import { formatInstanceQuotaSummary, UsageStore } from "./key-quota.ts";
 import { SearchService, ToolRequestError, type ExtractResponse, type MapResponse, type SearchResponse } from "./search-service.ts";
-import { openSearchPanel, runCloudflareLogin, runCloudflareLogout } from "./settings-ui.ts";
+import { instanceStatusLabel, openSearchPanel, runCloudflareLogin, runCloudflareLogout } from "./settings-ui.ts";
 import { ADAPTERS } from "./adapters/index.ts";
 import { FETCH_FORMATS, type AdapterCapabilities, type MapLink, type SearchResult } from "./adapters/types.ts";
 
@@ -853,7 +853,7 @@ export function statusText(runtime: SearchRuntime): string {
 	const width = Math.max(...config.instances.map((instance) => instance.id.length));
 	const lines = [header, "实例："];
 	for (const instance of config.instances) {
-		const state = !instance.enabled ? "已禁用" : callableInstance(instance) ? "已配置" : "未配置";
+		const state = instanceStatusLabel(instance);
 		const quota = formatInstanceQuotaSummary(runtime.usage, instance, runtime.env);
 		const quotaPart = quota ? ` · ${quota}` : "";
 		const warnings = instance.warnings.length > 0 ? `（${instance.warnings.join("；")}）` : "";

@@ -496,7 +496,7 @@ test("stopOn 里的错误类立即返回，不试下一个实例", async (t) => 
 	assert.deepEqual(error.unattempted, [{ instance: "b", provider: "tavily" }]);
 });
 
-test("超时默认换供应商：在 stopOn 里则不换", async (t) => {
+test("超时默认属于 stopOn，不再请求下一个实例", async (t) => {
 	const slow = await startServer(async (request, response) => {
 		await new Promise((resolve) => setTimeout(resolve, 250));
 		sendJson(response, 200, { ok: true });
@@ -516,6 +516,21 @@ test("超时默认换供应商：在 stopOn 里则不换", async (t) => {
 	const error = await rejection(client.execute(["a", "b"], (target) => spec(target)));
 	assert.equal(error.code, "timeout");
 	assert.equal(healthy.requests.length, 0);
+});
+
+test("maxAttempts 大于就绪候选数时每个候选只尝试一次", async (t) => {
+	const server = await startServer((_request, response) => sendJson(response, 503, { detail: "down" }));
+	t.after(() => server.close());
+	const loaded = config([
+		instance(server.base, { id: "a" }), instance(server.base, { id: "off", enabled: false }),
+		instance(server.base, { id: "missing", keys: ["${UNSET_KEY}"] }), instance(server.base, { id: "b" }),
+	], { failover: { maxAttempts: 8 } });
+	const client = new HttpClient(loaded, { env: ENV });
+	assert.deepEqual(loaded.searchChain, ["a", "b"]);
+	const error = await rejection(client.execute(loaded.searchChain, (target) => spec(target)));
+	assert.deepEqual(error.attempts.map(({ instance }) => instance), ["a", "b"]);
+	assert.deepEqual(error.unattempted, []);
+	assert.equal(server.requests.length, 2);
 });
 
 test("maxAttempts 限制链上尝试的实例数，错误里列出未尝试的实例", async (t) => {

@@ -1,4 +1,5 @@
 import type { ResolvedInstance } from "../config.ts";
+import { CLOUDFLARE_TOOL_PATHS } from "../presets.ts";
 import type { ProviderResponse, RequestSpec } from "../http.ts";
 import type { ExtractOutput, ExtractParams, SearchAdapter, SearchHit, SearchOutput, SearchParams } from "./types.ts";
 import { asArray, asRecord, asString, businessFailure, countryGapNote, markdownForText, qualityGapNote, rejectNoMap, rejectUnsupported, sourceModeGapNote, topicGapNote } from "./util.ts";
@@ -7,13 +8,6 @@ const MAX_RESULTS = 10;
 
 /** 请求体必须带网关 id；每个账号有名为 default 的网关。 */
 const GATEWAY_ID = "default";
-
-const EXTRACT_PATH = {
-	markdown: "markdown",
-	html: "content",
-	json: "json",
-	links: "links",
-} as const;
 
 /** Web Search 返回网页摘要，不返回 Markdown 正文。 */
 function unsupportedParams(params: SearchParams): string[] {
@@ -80,7 +74,7 @@ export const cloudflareAdapter: SearchAdapter = {
 			limit: Math.min(params.limit, MAX_RESULTS),
 			options: { gateway: { id: GATEWAY_ID } },
 		};
-		return { instance, path: "search", method: "POST", body };
+		return { instance, path: CLOUDFLARE_TOOL_PATHS.search, method: "POST", body };
 	},
 
 	checkSearch(response: ProviderResponse): void {
@@ -111,7 +105,7 @@ export const cloudflareAdapter: SearchAdapter = {
 		if (params.format === "json") {
 			body.response_format = { type: "json_schema", json_schema: params.schema };
 		}
-		return { instance, path: EXTRACT_PATH[markdownForText(params.format)], method: "POST", body };
+		return { instance, path: CLOUDFLARE_TOOL_PATHS[params.format], method: "POST", body };
 	},
 
 	checkExtract(response: ProviderResponse, params: ExtractParams): void {

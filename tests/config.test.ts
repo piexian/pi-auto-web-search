@@ -27,7 +27,7 @@ function instance(preset: string, id = preset, extra: Record<string, unknown> = 
 }
 
 function allPresetInstances(): Record<string, unknown>[] {
-	return PRESET_IDS.map((preset) => instance(preset));
+	return PRESET_IDS.map((preset) => instance(preset, preset, preset === "cloudflare" ? { accountId: "acct" } : {}));
 }
 
 function tempPath(name = "search.json"): string {
@@ -131,7 +131,7 @@ test("实例 priority 覆盖预设位置，同一供应商仍按配置顺序", (
 
 test("cloudflare 写 priority 后才进搜索链", () => {
 	const loaded = resolveConfig(
-		{ instances: [instance("exa"), instance("cloudflare", "cloudflare", { priority: 5 })] },
+		{ instances: [instance("exa"), instance("cloudflare", "cloudflare", { priority: 5, accountId: "acct" })] },
 		{},
 	);
 	assert.deepEqual(loaded.searchChain, ["cloudflare", "exa"]);
@@ -233,6 +233,27 @@ test("校验 id 重复、未知 preset、未知 mode、pool 缺 baseUrl", () => 
 	);
 });
 
+test("maxAttempts 与两条有效链长度无关，凭证缺失或实例禁用不改写策略", () => {
+	const file = { instances: [instance("tavily", "main", { keys: ["${TEST_KEY}"] })], failover: { maxAttempts: 9 } };
+	for (const env of [{ TEST_KEY: "test-key" }, {}]) {
+		const loaded = resolveConfig(file, env);
+		assert.equal(loaded.failover.maxAttempts, 9);
+		const chain = env.TEST_KEY ? ["main"] : [];
+		assert.deepEqual(loaded.searchChain, chain);
+		assert.deepEqual(loaded.fetchChain, chain);
+	}
+	for (const instances of [[], [instance("tavily", "off", { enabled: false })]]) {
+		const loaded = resolveConfig({ instances, failover: file.failover }, {});
+		assert.equal(loaded.failover.maxAttempts, 9);
+		assert.deepEqual(loaded.searchChain, []);
+		assert.deepEqual(loaded.fetchChain, []);
+	}
+	assert.equal(resolveConfig({ instances: [] }, {}).failover.maxAttempts, 3);
+	for (const maxAttempts of [0, -1, 1.5, "3", null]) {
+		assert.throws(() => resolveConfig({ instances: [], failover: { maxAttempts } }, {}), /failover\.maxAttempts/);
+	}
+});
+
 test("数值越界与未知错误类报错", () => {
 	assert.throws(
 		() => resolveConfig({ instances: [instance("tavily", "x", { priority: 1000 })] }, {}),
@@ -283,10 +304,12 @@ test("baseUrl 规范化后拼接，Cloudflare 保留 /client/v4", () => {
 	);
 });
 
-test("cloudflare 缺 accountId 只警告待回填", () => {
-	const loaded = resolveConfig({ instances: [instance("cloudflare")] }, {});
-	assert.equal(loaded.instances[0]?.status, "ready");
-	assert.match(loaded.instances[0]?.warnings.join(" ") ?? "", /待回填/);
+test("Cloudflare 默认端点缺少 accountId 时未就绪，两条有效链均排除该实例", () => {
+	const loaded = resolveConfig({ instances: [instance("cloudflare")], defaultChain: ["cloudflare"] }, {});
+	assert.equal(loaded.instances[0]?.status, "unconfigured");
+	assert.match(loaded.instances[0]?.warnings.join("；") ?? "", /缺少 accountId/);
+	assert.deepEqual(loaded.searchChain, []);
+	assert.deepEqual(loaded.fetchChain, []);
 });
 
 test("userAgent 空字符串保留，表示不发送该头", () => {
@@ -411,7 +434,7 @@ test("配置文件不存在时返回默认 anysearch 兜底，移除后不再兜
 	assert.deepEqual(initial.searchChain, ["anysearch"]);
 	assert.deepEqual(initial.fetchChain, ["anysearch"]);
 	assert.equal(initial.limits.maxResults, 20);
-	assert.equal(initial.failover.maxAttempts, 1);
+	assert.equal(initial.failover.maxAttempts, 3);
 
 	// 首次添加其他供应商时保留 anysearch 在链尾兜底。
 	const withTavily = store.update((file) => {
@@ -437,6 +460,17 @@ test("配置文件不存在时返回默认 anysearch 兜底，移除后不再兜
 	assert.deepEqual(empty.instances, []);
 	assert.deepEqual(empty.searchChain, []);
 	assert.deepEqual(empty.fetchChain, []);
+});
+
+test("账号和凭据分别判定：缺少凭据不能部分就绪，已有令牌但缺账号只放行自定义端点", () => {
+	const cf = instance("cloudflare", "cf", { keys: [], paths: { markdown: "/text" } });
+	const noToken = resolveConfig({ instances: [cf] }, {});
+	assert.equal(noToken.instances[0]?.status, "unconfigured");
+	assert.deepEqual(noToken.fetchChain, []);
+	const tokenWithoutAccount = resolveConfig({ instances: [cf] }, {}, { cloudflareOAuthToken: {} });
+	assert.equal(tokenWithoutAccount.instances[0]?.status, "partial");
+	assert.deepEqual(tokenWithoutAccount.instances[0]?.missingAccountFor, ["search", "html", "json", "links"]);
+	assert.deepEqual(tokenWithoutAccount.fetchChain, ["cf"]);
 });
 
 test("cloudflare sdk 实例在无静态 key 时按 OAuth 令牌判定就绪并回退 accountId", () => {

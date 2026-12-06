@@ -1,4 +1,4 @@
-import { callableInstance, type LoadedConfig, type ResolvedInstance } from "./config.ts";
+import { instanceUnavailableReason, type LoadedConfig, type ResolvedInstance, type ToolOperation } from "./config.ts";
 import { ProviderError, type HttpClient, type ProviderAttempt, type ProviderSkip, type RateLimitInfo } from "./http.ts";
 import type { KeyState } from "./key-pool.ts";
 import type { PresetId } from "./presets.ts";
@@ -252,7 +252,7 @@ export class SearchService {
 		const { params, notes: paramNotes } = normalizeParams(this.config, request);
 		const { chain, skipped } = this.resolveChain(
 			request,
-			"web-search",
+			"search",
 			(instance) => this.adapterFor(instance).unsupported(params, instance),
 		);
 		const response = await this.client.execute(
@@ -297,7 +297,7 @@ export class SearchService {
 		const params: ExtractParams = { url, format };
 		if (request.schema !== undefined) params.schema = request.schema;
 
-		const { chain, skipped } = this.resolveChain(request, "web-fetch", (instance) =>
+		const { chain, skipped } = this.resolveChain(request, format, (instance) =>
 			this.fetchGap(instance, params),
 		);
 		const response = await this.client.execute(
@@ -337,7 +337,7 @@ export class SearchService {
 		const instructions = request.instructions?.trim();
 		if (instructions) params.instructions = instructions;
 
-		const { chain, skipped } = this.resolveChain(request, "web-map", (instance) =>
+		const { chain, skipped } = this.resolveChain(request, "map", (instance) =>
 			this.mapGap(instance),
 		);
 		const response = await this.client.execute(
@@ -370,12 +370,12 @@ export class SearchService {
 	/** 实例测试只调用目标实例；工具调用只在当前操作的有效链内筛选。 */
 	private resolveChain(
 		request: ServiceRoute,
-		operation: "web-search" | "web-fetch" | "web-map",
+		operation: ToolOperation,
 		capability: (instance: ResolvedInstance) => string[],
 	): ResolvedChain {
 		if (request.instance !== undefined) {
 			const instance = this.instanceOf(request.instance);
-			const unavailable = this.unavailableReason(instance);
+			const unavailable = this.unavailableReason(instance, operation);
 			if (unavailable) throw new ToolRequestError("实例不可用", `实例不可用：${instance.id}（${unavailable}）`);
 			const unsupported = capability(instance);
 			if (unsupported.length > 0) {
@@ -384,14 +384,14 @@ export class SearchService {
 			return { chain: [instance.id], skipped: [] };
 		}
 
-		const ids = operation === "web-search" ? this.config.searchChain : this.config.fetchChain;
+		const ids = operation === "search" ? this.config.searchChain : this.config.fetchChain;
 		const chain: string[] = [];
 		const skipped: string[] = [];
 		const gaps = new Set<string>();
 		for (const id of ids) {
 			const instance = this.instanceOf(id);
 			if (request.provider !== undefined && instance.preset.id !== request.provider) continue;
-			const unavailable = this.unavailableReason(instance);
+			const unavailable = this.unavailableReason(instance, operation);
 			if (unavailable) {
 				skipped.push(`已跳过 ${id}：${unavailable}`);
 				continue;
@@ -406,16 +406,17 @@ export class SearchService {
 		}
 
 		if (chain.length === 0) {
-			const subject = request.provider ? `${operation}（${request.provider}）` : operation;
+			const tool = operation === "search" ? "web-search" : operation === "map" ? "web-map" : "web-fetch";
+			const subject = request.provider ? `${tool}（${request.provider}）` : tool;
 			const message = gaps.size > 0
 				? `${subject}：当前可用供应商不支持 ${[...gaps].join("、")}`
 				: `${subject}：没有可用供应商，请运行 /search 查看配置`;
 			if (request.provider !== undefined) {
 				const reason = skipped.join("；") || "当前链上没有该供应商的可用实例";
-				throw new ToolRequestError(message, `${operation} 的供应商 ${request.provider} 没有可调用的实例：${reason}`);
+				throw new ToolRequestError(message, `${tool} 的供应商 ${request.provider} 没有可调用的实例：${reason}`);
 			}
 			const reasons = skipped.length > 0 ? skipped.join("；") : this.config.instances
-				.map((instance) => `${instance.id}：${this.unavailableReason(instance) ?? "不在链上"}`)
+				.map((instance) => `${instance.id}：${this.unavailableReason(instance, operation) ?? "不在链上"}`)
 				.join("；");
 			throw new ToolRequestError(message, `没有可调用的实例：${reasons || "链为空"}`);
 		}
@@ -447,10 +448,9 @@ export class SearchService {
 		return this.adapterFor(instance).capabilities.map ? [] : ["站点地图"];
 	}
 
-	private unavailableReason(instance: ResolvedInstance): string | undefined {
-		if (!callableInstance(instance)) {
-			return instance.warnings.join("；") || (instance.enabled ? "未配置" : "已禁用");
-		}
+	private unavailableReason(instance: ResolvedInstance, operation: ToolOperation): string | undefined {
+		const reason = instanceUnavailableReason(instance, operation);
+		if (reason) return reason;
 		if (!this.adapters[instance.preset.id]) return `${instance.preset.id} 适配器尚未实现`;
 		return undefined;
 	}

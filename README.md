@@ -11,7 +11,7 @@
 | 能力 | 说明 |
 | --- | --- |
 | 统一搜索、抓取与站点地图 | 提供 `web-search`（联网搜索）、`web-fetch`（单页正文提取，支持 Markdown、纯文本、html、json 与 links）和 `web-map`（遍历站点发现 URL） |
-| 多实例自动故障切换 | 按默认优先级或自定义顺序依次尝试，遇到限流、额度不足、超时或服务异常自动切到下一个实例 |
+| 多实例自动故障切换 | 默认遇到限流、额度不足、认证、网络或服务端错误时尝试下一实例；超时属于 `stopOn`，不会继续切换 |
 | 多 Key 轮换与冷却 | 单实例可配置多个 API Key，失败自动冷却并切换，支持按密钥调用次数硬限额与并发控制 |
 | 多种接入方式 | 支持直连官方（`sdk`）、上游密钥池网关（`pool`）和自定义代理转发（`proxy`） |
 | 实时正文策略 | 搜索和抓取正文默认优先获取最新页面内容，避免返回过时缓存 |
@@ -94,9 +94,11 @@ pi -e .
   - `pool`：接入自带 Key 池的上游中转网关（需填写 `baseUrl`），插件侧只发一把网关 Key，轮换交给上游。
   - `proxy`：通过自定义代理转发请求（需填写 `baseUrl`），仍由插件本地做多 Key 轮换与冷却（支持添加或逐条移除多个 Key）。
 - **`baseUrl` 填写层级**：只需填到域名或反代前缀（例如 `https://proxy.example.com`），不要包含 `/search`、`/extract`、`/responses` 等具体接口路径；结尾的 `/v1`、`/v2`、`/v4` 版本段会自动归一化处理。Cloudflare 可填到 `/client` 或 `/client/v4`。
-- **凭证与环境变量**：腾讯云元宝搜索采用服务 API KEY 兼容模式（`api.wsa.cloud.tencent.com/SearchPro`，在控制台「概览 > 服务 API KEY 方式」创建 `sk-...` 密钥，推荐使用 `${TENCENTCLOUD_WSA_APIKEY}`）。当环境变量缺失时，对应实例会被标记为“未配置”并自动跳过，不影响其他实例。
+- **凭证与环境变量**：腾讯云元宝搜索采用服务 API KEY 兼容模式（`api.wsa.cloud.tencent.com/SearchPro`，在控制台「概览 > 服务 API KEY 方式」创建 `sk-...` 密钥，推荐使用 `${TENCENTCLOUD_WSA_APIKEY}`）。没有可用凭据的实例会标为“未配置”并跳过。
+- **Cloudflare 账号**：默认搜索和抓取路径包含 `{accountId}`。可设置 `accountId`，或由使用 OAuth 的实例读取现有令牌的账号。缺少账号时，只能调用自定义 `paths` 中不含占位符的搜索或抓取端点。面板会区分“未配置”和“部分可用”，Cloudflare 连通性测试仍使用 Markdown 抓取端点。
 - **按密钥调用次数限额（`keyQuota`）**：支持为任意实例配置 `{ "limit": 2000, "period": "month" }`，周期支持自然周期（`day`、`week`、`month`、`year`）与固定时长（`24h`、`7d`、`30d`、`2w` 等），用量以密钥 SHA-256 指纹持久化在配置同目录的 `search-usage.json`（权限 `0600`）。由于腾讯云元宝搜索属于后付费服务且超出免费额度不会自动停服，`tencent` 实例默认启用单密钥每自然月 `2000` 次硬拦截（可设为 `keyQuota: false` 关闭或在 `/search` 面板修改/校准）；单密钥达到上限后自动切换到池内下一把未满密钥，全部用满时直接停止发请求并触发故障切换。
 - **高级选项**：可通过 `defaultChain` / `fetchChain` 指定搜索与抓取的回退顺序，也可配置 `limits`、`failover`、`priority`、`concurrency`、`cooldownSeconds` 与 `enabled`。xAI 实例支持配置 `model`（默认 `grok-4.7`）以及 `xSearch: true` 固定启用 `x_search`（默认关闭，不受 `quality` 影响）。
+- **尝试次数与页数**：`failover.maxAttempts` 是正整数，默认 3，不随实例就绪状态改变；如果本次候选数小于该值，就只尝试这些候选实例。`limits.maxPages` 可保留在配置中，但三个工具均不使用它。
 
 ## 工具说明
 

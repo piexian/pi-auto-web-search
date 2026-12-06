@@ -1,0 +1,121 @@
+import assert from "node:assert/strict";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test, { type TestContext } from "node:test";
+import type { ExtensionCommandContext, ExtensionToolContext } from "@earendil-works/pi-coding-agent";
+import { instanceRows } from "../src/settings-ui.ts";
+import { createFetchTool, createSearchCommand, createSearchTool, SearchRuntime, statusText } from "../src/tools.ts";
+import { sendJson, startMockServer } from "./mock-server.ts";
+
+const url = "https://example.com/";
+const ctx = {} as ExtensionToolContext;
+
+function runtimeFor(t: TestContext, instances: Record<string, unknown>[], order: string[]) {
+	const dir = mkdtempSync(join(tmpdir(), "pi-cf-readiness-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const configPath = join(dir, "search.json");
+	writeFileSync(configPath, JSON.stringify({ instances, defaultChain: order, fetchChain: order, failover: { maxAttempts: 8 } }));
+	return new SearchRuntime({ configPath, env: {} });
+}
+
+async function connectionTest(runtime: SearchRuntime, id: string): Promise<string> {
+	let text = "";
+	const commandCtx = { ui: { notify: (message: string) => { text = message; } } } as ExtensionCommandContext;
+	await createSearchCommand(runtime).handler(`test ${id}`, commandCtx);
+	return text;
+}
+
+test("无账号的 Cloudflare 网关按实际搜索和抓取端点决定状态与路由", async (t) => {
+	const paths = { search: "/private/find", markdown: "/private/md", content: "/private/html", json: "/private/json", links: "/private/links" };
+	const endpoint = { search: paths.search, markdown: paths.markdown, text: paths.markdown, html: paths.content, json: paths.json, links: paths.links };
+	const operations = ["search", "markdown", "text", "html", "json", "links"] as const;
+	const cases: { label: string; paths: Record<string, string>; available: readonly (typeof operations)[number][] }[] = [
+		{ label: "默认端点", paths: {}, available: [] },
+		{ label: "只覆盖未接入的 crawl", paths: { crawl: "/private/crawl" }, available: [] },
+		{ label: "只有搜索", paths: { search: paths.search }, available: ["search"] },
+		{ label: "搜索和 JSON", paths: { search: paths.search, json: paths.json }, available: ["search", "json"] },
+		{ label: "部分抓取格式", paths: { markdown: paths.markdown, links: paths.links, content: "/private/{accountId}/html" }, available: ["markdown", "text", "links"] },
+		{ label: "所有已接入端点都无需账号", paths, available: operations },
+	];
+	for (const item of cases) {
+		await t.test(item.label, async (t) => {
+			const server = await startMockServer((request, response) => {
+				if (request.path.startsWith("/fallback/")) {
+					return sendJson(response, 200, { success: true, data: { web: [], markdown: "page", html: "<p>page</p>", json: "page", links: [] } });
+				}
+				const result = request.path === paths.search ? { items: [] } : request.path === paths.links ? [] : "page";
+				sendJson(response, 200, { success: true, result });
+			});
+			t.after(() => server.close());
+			const runtime = runtimeFor(t, [
+				{ id: "private-cf", preset: "cloudflare", mode: "proxy", baseUrl: server.base, keys: ["gateway-key"], accountId: "${PRIVATE_ACCOUNT}", paths: item.paths },
+				{ id: "fallback", preset: "firecrawl", baseUrl: `${server.base}/fallback`, keys: ["local-key"] },
+			], ["private-cf", "fallback"]);
+			const { config, service } = runtime.snapshot();
+			const label = item.available.length === 0 ? "未配置" : item.available.length === operations.length ? "已配置" : "部分可用";
+			assert.ok(instanceRows(runtime, config, service)[0]?.label.includes(label));
+			assert.match(statusText(runtime), new RegExp(`private-cf +cloudflare · proxy · ${label}`));
+			assert.equal(config.searchChain.includes("private-cf"), item.available.includes("search"));
+			assert.equal(config.fetchChain.includes("private-cf"), item.available.some((op) => op !== "search"));
+
+			const search = createSearchTool(runtime);
+			const fetch = createFetchTool(runtime);
+			for (const op of operations) {
+				const args = op === "json" ? { url, schema: { type: "string" } } : { url };
+				const run = (route: { provider?: "cloudflare" }) => op === "search"
+					? search.execute("id", { query: "page", ...route }, undefined, undefined, ctx)
+					: fetch.execute("id", { ...args, format: op, ...route }, undefined, undefined, ctx);
+				const available = item.available.includes(op);
+				const before = server.requests.length;
+				if (!available) {
+					const pinned = await run({ provider: "cloudflare" });
+					assert.equal(pinned.isError, true);
+					assert.deepEqual((pinned.structuredContent as { attempts: unknown[] }).attempts, []);
+					assert.doesNotMatch(JSON.stringify([pinned.content, pinned.structuredContent]), /private|PRIVATE_ACCOUNT|accountId/);
+					const exact = op === "search" ? service.search({ query: "page", instance: "private-cf" })
+						: service.extract({ ...args, format: op, instance: "private-cf" });
+					await assert.rejects(exact, /缺少 accountId/);
+					assert.equal(server.requests.length, before);
+				}
+				const result = await run({});
+				assert.ok(!result.isError, `${item.label}/${op}`);
+				assert.equal(result.details.instance, available ? "private-cf" : "fallback");
+				assert.equal(result.details.degraded, false);
+				assert.doesNotMatch(JSON.stringify([result.content, result.structuredContent]), /PRIVATE_ACCOUNT|private-cf|\/private\//);
+				assert.equal(runtime.lastFailure("private-cf"), undefined);
+				const expectedPath = available ? endpoint[op] : op === "search" ? "/fallback/v2/search" : "/fallback/v2/scrape";
+				assert.deepEqual(server.requests.slice(before).map(({ path }) => path), [expectedPath]);
+			}
+			if (!item.available.includes("markdown")) {
+				const before = server.requests.length;
+				assert.match(await connectionTest(runtime, "private-cf"), /缺少 accountId/);
+				assert.equal(server.requests.length, before);
+			}
+		});
+	}
+});
+
+test("OAuth 账号仅供匹配的实例使用，显式账号优先，读取与测试连接不回填文件", async (t) => {
+	const server = await startMockServer((_request, response) => sendJson(response, 200, { success: true, result: "page" }));
+	t.after(() => server.close());
+	const base = { preset: "cloudflare", baseUrl: server.base };
+	const runtime = runtimeFor(t, [
+		{ ...base, id: "oauth", keys: [] },
+		{ ...base, id: "explicit", keys: [], accountId: "acct-explicit" },
+		{ ...base, id: "static", keys: ["local-key"] },
+		{ ...base, id: "proxy", mode: "proxy", keys: ["local-key"] },
+	], ["oauth", "explicit", "static", "proxy"]);
+	writeFileSync(runtime.tokenPath, JSON.stringify({ access_token: "local-oauth", expires_at: Math.floor(Date.now() / 1000) + 3600, account_id: "acct-token" }));
+	const original = readFileSync(runtime.configPath, "utf8");
+	const { config } = runtime.snapshot();
+	assert.deepEqual(config.fetchChain, ["oauth", "explicit"]);
+	for (const id of ["static", "proxy"]) assert.match(await connectionTest(runtime, id), /缺少 accountId/);
+	assert.equal(server.requests.length, 0);
+	for (const id of ["oauth", "explicit"]) assert.match(await connectionTest(runtime, id), /连接正常/);
+	assert.deepEqual(server.requests.map(({ path }) => path), [
+		"/v4/accounts/acct-token/browser-rendering/markdown", "/v4/accounts/acct-explicit/browser-rendering/markdown",
+	]);
+	assert.ok(server.requests.every((request) => request.headers.authorization === "Bearer local-oauth"));
+	assert.equal(readFileSync(runtime.configPath, "utf8"), original);
+});
