@@ -91,10 +91,23 @@ export interface ConfigFile {
 	[key: string]: unknown;
 }
 
+/** Cloudflare OAuth 令牌摘要；存在时允许免静态 key 的 cloudflare sdk 实例就绪。 */
+export interface CloudflareOAuthTokenSummary {
+	accountId?: string;
+}
+
+/** 回填 Cloudflare accountId 时的可选筛选条件。 */
+export interface BackfillCloudflareOptions {
+	/** 仅回填指定实例；未传时匹配所有使用 OAuth 的实例。 */
+	instanceId?: string;
+	/** 当实例当前绑定的字面量 accountId 等于该值时，允许在重新登录后替换为新账号。 */
+	replaceAccountId?: string;
+}
+
 /** 解析配置时的运行时上下文，保持 resolveConfig 纯函数且便于测试隔离。 */
 export interface ResolveConfigOptions {
-	/** Cloudflare OAuth 令牌摘要；存在时允许免静态 key 的 cloudflare sdk 实例就绪。 */
-	cloudflareOAuthToken?: { accountId?: string };
+	/** 按实例 ID 索引的 Cloudflare OAuth 令牌摘要。 */
+	cloudflareOAuthTokens?: Readonly<Record<string, CloudflareOAuthTokenSummary>>;
 }
 
 export interface LoadedConfig {
@@ -291,7 +304,7 @@ function resolveInstance(
 	const enabled = booleanValue(raw.enabled, `${label}.enabled`, true);
 	const usesCloudflareOAuth = enabled && preset.id === "cloudflare" && mode === "sdk"
 		&& auth.type === "bearer" && keys.length === 0;
-	const oauthToken = usesCloudflareOAuth ? options?.cloudflareOAuthToken : undefined;
+	const oauthToken = usesCloudflareOAuth ? options?.cloudflareOAuthTokens?.[id] : undefined;
 	let status: InstanceStatus = "ready";
 	if (auth.type === "none" && keys.length === 0) {
 		status = "ready";
@@ -536,7 +549,11 @@ export class ConfigStore {
 	}
 
 	/** 从同一份配置快照选择 OAuth 回填目标，没有目标时保留原文件。 */
-	backfillCloudflareAccountId(accountId: string, env: NodeJS.ProcessEnv): string[] {
+	backfillCloudflareAccountId(
+		accountId: string,
+		env: NodeJS.ProcessEnv,
+		options: BackfillCloudflareOptions = {},
+	): string[] {
 		const { raw, text, exists } = this.read();
 		if (!exists) return [];
 		const file = parseConfigText(text, this.path);
@@ -544,7 +561,14 @@ export class ConfigStore {
 		const updated: string[] = [];
 		if (!Array.isArray(file.instances)) return updated;
 		for (const [index, instance] of instances.entries()) {
-			if (!instance.usesCloudflareOAuth || instance.accountIdSetting) continue;
+			if (options.instanceId !== undefined && instance.id !== options.instanceId) continue;
+			if (!instance.usesCloudflareOAuth) continue;
+			const current = instance.accountIdSetting;
+			const canReplace = options.replaceAccountId !== undefined
+				&& current === options.replaceAccountId
+				&& current !== accountId
+				&& secretVariables(current).length === 0;
+			if (current && !canReplace) continue;
 			file.instances[index].accountId = accountId;
 			updated.push(instance.id);
 		}

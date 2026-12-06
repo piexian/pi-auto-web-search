@@ -467,13 +467,13 @@ test("账号和凭据分别判定：缺少凭据不能部分就绪，已有令�
 	const noToken = resolveConfig({ instances: [cf] }, {});
 	assert.equal(noToken.instances[0]?.status, "unconfigured");
 	assert.deepEqual(noToken.fetchChain, []);
-	const tokenWithoutAccount = resolveConfig({ instances: [cf] }, {}, { cloudflareOAuthToken: {} });
+	const tokenWithoutAccount = resolveConfig({ instances: [cf] }, {}, { cloudflareOAuthTokens: { cf: {} } });
 	assert.equal(tokenWithoutAccount.instances[0]?.status, "partial");
 	assert.deepEqual(tokenWithoutAccount.instances[0]?.missingAccountFor, ["search", "html", "json", "links"]);
 	assert.deepEqual(tokenWithoutAccount.fetchChain, ["cf"]);
 });
 
-test("cloudflare sdk 实例在无静态 key 时按 OAuth 令牌判定就绪并回退 accountId", () => {
+test("cloudflare sdk 实例在无静态 key 时按实例独立的 OAuth 令牌判定就绪并回退 accountId", () => {
 	const withoutOAuth = resolveConfig(
 		{ instances: [{ id: "cf", preset: "cloudflare", mode: "sdk", keys: [] }] },
 		{},
@@ -483,11 +483,18 @@ test("cloudflare sdk 实例在无静态 key 时按 OAuth 令牌判定就绪并�
 	assert.match(withoutOAuth.instances[0]?.warnings.join(" ") ?? "", /Cloudflare OAuth/);
 
 	const withOAuth = resolveConfig(
-		{ instances: [{ id: "cf", preset: "cloudflare", mode: "sdk", keys: [] }] },
+		{
+			instances: [
+				{ id: "cf-a", preset: "cloudflare", mode: "sdk", keys: [] },
+				{ id: "cf-b", preset: "cloudflare", mode: "sdk", keys: [] },
+			],
+		},
 		{},
-		{ cloudflareOAuthToken: { accountId: "acct-oauth-9" } },
+		{ cloudflareOAuthTokens: { "cf-a": { accountId: "acct-oauth-9" } } },
 	);
 	assert.equal(withOAuth.instances[0]?.status, "ready");
 	assert.equal(withOAuth.instances[0]?.accountId, "acct-oauth-9");
-	assert.deepEqual(withOAuth.fetchChain, ["cf"]);
+	assert.equal(withOAuth.instances[1]?.status, "unconfigured");
+	assert.equal(withOAuth.instances[1]?.accountId, undefined);
+	assert.deepEqual(withOAuth.fetchChain, ["cf-a"]);
 });

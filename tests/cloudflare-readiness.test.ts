@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
@@ -96,7 +96,7 @@ test("无账号的 Cloudflare 网关按实际搜索和抓取端点决定状态�
 	}
 });
 
-test("OAuth 账号仅供匹配的实例使用，显式账号优先，读取与测试连接不回填文件", async (t) => {
+test("旧版 OAuth 令牌自动转换并仅供匹配的实例使用，显式账号优先，读取与测试连接不回填文件", async (t) => {
 	const server = await startMockServer((_request, response) => sendJson(response, 200, { success: true, result: "page" }));
 	t.after(() => server.close());
 	const base = { preset: "cloudflare", baseUrl: server.base };
@@ -107,10 +107,16 @@ test("OAuth 账号仅供匹配的实例使用，显式账号优先，读取与�
 		{ ...base, id: "static", keys: ["local-key"] },
 		{ ...base, id: "proxy", mode: "proxy", keys: ["local-key"] },
 	], ["oauth", "explicit", "bound", "static", "proxy"]);
-	writeFileSync(runtime.tokenPath, JSON.stringify({ access_token: "local-oauth", expires_at: Math.floor(Date.now() / 1000) + 3600, account_id: "acct-token" }));
+	writeFileSync(runtime.legacyTokenPath, JSON.stringify({ access_token: "local-oauth", expires_at: Math.floor(Date.now() / 1000) + 3600, account_id: "acct-token" }));
 	const original = readFileSync(runtime.configPath, "utf8");
 	const mtime = statSync(runtime.configPath, { bigint: true }).mtimeNs;
 	const { config } = runtime.snapshot();
+	assert.equal(existsSync(runtime.legacyTokenPath), false);
+	assert.deepEqual(readdirSync(runtime.oauthDir).sort(), [
+		"bound+acct-token.json",
+		"explicit+acct-token.json",
+		"oauth+acct-token.json",
+	]);
 	assert.deepEqual(config.fetchChain, ["oauth", "explicit", "bound"]);
 	for (const id of ["static", "proxy", "bound"]) assert.match(await connectionTest(runtime, id), /缺少 accountId/);
 	assert.equal(server.requests.length, 0);

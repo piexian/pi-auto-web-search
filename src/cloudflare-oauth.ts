@@ -4,17 +4,22 @@ import {
 	existsSync,
 	mkdirSync,
 	openSync,
+	readdirSync,
 	readFileSync,
 	renameSync,
+	statSync,
 	unlinkSync,
 	writeFileSync,
 } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
-import { ConfigStore, type CloudflareOAuthConfig } from "./config.ts";
+import { ConfigStore, type BackfillCloudflareOptions, type CloudflareOAuthConfig } from "./config.ts";
 
-/** 默认令牌文件路径。 */
-export const DEFAULT_TOKEN_PATH = join(homedir(), ".pi", "agent", "search-oauth.json");
+/** 默认多实例 OAuth 令牌目录。 */
+export const DEFAULT_TOKEN_DIR = join(homedir(), ".pi", "agent", "search-oauth");
+
+/** 旧版全局单令牌文件路径，检测到后按目标实例自动转换。 */
+export const DEFAULT_LEGACY_TOKEN_PATH = join(homedir(), ".pi", "agent", "search-oauth.json");
 
 /** 默认配置文件路径，登录后回填 accountId。 */
 export const DEFAULT_CONFIG_PATH = join(homedir(), ".pi", "agent", "search.json");
@@ -77,9 +82,12 @@ export interface LogoutResult {
 }
 
 export interface CloudflareOAuthOptions {
+	/** 该令牌绑定的 Cloudflare 实例 ID。 */
+	instanceId: string;
 	/** 配置里的 cloudflareOAuth 段，授权链接与换发都用它。 */
 	config: CloudflareOAuthConfig;
-	tokenPath?: string;
+	/** 多实例令牌保存目录，默认 ~/.pi/agent/search-oauth。 */
+	tokenDir?: string;
 	configPath?: string;
 	fetch?: typeof globalThis.fetch;
 	/** 返回 epoch 毫秒。 */
@@ -141,8 +149,157 @@ export function parseAuthorizationCode(
 	return { code, state };
 }
 
-/** 读取本地保存的 OAuth 令牌；缺失或损坏时返回 undefined。 */
-export function readOAuthToken(path: string = DEFAULT_TOKEN_PATH): OAuthToken | undefined {
+const INSTANCE_ID_RE = /^[A-Za-z0-9_-]+$/;
+
+function isEnoent(error: unknown): boolean {
+	return typeof error === "object" && error !== null && (error as NodeJS.ErrnoException).code === "ENOENT";
+}
+
+function unlinkIfExists(path: string): void {
+	try {
+		unlinkSync(path);
+	} catch (error) {
+		if (!isEnoent(error)) throw error;
+	}
+}
+
+function assertInstanceId(instanceId: string): string {
+	if (!INSTANCE_ID_RE.test(instanceId)) {
+		throw new Error(`Cloudflare OAuth 实例 ID 格式无效：${instanceId}`);
+	}
+	return instanceId;
+}
+
+/** 构造实例令牌文件名：<instanceId>+<accountId>.json，缺失 accountId 时为 <instanceId>.json。 */
+export function instanceTokenFileName(instanceId: string, accountId?: string): string {
+	assertInstanceId(instanceId);
+	const safeAccount = (accountId ?? "").trim().replace(/[^A-Za-z0-9_-]+/g, "");
+	return safeAccount ? `${instanceId}+${safeAccount}.json` : `${instanceId}.json`;
+}
+
+/** 从令牌文件名提取实例 ID；非约定格式的 .json 或临时文件返回 undefined。 */
+export function instanceIdFromTokenFile(fileName: string): string | undefined {
+	if (!fileName.endsWith(".json")) return undefined;
+	const stem = fileName.slice(0, -".json".length);
+	const plusIndex = stem.indexOf("+");
+	if (plusIndex === -1) return INSTANCE_ID_RE.test(stem) ? stem : undefined;
+	if (stem.indexOf("+", plusIndex + 1) !== -1) return undefined;
+	const instanceId = stem.slice(0, plusIndex);
+	const accountPart = stem.slice(plusIndex + 1);
+	return INSTANCE_ID_RE.test(instanceId) && INSTANCE_ID_RE.test(accountPart) ? instanceId : undefined;
+}
+
+/** 判断目录里的文件名是否归属指定实例。 */
+export function isInstanceTokenFile(fileName: string, instanceId: string): boolean {
+	return instanceIdFromTokenFile(fileName) === instanceId;
+}
+
+/** 列出指定实例在令牌目录下的全部候选文件，按修改时间倒序排列。 */
+export function findInstanceTokenFiles(tokenDir: string, instanceId: string): string[] {
+	if (!INSTANCE_ID_RE.test(instanceId)) return [];
+	let entries: string[];
+	try {
+		entries = readdirSync(tokenDir);
+	} catch (error) {
+		if (isEnoent(error)) return [];
+		throw error;
+	}
+
+	const matched: { name: string; path: string; mtimeMs: number }[] = [];
+	for (const name of entries) {
+		if (!isInstanceTokenFile(name, instanceId)) continue;
+		const fullPath = join(tokenDir, name);
+		try {
+			matched.push({ name, path: fullPath, mtimeMs: statSync(fullPath).mtimeMs });
+		} catch (error) {
+			if (!isEnoent(error)) throw error;
+		}
+	}
+
+	matched.sort((a, b) => b.mtimeMs - a.mtimeMs || b.name.localeCompare(a.name));
+	return matched.map((item) => item.path);
+}
+
+/** 读取指定实例的有效 OAuth 令牌及路径；文件损坏时原样保留并返回 undefined。 */
+export function readInstanceOAuthToken(
+	tokenDir: string,
+	instanceId: string,
+): { path: string; token: OAuthToken } | undefined {
+	for (const path of findInstanceTokenFiles(tokenDir, instanceId)) {
+		const token = readTokenFile(path);
+		if (token) return { path, token };
+	}
+	return undefined;
+}
+
+/** 读取令牌目录下全部有效实例令牌，按实例 ID 映射。 */
+export function readAllInstanceOAuthTokens(tokenDir: string): Record<string, OAuthToken> {
+	let entries: string[];
+	try {
+		entries = readdirSync(tokenDir);
+	} catch (error) {
+		if (isEnoent(error)) return {};
+		throw error;
+	}
+
+	const ids = new Set<string>();
+	for (const name of entries) {
+		const id = instanceIdFromTokenFile(name);
+		if (id) ids.add(id);
+	}
+
+	const tokens: Record<string, OAuthToken> = {};
+	for (const id of [...ids].sort()) {
+		const found = readInstanceOAuthToken(tokenDir, id);
+		if (found) tokens[id] = found.token;
+	}
+	return tokens;
+}
+
+/** 将实例令牌原子写入 <instanceId>+<accountId>.json，并清理同实例的旧文件名。 */
+export function saveInstanceOAuthToken(tokenDir: string, instanceId: string, token: OAuthToken): string {
+	assertInstanceId(instanceId);
+	const existing = findInstanceTokenFiles(tokenDir, instanceId);
+	const target = join(tokenDir, instanceTokenFileName(instanceId, token.account_id));
+	writeTokenFile(target, token);
+	for (const path of existing) {
+		if (path !== target) unlinkIfExists(path);
+	}
+	return target;
+}
+
+/** 删除指定实例在令牌目录下的全部文件。 */
+export function clearInstanceOAuthTokens(tokenDir: string, instanceId: string): void {
+	for (const path of findInstanceTokenFiles(tokenDir, instanceId)) {
+		unlinkIfExists(path);
+	}
+}
+
+/** 将旧版全局 search-oauth.json 直接转换为各实例独立文件后删除旧文件；损坏或无目标实例时保留原文件。 */
+export function migrateLegacyOAuthToken(options: {
+	legacyTokenPath: string;
+	tokenDir: string;
+	instanceIds: readonly string[];
+}): string[] {
+	if (!existsSync(options.legacyTokenPath)) return [];
+	const legacy = readTokenFile(options.legacyTokenPath);
+	if (!legacy) return [];
+
+	const targets = [...new Set(options.instanceIds)].filter((id) => INSTANCE_ID_RE.test(id));
+	if (targets.length === 0) return [];
+
+	const migrated: string[] = [];
+	for (const id of targets) {
+		if (findInstanceTokenFiles(options.tokenDir, id).length > 0) continue;
+		saveInstanceOAuthToken(options.tokenDir, id, legacy);
+		migrated.push(id);
+	}
+	unlinkIfExists(options.legacyTokenPath);
+	return migrated;
+}
+
+/** 读取指定路径的 OAuth 令牌文件；缺失或损坏时返回 undefined。 */
+export function readOAuthToken(path: string): OAuthToken | undefined {
 	return readTokenFile(path);
 }
 
@@ -159,14 +316,15 @@ export function buildAuthorizeUrl(config: CloudflareOAuthConfig, state: string, 
 	return url.toString();
 }
 
-/** 仅在登录后给使用该身份且未绑定账号的实例写入 accountId。 */
+/** 登录后给目标实例写入 accountId。 */
 export function backfillAccountId(
 	configPath: string,
 	accountId: string,
 	env: NodeJS.ProcessEnv = process.env,
+	options: BackfillCloudflareOptions = {},
 ): string[] {
 	if (!accountId.trim() || !configPath) return [];
-	return new ConfigStore(configPath).backfillCloudflareAccountId(accountId, env);
+	return new ConfigStore(configPath).backfillCloudflareAccountId(accountId, env, options);
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -236,9 +394,9 @@ function readTokenFile(path: string): OAuthToken | undefined {
 	};
 }
 
-/** 原子写入令牌文件；临时文件以 0600 创建，rename 后权限随之保留。 */
+/** 原子写入令牌文件；目录权限 0700，临时文件以 0600 创建，rename 后权限随之保留。 */
 function writeTokenFile(path: string, token: OAuthToken): void {
-	mkdirSync(dirname(path), { recursive: true });
+	mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
 	const temp = `${path}.${randomUUID()}.tmp`;
 	const payload = `${JSON.stringify(token, null, 2)}\n`;
 	const fd = openSync(temp, "wx", 0o600);
@@ -283,9 +441,10 @@ function requestIdOf(headers: Headers, body: Record<string, unknown>): string | 
 	return undefined;
 }
 
-/** Cloudflare 授权码 + 粘贴流程：PKCE、令牌换发与刷新、账号回填、撤销与本地令牌文件。 */
+/** Cloudflare 授权码 + 粘贴流程：PKCE、令牌换发与刷新、账号回填、撤销与按实例独立存放的令牌文件。 */
 export class CloudflareOAuth {
-	readonly tokenPath: string;
+	readonly instanceId: string;
+	readonly tokenDir: string;
 	readonly configPath: string;
 
 	private readonly config: CloudflareOAuthConfig;
@@ -299,8 +458,9 @@ export class CloudflareOAuth {
 	private refreshing: Promise<OAuthToken> | undefined;
 
 	constructor(options: CloudflareOAuthOptions) {
+		this.instanceId = assertInstanceId(options.instanceId);
 		this.config = options.config;
-		this.tokenPath = options.tokenPath ?? DEFAULT_TOKEN_PATH;
+		this.tokenDir = options.tokenDir ?? DEFAULT_TOKEN_DIR;
 		this.configPath = options.configPath ?? DEFAULT_CONFIG_PATH;
 		this.fetchImpl = options.fetch ?? globalThis.fetch;
 		this.clock = options.clock ?? Date.now;
@@ -308,6 +468,12 @@ export class CloudflareOAuth {
 		this.revokeUrl = options.revokeUrl ?? DEFAULT_REVOKE_URL;
 		this.timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
 		this.env = options.env ?? process.env;
+	}
+
+	/** 返回当前实例在目录里的令牌文件路径；尚无文件时返回 undefined。 */
+	tokenPath(): string | undefined {
+		return readInstanceOAuthToken(this.tokenDir, this.instanceId)?.path
+			?? findInstanceTokenFiles(this.tokenDir, this.instanceId)[0];
 	}
 
 	/** 生成授权链接并把 state 与 code_verifier 留在内存，10 分钟过期。 */
@@ -326,9 +492,10 @@ export class CloudflareOAuth {
 		};
 	}
 
-	/** 用粘贴回来的授权码换令牌，回填 accountId 后落盘。 */
+	/** 用粘贴回来的授权码换令牌，按 <instanceId>+<accountId>.json 落盘并回填当前实例的 accountId。 */
 	async completeLogin(code: string, state: string): Promise<LoginResult> {
 		const verifier = this.takeVerifier(state);
+		const previousAccountId = this.loadToken()?.account_id || undefined;
 		const token = await this.exchangeCode(code, verifier);
 
 		let warning: string | undefined;
@@ -342,7 +509,10 @@ export class CloudflareOAuth {
 		let updatedInstances: string[] = [];
 		if (token.account_id) {
 			try {
-				updatedInstances = backfillAccountId(this.configPath, token.account_id, this.env);
+				updatedInstances = backfillAccountId(this.configPath, token.account_id, this.env, {
+					instanceId: this.instanceId,
+					replaceAccountId: previousAccountId,
+				});
 			} catch (error) {
 				const detail = `配置回填失败：${errorMessage(error)}`;
 				warning = warning ? `${warning}；${detail}` : detail;
@@ -365,7 +535,10 @@ export class CloudflareOAuth {
 		const current = this.loadToken();
 		if (!current) throw this.notLoggedIn();
 		if (!current.refresh_token) {
-			throw new OAuthError("not_logged_in", `令牌没有 refresh_token，请重新授权：${this.tokenPath}`);
+			throw new OAuthError(
+				"not_logged_in",
+				`实例 ${this.instanceId} 的令牌没有 refresh_token，请重新授权：${this.tokenPath() ?? this.tokenDir}`,
+			);
 		}
 		if (!this.refreshing) {
 			this.refreshing = this.refresh(current).finally(() => {
@@ -375,7 +548,7 @@ export class CloudflareOAuth {
 		return this.refreshing;
 	}
 
-	/** 撤销远端授权并删除本地令牌；撤销失败也清除本地文件。 */
+	/** 撤销远端授权并删除当前实例的本地令牌；撤销失败也清除本地文件。 */
 	async logout(): Promise<LogoutResult> {
 		const token = this.loadToken();
 		let warning: string | undefined;
@@ -394,14 +567,14 @@ export class CloudflareOAuth {
 		return { token, warning };
 	}
 
-	/** 读令牌文件；文件缺失或内容不合法时返回 undefined。 */
+	/** 读当前实例令牌文件；文件缺失或内容不合法时返回 undefined。 */
 	loadToken(): OAuthToken | undefined {
-		return readTokenFile(this.tokenPath);
+		return readInstanceOAuthToken(this.tokenDir, this.instanceId)?.token;
 	}
 
-	/** 删除令牌文件。 */
+	/** 删除当前实例的令牌文件。 */
 	clearToken(): void {
-		if (existsSync(this.tokenPath)) unlinkSync(this.tokenPath);
+		clearInstanceOAuthTokens(this.tokenDir, this.instanceId);
 	}
 
 	private async refresh(current: OAuthToken): Promise<OAuthToken> {
@@ -447,7 +620,7 @@ export class CloudflareOAuth {
 	}
 
 	private saveToken(token: OAuthToken): void {
-		writeTokenFile(this.tokenPath, token);
+		saveInstanceOAuthToken(this.tokenDir, this.instanceId, token);
 	}
 
 	private isExpiring(token: OAuthToken): boolean {
@@ -467,7 +640,10 @@ export class CloudflareOAuth {
 	}
 
 	private notLoggedIn(): OAuthError {
-		return new OAuthError("not_logged_in", `尚未登录 Cloudflare，令牌文件不存在：${this.tokenPath}`);
+		return new OAuthError(
+			"not_logged_in",
+			`实例 ${this.instanceId} 尚未登录 Cloudflare，未找到令牌文件（目录：${this.tokenDir}）`,
+		);
 	}
 
 	/** 非 2xx 或带 error 字段的统一错误；消息只保留状态码、错误码与 request_id。 */

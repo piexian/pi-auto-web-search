@@ -1,4 +1,4 @@
-import { statSync } from "node:fs";
+import { existsSync, readdirSync, statSync } from "node:fs";
 import { dirname, join } from "node:path";
 import type { ExtensionCommandContext, Theme, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { validateToolArguments, type JsonObject, type JsonValue } from "@earendil-works/pi-ai";
@@ -9,6 +9,9 @@ import { ConfigStore, type LoadedConfig, type ResolveConfigOptions } from "./con
 import {
 	CloudflareOAuth,
 	DEFAULT_CONFIG_PATH,
+	migrateLegacyOAuthToken,
+	readAllInstanceOAuthTokens,
+	readInstanceOAuthToken,
 	readOAuthToken,
 	type OAuthToken,
 } from "./cloudflare-oauth.ts";
@@ -35,8 +38,10 @@ export function resolveConfigPath(env: NodeJS.ProcessEnv = process.env): string 
 
 export interface SearchRuntimeOptions {
 	configPath: string;
-	/** Cloudflare OAuth 令牌文件路径，默认与配置文件同目录下的 search-oauth.json。 */
-	tokenPath?: string;
+	/** Cloudflare OAuth 多实例令牌目录，默认与配置文件同目录下的 search-oauth。 */
+	oauthDir?: string;
+	/** 旧版 Cloudflare OAuth 单文件令牌路径，默认与配置文件同目录下的 search-oauth.json。 */
+	legacyTokenPath?: string;
 	/** 按密钥调用次数记录文件路径，默认与配置文件同目录下的 search-usage.json。 */
 	usagePath?: string;
 	env?: NodeJS.ProcessEnv;
@@ -50,7 +55,8 @@ export interface SearchRuntimeOptions {
 /** 搜索与抓取工具的运行期状态：配置未变时复用同一个 HttpClient，冷却与并发闸门才能跨调用生效。 */
 export class SearchRuntime {
 	readonly configPath: string;
-	readonly tokenPath: string;
+	readonly oauthDir: string;
+	readonly legacyTokenPath: string;
 	readonly usagePath: string;
 	readonly store: ConfigStore;
 	readonly usage: UsageStore;
@@ -60,13 +66,14 @@ export class SearchRuntime {
 	private readonly oauthAccountsUrl?: string;
 	private readonly oauthRevokeUrl?: string;
 	private loaded?: { signature: string; config: LoadedConfig; service: SearchService };
-	private oauthCache?: { key: string; client: CloudflareOAuth };
+	private readonly oauthCache = new Map<string, { key: string; client: CloudflareOAuth }>();
 	lastSuccess?: string;
 	private readonly failures = new Map<string, string>();
 
 	constructor(options: SearchRuntimeOptions) {
 		this.configPath = options.configPath;
-		this.tokenPath = options.tokenPath ?? join(dirname(options.configPath), "search-oauth.json");
+		this.oauthDir = options.oauthDir ?? join(dirname(options.configPath), "search-oauth");
+		this.legacyTokenPath = options.legacyTokenPath ?? join(dirname(options.configPath), "search-oauth.json");
 		this.usagePath = options.usagePath ?? join(dirname(options.configPath), "search-usage.json");
 		this.store = new ConfigStore(options.configPath);
 		this.clock = options.clock;
@@ -77,49 +84,83 @@ export class SearchRuntime {
 		this.oauthRevokeUrl = options.oauthRevokeUrl;
 	}
 
-	/** 当前本地保存的 Cloudflare OAuth 令牌。 */
-	oauthToken(): OAuthToken | undefined {
-		return readOAuthToken(this.tokenPath);
+	/** 将旧版全局 search-oauth.json 直接转换为各 OAuth 实例的独立令牌文件。 */
+	migrateLegacyTokens(): string[] {
+		if (!existsSync(this.legacyTokenPath)) return [];
+		try {
+			const config = this.store.load(this.env);
+			const instanceIds = config.instances
+				.filter((instance) => instance.usesCloudflareOAuth)
+				.map((instance) => instance.id);
+			return migrateLegacyOAuthToken({
+				legacyTokenPath: this.legacyTokenPath,
+				tokenDir: this.oauthDir,
+				instanceIds,
+			});
+		} catch {
+			return [];
+		}
+	}
+
+	/** 读取指定实例当前保存的 Cloudflare OAuth 令牌。 */
+	oauthToken(instanceId: string): OAuthToken | undefined {
+		this.migrateLegacyTokens();
+		return readInstanceOAuthToken(this.oauthDir, instanceId)?.token;
+	}
+
+	/** 读取所有已保存的 Cloudflare OAuth 实例令牌。 */
+	oauthTokens(): Record<string, OAuthToken> {
+		this.migrateLegacyTokens();
+		return readAllInstanceOAuthTokens(this.oauthDir);
 	}
 
 	/** 供配置解析使用的 OAuth 摘要，让无静态 key 的 cloudflare sdk 实例在登录后立即就绪。 */
 	resolveOptions(): ResolveConfigOptions {
-		const token = this.oauthToken();
-		return token ? { cloudflareOAuthToken: { accountId: token.account_id || undefined } } : {};
+		const tokens = this.oauthTokens();
+		const cloudflareOAuthTokens: Record<string, { accountId?: string }> = {};
+		for (const [id, token] of Object.entries(tokens)) {
+			cloudflareOAuthTokens[id] = { accountId: token.account_id || undefined };
+		}
+		return Object.keys(cloudflareOAuthTokens).length > 0 ? { cloudflareOAuthTokens } : {};
 	}
 
-	/** 复用同一个 CloudflareOAuth 实例，保留 beginLogin → completeLogin 之间的内存 state。 */
-	cloudflareOAuth(config?: LoadedConfig): CloudflareOAuth {
+	/** 按实例复用 CloudflareOAuth 客户端，保留 beginLogin → completeLogin 之间的内存 state。 */
+	cloudflareOAuth(instanceId: string, config?: LoadedConfig): CloudflareOAuth {
+		this.migrateLegacyTokens();
 		const oauthConfig = (config ?? this.store.load(this.env, this.resolveOptions())).cloudflareOAuth;
 		const key = JSON.stringify(oauthConfig);
-		if (this.oauthCache?.key !== key) {
-			this.oauthCache = {
-				key,
-				client: new CloudflareOAuth({
-					config: oauthConfig,
-					configPath: this.configPath,
-					tokenPath: this.tokenPath,
-					env: this.env,
-					fetch: this.oauthFetch,
-					accountsUrl: this.oauthAccountsUrl,
-					revokeUrl: this.oauthRevokeUrl,
-				}),
-			};
+		const cached = this.oauthCache.get(instanceId);
+		if (cached?.key !== key) {
+			const client = new CloudflareOAuth({
+				instanceId,
+				config: oauthConfig,
+				configPath: this.configPath,
+				tokenDir: this.oauthDir,
+				env: this.env,
+				clock: this.clock,
+				fetch: this.oauthFetch,
+				accountsUrl: this.oauthAccountsUrl,
+				revokeUrl: this.oauthRevokeUrl,
+			});
+			this.oauthCache.set(instanceId, { key, client });
+			return client;
 		}
-		return this.oauthCache.client;
+		return cached.client;
 	}
 
 	/** 读取配置并返回服务；配置或 OAuth 令牌文件改动后重建，解析失败时直接抛出配置错误。 */
 	snapshot(): { config: LoadedConfig; service: SearchService } {
+		this.migrateLegacyTokens();
 		const signature = this.signature();
 		if (this.loaded?.signature !== signature) {
 			const config = this.store.load(this.env, this.resolveOptions());
-			const cloudflareOAuth = this.cloudflareOAuth(config);
 			const service = new SearchService(
 				config,
 				new HttpClient(config, {
 					env: this.env,
-					cloudflareOAuth,
+					cloudflareOAuth: {
+						accessToken: (instanceId) => this.cloudflareOAuth(instanceId, config).accessToken(),
+					},
 					usage: this.usage,
 					onInstanceFailure: (hop) => this.recordFailure(hop.instance, failureLabel(hop.code, hop.status)),
 					clock: this.clock,
@@ -150,7 +191,7 @@ export class SearchRuntime {
 	}
 
 	private signature(): string {
-		return `${fileSignature(this.configPath)}|${fileSignature(this.tokenPath)}`;
+		return `${fileSignature(this.configPath)}|${fileSignature(this.legacyTokenPath)}|${oauthDirSignature(this.oauthDir)}`;
 	}
 }
 
@@ -161,6 +202,20 @@ function fileSignature(path: string): string {
 	} catch {
 		return "missing";
 	}
+}
+
+function oauthDirSignature(dir: string): string {
+	let entries: string[];
+	try {
+		entries = readdirSync(dir);
+	} catch {
+		return "missing";
+	}
+	return entries
+		.filter((name) => name.endsWith(".json"))
+		.sort()
+		.map((name) => `${name}:${fileSignature(join(dir, name))}`)
+		.join(",");
 }
 
 /** 纯 enum 的字符串枚举：各供应商都接受，且能保留字面量类型。 */
@@ -865,14 +920,22 @@ export function statusText(runtime: SearchRuntime): string {
 		const lastError = runtime.lastFailure(instance.id);
 		lines.push(`  ${instance.id.padEnd(width)}  ${instance.preset.id} · ${instance.mode} · ${state}${quotaPart}${warnings}${lastError ? ` · 上次错误 ${lastError}` : ""}`);
 	}
-	const token = runtime.oauthToken();
-	if (token || config.instances.some((instance) => instance.preset.id === "cloudflare")) {
-		const oauthLabel = token
-			? token.account_id
-				? `已登录（accountId ${token.account_id}）`
-				: "已登录"
-			: "未登录（/search login cloudflare）";
-		lines.push(`Cloudflare OAuth：${oauthLabel}`);
+	const tokens = runtime.oauthTokens();
+	const oauthInstanceIds = [
+		...new Set([
+			...config.instances.filter((instance) => instance.usesCloudflareOAuth).map((instance) => instance.id),
+			...Object.keys(tokens),
+		]),
+	];
+	if (oauthInstanceIds.length > 0) {
+		const items = oauthInstanceIds.map((id) => {
+			const token = tokens[id];
+			if (!token) return `${id} 未登录（/search login cloudflare ${id}）`;
+			return token.account_id ? `${id} 已登录（accountId ${token.account_id}）` : `${id} 已登录`;
+		});
+		lines.push(`Cloudflare OAuth：${items.join("；")}`);
+	} else if (readOAuthToken(runtime.legacyTokenPath)) {
+		lines.push("Cloudflare OAuth：检测到旧版单文件令牌，将在新建 Cloudflare OAuth 实例后自动转换");
 	}
 	if (runtime.lastSuccess) lines.push(`上次命中：${runtime.lastSuccess}`);
 	lines.push(`搜索链：${config.searchChain.join(" → ") || "（空）"}`);
@@ -881,37 +944,57 @@ export function statusText(runtime: SearchRuntime): string {
 	return lines.join("\n");
 }
 
-/** /search 命令：无参数时在交互式终端打开面板，支持 status、test、login/logout cloudflare。 */
+function resolveCommandOAuthTarget(
+	runtime: SearchRuntime,
+	target: string | undefined,
+	instanceArg: string | undefined,
+	includeStoredTokens: boolean,
+): { ok: true; instanceId?: string } | { ok: false } {
+	if (target === undefined) return { ok: true };
+	if (target === "cloudflare") return { ok: true, instanceId: instanceArg };
+	try {
+		const matched = runtime.snapshot().config.instances.find((item) => item.id === target);
+		if (matched?.usesCloudflareOAuth) return { ok: true, instanceId: target };
+	} catch {
+		// 忽略读取异常，交由后续登录/登出流程统一报告配置错误。
+	}
+	if (includeStoredTokens && runtime.oauthToken(target)) return { ok: true, instanceId: target };
+	return { ok: false };
+}
+
+/** /search 命令：无参数时在交互式终端打开面板，支持 status、test、login/logout cloudflare [实例]。 */
 export function createSearchCommand(runtime: SearchRuntime): {
 	description: string;
 	handler: (args: string, ctx: ExtensionCommandContext) => Promise<void>;
 } {
 	return {
-		description: "打开设置面板、查看状态、测试连接或登录 Cloudflare OAuth：/search [status|test [实例]|login cloudflare|logout cloudflare]",
+		description: "打开设置面板、查看状态、测试连接或登录 Cloudflare OAuth：/search [status|test [实例]|login cloudflare [实例]|logout cloudflare [实例]]",
 		async handler(args, ctx) {
-			const [action, target] = args.trim().split(/\s+/).filter(Boolean);
+			const [action, target, instanceArg] = args.trim().split(/\s+/).filter(Boolean);
 			if (action === "test") {
 				await testConnection(runtime, target, ctx);
 				return;
 			}
 			if (action === "login") {
-				if (target !== undefined && target !== "cloudflare") {
-					ctx.ui.notify("当前仅支持 Cloudflare OAuth 登录：/search login cloudflare", "warning");
+				const resolved = resolveCommandOAuthTarget(runtime, target, instanceArg, false);
+				if (!resolved.ok) {
+					ctx.ui.notify("当前仅支持 Cloudflare OAuth 登录：/search login cloudflare [实例]", "warning");
 					return;
 				}
 				if (!ctx.hasUI) {
-					ctx.ui.notify("Cloudflare OAuth 登录需要在交互式终端中运行：/search login cloudflare", "warning");
+					ctx.ui.notify("Cloudflare OAuth 登录需要在交互式终端中运行：/search login cloudflare [实例]", "warning");
 					return;
 				}
-				await runCloudflareLogin(ctx, { source: runtime, failureText });
+				await runCloudflareLogin(ctx, { source: runtime, failureText }, resolved.instanceId);
 				return;
 			}
 			if (action === "logout") {
-				if (target !== undefined && target !== "cloudflare") {
-					ctx.ui.notify("当前仅支持 Cloudflare OAuth 退出：/search logout cloudflare", "warning");
+				const resolved = resolveCommandOAuthTarget(runtime, target, instanceArg, true);
+				if (!resolved.ok) {
+					ctx.ui.notify("当前仅支持 Cloudflare OAuth 退出：/search logout cloudflare [实例]", "warning");
 					return;
 				}
-				await runCloudflareLogout(ctx, { source: runtime, failureText });
+				await runCloudflareLogout(ctx, { source: runtime, failureText }, resolved.instanceId);
 				return;
 			}
 			if (action === undefined) {
@@ -925,7 +1008,7 @@ export function createSearchCommand(runtime: SearchRuntime): {
 			}
 			if (action !== "status") {
 				ctx.ui.notify(
-					"用法：/search 打开设置面板；/search status 查看状态；/search test [实例] 测试连接；/search login|logout cloudflare",
+					"用法：/search 打开设置面板；/search status 查看状态；/search test [实例] 测试连接；/search login|logout cloudflare [实例]",
 					"warning",
 				);
 				return;

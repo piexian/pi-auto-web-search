@@ -135,7 +135,7 @@ export interface HttpClientOptions {
 	fetch?: typeof globalThis.fetch;
 	clock?: () => number;
 	/** Cloudflare OAuth 令牌来源；仅在 cloudflare sdk 实例未配置静态 keys 时使用。 */
-	cloudflareOAuth?: { accessToken(): Promise<string> };
+	cloudflareOAuth?: { accessToken(instanceId: string): Promise<string> };
 	onInstanceFailure?: (failure: ProviderAttempt) => void;
 	/** 按密钥的调用次数限额存储；省略时使用仅内存实例。 */
 	usage?: UsageStore;
@@ -317,7 +317,7 @@ export class HttpClient {
 	private readonly globalUserAgent?: string;
 	private readonly fetchImpl: typeof globalThis.fetch;
 	private readonly clock: () => number;
-	private readonly cloudflareOAuth?: { accessToken(): Promise<string> };
+	private readonly cloudflareOAuth?: { accessToken(instanceId: string): Promise<string> };
 	private readonly onInstanceFailure?: HttpClientOptions["onInstanceFailure"];
 	private readonly usage: UsageStore;
 	private readonly pools = new Map<string, { signature: string; pool: KeyPool }>();
@@ -442,7 +442,7 @@ export class HttpClient {
 		if (instance.usesCloudflareOAuth && this.cloudflareOAuth) {
 			let token: string;
 			try {
-				token = await this.cloudflareOAuth.accessToken();
+				token = await this.cloudflareOAuth.accessToken(instance.id);
 			} catch (error) {
 				throw new ProviderError({
 					instance: instance.id,
