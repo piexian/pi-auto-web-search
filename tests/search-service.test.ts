@@ -158,21 +158,75 @@ test("换实例成功后 providerUsed 指向实际响应的供应商", async (t)
 	assert.equal(response.results[0]?.providerUsed, "anysearch");
 });
 
-test("stopOn 的 invalidRequest 不换实例", async (t) => {
+test("上游 400 默认换下一个实例；显式把 invalidRequest 放进 stopOn 时不换实例", async (t) => {
 	const first = await startMockServer((request, response) => sendJson(response, 400, { detail: "bad query" }));
 	const second = await startMockServer((request, response) => sendJson(response, 200, OK_SEARCH));
 	t.after(() => first.close());
 	t.after(() => second.close());
 
-	const loaded = config([tavily("i1", first.base), tavily("i2", second.base)], {
-		defaultChain: ["i1", "i2"],
-	});
-	const error = await rejection(service(loaded).search({ query: "node 26" }));
+	const switched = await service(
+		config([tavily("i1", first.base), tavily("i2", second.base)], { defaultChain: ["i1", "i2"] }),
+	).search({ query: "node 26" });
+	assert.equal(switched.instance, "i2");
+	assert.equal(switched.degraded, true);
+	assert.equal(first.requests.length, 1);
+	assert.equal(second.requests.length, 1);
 
+	const stopped = config([tavily("i1", first.base), tavily("i2", second.base)], {
+		defaultChain: ["i1", "i2"],
+		failover: { stopOn: ["invalidRequest", "aborted"] },
+	});
+	const error = await rejection(service(stopped).search({ query: "node 26" }));
 	assert.equal(error.code, "invalidRequest");
 	assert.equal(error.instance, "i1");
-	assert.equal(first.requests.length, 1);
-	assert.equal(second.requests.length, 0);
+	assert.equal(first.requests.length, 2);
+	assert.equal(second.requests.length, 1);
+});
+
+test("HTTP 200 业务失败与缺正文会自动切换到下一个供应商（搜索与抓取）", async (t) => {
+	const fcFail = await startMockServer((_request, response) =>
+		sendJson(response, 200, { success: false, code: "SCRAPE_TIMEOUT", error: "Request timed out" }),
+	);
+	const anyEmpty = await startMockServer((_request, response) =>
+		sendJson(response, 200, { code: 0, message: "ok", data: { url: "https://example.com/a", content: "" } }),
+	);
+	const anyFail = await startMockServer((_request, response) =>
+		sendJson(response, 200, { code: -1, message: "service busy" }),
+	);
+	const tvOk = await startMockServer((request, response) => {
+		if (request.path === "/extract") {
+			sendJson(response, 200, { results: [{ url: "https://example.com/a", raw_content: "Recovered body" }], failed_results: [] });
+			return;
+		}
+		sendJson(response, 200, OK_SEARCH);
+	});
+	t.after(async () => {
+		await fcFail.close();
+		await anyEmpty.close();
+		await anyFail.close();
+		await tvOk.close();
+	});
+
+	// 搜索：anysearch HTTP 200 code=-1 → firecrawl HTTP 200 success=false → tavily 成功。
+	const searchLoaded = config(
+		[anysearch(anyFail.base), firecrawl(fcFail.base), tavily("tavily", tvOk.base)],
+		{ defaultChain: ["anysearch", "firecrawl", "tavily"], failover: { stopOn: ["invalidRequest", "aborted"] } },
+	);
+	const searchRes = await service(searchLoaded).search({ query: "node 26" });
+	assert.equal(searchRes.instance, "tavily");
+	assert.equal(searchRes.degraded, true);
+	assert.equal(searchRes.attempts.length, 2);
+
+	// 抓取：firecrawl HTTP 200 success=false → anysearch 缺正文 → tavily 成功。
+	const fetchLoaded = config(
+		[firecrawl(fcFail.base), anysearch(anyEmpty.base), tavily("tavily", tvOk.base)],
+		{ fetchChain: ["firecrawl", "anysearch", "tavily"], failover: { stopOn: ["invalidRequest", "aborted"] } },
+	);
+	const fetchRes = await service(fetchLoaded).extract({ url: "https://example.com/a" });
+	assert.equal(fetchRes.instance, "tavily");
+	assert.equal(fetchRes.degraded, true);
+	assert.equal(fetchRes.content, "Recovered body");
+	assert.equal(fetchRes.attempts.length, 2);
 });
 
 test("extract 在 failed_results 后换到下一个适配器", async (t) => {

@@ -93,3 +93,27 @@ test("凭证摘要只保留前四位", () => {
 	assert.equal(maskKey("sk-1234567890"), "sk-1***");
 	assert.equal(maskKey("short"), "***");
 });
+
+test("携带 Retry-After 的 5xx/超时同样冷却凭证，allCoolingUntil 返回最早到期时间", () => {
+	let now = 10_000;
+	const pool = new KeyPool(["k1", "k2"], { cooldownSeconds: 600, clock: () => now });
+	pool.markFailure("k1", "server", 45);
+	assert.equal(pool.snapshot()[0]?.reason, "RETRY_AFTER");
+	assert.equal(pool.snapshot()[0]?.cooldownSecondsLeft, 45);
+	assert.equal(pool.allCoolingUntil(), undefined);
+
+	pool.markFailure("k2", "timeout", 20);
+	assert.equal(pool.snapshot()[1]?.reason, "RETRY_AFTER");
+	assert.equal(pool.allCoolingUntil(), 30_000);
+
+	now = 31_000;
+	assert.equal(pool.allCoolingUntil(), undefined);
+});
+
+test("cooldownSeconds 为 0 时禁用冷却，即使带 Retry-After 也不冷却", () => {
+	const pool = new KeyPool(["k1"], { cooldownSeconds: 0, clock: () => 0 });
+	pool.markFailure("k1", "rateLimit", 120);
+	pool.markFailure("k1", "server", 60);
+	assert.equal(pool.snapshot()[0]?.cooling, false);
+	assert.equal(pool.allCoolingUntil(), undefined);
+});

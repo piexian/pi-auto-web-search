@@ -23,11 +23,18 @@ export interface AuthSetting {
 	name?: string;
 }
 
+export interface PresetCapabilities {
+	search: boolean;
+	fetch: boolean;
+	map: boolean;
+}
+
 export interface Preset {
 	id: PresetId;
 	baseUrl: string;
 	auth: AuthSetting;
 	paths: Record<string, string>;
+	capabilities: PresetCapabilities;
 	/** 供应商在默认链上的位置；缺一条表示该链默认不参与。 */
 	defaultPriority: Partial<Record<ChainKind, number>>;
 	/** 供应商允许零凭证（匿名额度）。 */
@@ -53,6 +60,7 @@ export const PRESETS: Readonly<Record<PresetId, Preset>> = {
 			map: "/map",
 			usage: "/usage",
 		},
+		capabilities: { search: true, fetch: true, map: true },
 		defaultPriority: { search: 40, fetch: 40 },
 		...NO_ACCOUNT,
 	},
@@ -61,6 +69,7 @@ export const PRESETS: Readonly<Record<PresetId, Preset>> = {
 		baseUrl: "https://api.exa.ai",
 		auth: { type: "header", name: "x-api-key" },
 		paths: { search: "/search", contents: "/contents" },
+		capabilities: { search: true, fetch: true, map: false },
 		defaultPriority: { search: 10, fetch: 10 },
 		...NO_ACCOUNT,
 	},
@@ -74,6 +83,7 @@ export const PRESETS: Readonly<Record<PresetId, Preset>> = {
 			crawl: "/v2/crawl",
 			map: "/v2/map",
 		},
+		capabilities: { search: true, fetch: true, map: true },
 		defaultPriority: { search: 20, fetch: 20 },
 		...NO_ACCOUNT,
 	},
@@ -82,6 +92,7 @@ export const PRESETS: Readonly<Record<PresetId, Preset>> = {
 		baseUrl: "https://api.deepseek.com",
 		auth: { type: "bearer" },
 		paths: { search: "/v1/tools/search", fetch: "/v1/tools/fetch" },
+		capabilities: { search: true, fetch: true, map: false },
 		defaultPriority: { search: 50, fetch: 50 },
 		...NO_ACCOUNT,
 	},
@@ -90,6 +101,7 @@ export const PRESETS: Readonly<Record<PresetId, Preset>> = {
 		baseUrl: "https://api.x.ai",
 		auth: { type: "bearer" },
 		paths: { responses: "/v1/responses" },
+		capabilities: { search: true, fetch: false, map: false },
 		defaultPriority: { search: 60 },
 		...NO_ACCOUNT,
 	},
@@ -106,6 +118,7 @@ export const PRESETS: Readonly<Record<PresetId, Preset>> = {
 			links: "/v4/accounts/{accountId}/browser-rendering/links",
 			crawl: "/v4/accounts/{accountId}/browser-rendering/crawl",
 		},
+		capabilities: { search: true, fetch: true, map: false },
 		defaultPriority: { fetch: 15 },
 		anonymous: false,
 		requiresAccountId: true,
@@ -119,6 +132,7 @@ export const PRESETS: Readonly<Record<PresetId, Preset>> = {
 			extract: "/v1/extract",
 			subDomains: "/v1/sub-domains",
 		},
+		capabilities: { search: true, fetch: true, map: false },
 		defaultPriority: { search: 30, fetch: 30 },
 		anonymous: true,
 		requiresAccountId: false,
@@ -129,6 +143,7 @@ export const PRESETS: Readonly<Record<PresetId, Preset>> = {
 		baseUrl: "https://api.wsa.cloud.tencent.com",
 		auth: { type: "bearer" },
 		paths: { search: "/SearchPro" },
+		capabilities: { search: true, fetch: false, map: false },
 		defaultPriority: { search: 35 },
 		defaultKeyQuota: { limit: 2000, period: "month" },
 		...NO_ACCOUNT,

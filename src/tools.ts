@@ -20,7 +20,7 @@ import {
 import { HttpClient, ProviderError, type ProviderAttempt, type ProviderSkip } from "./http.ts";
 import { formatInstanceQuotaSummary, UsageStore } from "./key-quota.ts";
 import { SearchService, ToolRequestError, type ExtractResponse, type MapResponse, type SearchResponse } from "./search-service.ts";
-import { instanceStatusLabel, openSearchPanel, runCloudflareLogin, runCloudflareLogout } from "./settings-ui.ts";
+import { formatTimeoutLabel, instanceChainBadge, instanceStatusLabel, openSearchPanel, runCloudflareLogin, runCloudflareLogout } from "./settings-ui.ts";
 import { ADAPTERS } from "./adapters/index.ts";
 import { FETCH_FORMATS, type AdapterCapabilities, type MapLink, type SearchResult } from "./adapters/types.ts";
 
@@ -933,8 +933,11 @@ export function createMapTool(runtime: SearchRuntime): ToolDefinition<typeof map
 export function statusText(runtime: SearchRuntime): string {
 	const header = `搜索配置：${runtime.configPath}`;
 	let config: LoadedConfig;
+	let service: SearchService;
 	try {
-		config = runtime.snapshot().config;
+		const snap = runtime.snapshot();
+		config = snap.config;
+		service = snap.service;
 	} catch (error) {
 		return [header, `读取失败：${messageOf(error)}`].join("\n");
 	}
@@ -954,11 +957,15 @@ export function statusText(runtime: SearchRuntime): string {
 	const lines = [header, "实例："];
 	for (const instance of config.instances) {
 		const state = instanceStatusLabel(instance);
+		const badge = instanceChainBadge(instance, config);
+		const badgePart = badge ? ` · ${badge}` : "";
 		const quota = formatInstanceQuotaSummary(runtime.usage, instance, runtime.env);
 		const quotaPart = quota ? ` · ${quota}` : "";
+		const cooldown = service.cooldownSecondsLeft(instance.id);
+		const cooldownPart = cooldown > 0 ? ` · 冷却中 ${cooldown}s` : "";
 		const warnings = instance.warnings.length > 0 ? `（${instance.warnings.join("；")}）` : "";
 		const lastError = runtime.lastFailure(instance.id);
-		lines.push(`  ${instance.id.padEnd(width)}  ${instance.preset.id} · ${instance.mode} · ${state}${quotaPart}${warnings}${lastError ? ` · 上次错误 ${lastError}` : ""}`);
+		lines.push(`  ${instance.id.padEnd(width)}  ${instance.preset.id} · ${instance.mode} · ${state}${badgePart}${quotaPart}${cooldownPart}${warnings}${lastError ? ` · 上次错误 ${lastError}` : ""}`);
 	}
 	const oauthInstanceIds = [
 		...new Set([
@@ -977,6 +984,11 @@ export function statusText(runtime: SearchRuntime): string {
 	}
 	lines.push(...notices);
 	if (runtime.lastSuccess) lines.push(`上次命中：${runtime.lastSuccess}`);
+	const maxLabel = config.failover.maxAttempts === undefined ? "不限" : `${config.failover.maxAttempts} 次`;
+	const cooldownLabel = config.failover.cooldownSeconds === 0 ? "不冷却" : `${config.failover.cooldownSeconds}s`;
+	lines.push(
+		`策略：故障切换${config.failover.enabled ? "开启" : "关闭"} · 最大尝试 ${maxLabel} · 默认冷却 ${cooldownLabel} · 请求超时 ${formatTimeoutLabel(config.limits.timeoutMs)}`,
+	);
 	lines.push(`搜索链：${config.searchChain.join(" → ") || "（空）"}`);
 	lines.push(`抓取链：${config.fetchChain.join(" → ") || "（空）"}`);
 	lines.push("测试连接：/search test [实例]");

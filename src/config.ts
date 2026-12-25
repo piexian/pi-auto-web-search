@@ -38,8 +38,11 @@ export interface FailoverConfig {
 	enabled: boolean;
 	on: ErrorClass[];
 	stopOn: ErrorClass[];
-	maxAttempts: number;
+	/** 单次调用最多尝试的实例数；省略表示尝试完当前可用链。 */
+	maxAttempts?: number;
 	retrySameInstance: number;
+	/** 全局默认冷却秒数；0 表示默认不冷却，实例未单独设置时继承此值。 */
+	cooldownSeconds: number;
 }
 
 export interface CloudflareOAuthConfig {
@@ -70,7 +73,12 @@ export interface ResolvedInstance {
 	xSearch: boolean;
 	paths: Record<string, string>;
 	concurrency: number;
+	/** 实例冷却秒数；0 表示不冷却，省略时继承全局 failover.cooldownSeconds。 */
 	cooldownSeconds: number;
+	/** 实例级同实例重试次数；省略时继承全局 failover.retrySameInstance。 */
+	retrySameInstance?: number;
+	/** 实例级请求超时（毫秒）；省略时继承全局 limits.timeoutMs。 */
+	timeoutMs?: number;
 	enabled: boolean;
 	failover: boolean;
 	priority?: number;
@@ -130,19 +138,20 @@ const MODES: readonly InstanceMode[] = ["sdk", "pool", "proxy"];
 
 const AUTH_TYPES: readonly AuthType[] = ["bearer", "header", "query", "body", "none"];
 
-const DEFAULT_LIMITS: Limits = {
+export const DEFAULT_LIMITS: Limits = {
 	maxResults: 20,
 	maxPages: 3,
 	timeoutMs: 20_000,
 	crawlTimeoutMs: 90_000,
 };
 
-const DEFAULT_FAILOVER: FailoverConfig = {
+export const DEFAULT_FAILOVER: FailoverConfig = {
 	enabled: true,
-	on: ["auth", "quota", "rateLimit", "server", "network"],
-	stopOn: ["timeout", "invalidRequest", "aborted"],
-	maxAttempts: 3,
+	on: ["auth", "quota", "rateLimit", "server", "network", "timeout", "invalidRequest"],
+	stopOn: ["aborted"],
+	maxAttempts: undefined,
 	retrySameInstance: 0,
+	cooldownSeconds: 600,
 };
 
 const DEFAULT_CLOUDFLARE_OAUTH: CloudflareOAuthConfig = {
@@ -285,6 +294,7 @@ function resolveInstance(
 	value: unknown,
 	index: number,
 	env: NodeJS.ProcessEnv,
+	defaultCooldownSeconds: number,
 	options?: ResolveConfigOptions,
 ): ResolvedInstance {
 	const label = `instances[${index}]`;
@@ -359,7 +369,13 @@ function resolveInstance(
 		paths,
 		missingAccountFor,
 		concurrency: integerInRange(raw.concurrency, `${label}.concurrency`, 1, 64, 4),
-		cooldownSeconds: integerInRange(raw.cooldownSeconds, `${label}.cooldownSeconds`, 0, 86_400, 600),
+		cooldownSeconds: integerInRange(raw.cooldownSeconds, `${label}.cooldownSeconds`, 0, 86_400, defaultCooldownSeconds),
+		retrySameInstance: raw.retrySameInstance === undefined
+			? undefined
+			: integerAtLeast(raw.retrySameInstance, `${label}.retrySameInstance`, 0, 0),
+		timeoutMs: raw.timeoutMs === undefined
+			? undefined
+			: integerAtLeast(raw.timeoutMs, `${label}.timeoutMs`, 1, DEFAULT_LIMITS.timeoutMs),
 		enabled,
 		failover: booleanValue(raw.failover, `${label}.failover`, true),
 		priority: raw.priority === undefined
@@ -372,7 +388,8 @@ function resolveInstance(
 	};
 }
 
-function chainPosition(instance: ResolvedInstance, kind: ChainKind): number | undefined {
+export function chainPosition(instance: ResolvedInstance, kind: ChainKind): number | undefined {
+	if (!instance.preset.capabilities[kind]) return undefined;
 	return instance.priority ?? instance.preset.defaultPriority[kind];
 }
 
@@ -443,21 +460,47 @@ function errorClassList(value: unknown, label: string, fallback: readonly ErrorC
 
 function resolveFailover(value: unknown): FailoverConfig {
 	const raw = optionalRecord(value, "failover");
-	const on = errorClassList(raw.on, "failover.on", DEFAULT_FAILOVER.on);
-	const stopOn = errorClassList(raw.stopOn, "failover.stopOn", DEFAULT_FAILOVER.stopOn);
-	const overlap = on.filter((name) => stopOn.includes(name));
-	if (overlap.length) invalid(`failover.on 与 failover.stopOn 不能重叠：${overlap.join(", ")}`);
+	const explicitOn = raw.on !== undefined;
+	const explicitStopOn = raw.stopOn !== undefined;
+	let on: ErrorClass[];
+	let stopOn: ErrorClass[];
+	if (explicitOn && explicitStopOn) {
+		on = errorClassList(raw.on, "failover.on", DEFAULT_FAILOVER.on);
+		stopOn = errorClassList(raw.stopOn, "failover.stopOn", DEFAULT_FAILOVER.stopOn);
+		const overlap = on.filter((name) => stopOn.includes(name));
+		if (overlap.length) invalid(`failover.on 与 failover.stopOn 不能重叠：${overlap.join(", ")}`);
+	} else if (explicitStopOn) {
+		stopOn = errorClassList(raw.stopOn, "failover.stopOn", DEFAULT_FAILOVER.stopOn);
+		on = DEFAULT_FAILOVER.on.filter((name) => !stopOn.includes(name));
+	} else if (explicitOn) {
+		on = errorClassList(raw.on, "failover.on", DEFAULT_FAILOVER.on);
+		stopOn = DEFAULT_FAILOVER.stopOn.filter((name) => !on.includes(name));
+	} else {
+		on = [...DEFAULT_FAILOVER.on];
+		stopOn = [...DEFAULT_FAILOVER.stopOn];
+	}
+
+	const maxAttempts = raw.maxAttempts === undefined
+		? undefined
+		: integerAtLeast(raw.maxAttempts, "failover.maxAttempts", 1, 1);
 
 	return {
 		enabled: booleanValue(raw.enabled, "failover.enabled", DEFAULT_FAILOVER.enabled),
 		on,
 		stopOn,
-		maxAttempts: integerAtLeast(raw.maxAttempts, "failover.maxAttempts", 1, DEFAULT_FAILOVER.maxAttempts),
+		maxAttempts,
 		retrySameInstance: integerAtLeast(
 			raw.retrySameInstance,
 			"failover.retrySameInstance",
 			0,
 			DEFAULT_FAILOVER.retrySameInstance,
+		),
+		cooldownSeconds: integerInRange(
+			raw.cooldownSeconds,
+			"failover.cooldownSeconds",
+			0,
+			86_400,
+			DEFAULT_FAILOVER.cooldownSeconds,
 		),
 	};
 }
@@ -494,7 +537,10 @@ export function resolveConfig(
 	const rawInstances = file.instances ?? [];
 	if (!Array.isArray(rawInstances)) invalid("instances 必须是数组");
 
-	const instances = Array.from(rawInstances, (value, index) => resolveInstance(value, index, env, options));
+	const failover = resolveFailover(file.failover);
+	const instances = Array.from(rawInstances, (value, index) =>
+		resolveInstance(value, index, env, failover.cooldownSeconds, options),
+	);
 	const ids = new Set<string>();
 	for (const instance of instances) {
 		if (ids.has(instance.id)) invalid(`实例 id 重复：${instance.id}`);
@@ -510,7 +556,7 @@ export function resolveConfig(
 		searchChain,
 		fetchChain,
 		limits: resolveLimits(file.limits),
-		failover: resolveFailover(file.failover),
+		failover,
 		cloudflareOAuth: resolveCloudflareOAuth(file.cloudflareOAuth),
 		userAgent: file.userAgent === undefined ? undefined : stringValue(file.userAgent, "userAgent"),
 		warnings: instances.flatMap((instance) => instance.warnings.map((warning) => `${instance.id}: ${warning}`)),

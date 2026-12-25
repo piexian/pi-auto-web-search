@@ -105,7 +105,7 @@ test("HTTP 200 但 code 非零按业务失败处理", async (t) => {
 	t.after(() => server.close());
 
 	const error = await rejection(service(config([anysearch(server.base)])).search({ query: "node 26" }));
-	assert.equal(error.code, "invalidRequest");
+	assert.equal(error.code, "server");
 	assert.equal(error.status, 200);
 	assert.equal(error.requestId, "any-req-2");
 	assert.match(error.message, /code=-1/);

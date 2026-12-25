@@ -99,7 +99,7 @@ test("success: false 按业务失败处理并带出 errors 的码与消息", asy
 	const error = await rejection(
 		service(config([cloudflare(server.base)])).search({ query: "node 26", instance: "cloudflare" }),
 	);
-	assert.equal(error.code, "invalidRequest");
+	assert.equal(error.code, "auth");
 	assert.equal(error.status, 200);
 	assert.match(error.message, /10000/);
 	assert.match(error.message, /Authentication error/);

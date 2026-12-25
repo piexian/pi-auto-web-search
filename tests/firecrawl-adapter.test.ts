@@ -90,7 +90,7 @@ test("success: false 按业务失败处理并保留错误码", async (t) => {
 	t.after(() => server.close());
 
 	const error = await rejection(service(config([firecrawl(server.base)])).search({ query: "node 26" }));
-	assert.equal(error.code, "invalidRequest");
+	assert.equal(error.code, "timeout");
 	assert.equal(error.status, 200);
 	assert.match(error.message, /UNKNOWN_ERROR/);
 	assert.match(error.message, /Request timed out/);
@@ -399,6 +399,6 @@ test("news 请求拿到只有 data.web 的响应时按业务失败返回", async
 	const error = await rejection(
 		service(config([firecrawl(server.base)])).search({ query: "node 26", topic: "news" }),
 	);
-	assert.equal(error.code, "invalidRequest");
+	assert.equal(error.code, "server");
 	assert.match(error.message, /firecrawl 响应缺少 data\.news/);
 });

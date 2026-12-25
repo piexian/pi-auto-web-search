@@ -2,7 +2,7 @@ import type { ResolvedInstance } from "../config.ts";
 import { CLOUDFLARE_TOOL_PATHS } from "../presets.ts";
 import type { ProviderResponse, RequestSpec } from "../http.ts";
 import type { ExtractOutput, ExtractParams, SearchAdapter, SearchHit, SearchOutput, SearchParams } from "./types.ts";
-import { asArray, asRecord, asString, businessFailure, countryGapNote, markdownForText, qualityGapNote, rejectNoMap, rejectUnsupported, sourceModeGapNote, topicGapNote } from "./util.ts";
+import { asArray, asRecord, asString, businessFailure, classifyBusinessError, countryGapNote, markdownForText, qualityGapNote, rejectNoMap, rejectUnsupported, sourceModeGapNote, topicGapNote } from "./util.ts";
 
 const MAX_RESULTS = 10;
 
@@ -29,7 +29,12 @@ function resultOf(response: ProviderResponse): unknown {
 		const code = first?.code;
 		const label = code === undefined ? "" : `（${String(code)}）`;
 		const message = asString(first?.message) ?? "未知错误";
-		throw businessFailure(response, `cloudflare 返回失败${label}：${message}`);
+		const errorClass = code === 10000
+			? "auth"
+			: code === 971
+				? "rateLimit"
+				: classifyBusinessError(`${code === undefined ? "" : String(code)} ${message}`);
+		throw businessFailure(response, `cloudflare 返回失败${label}：${message}`, errorClass);
 	}
 	return body.result;
 }

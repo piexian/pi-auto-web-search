@@ -197,7 +197,11 @@ test("抓取链上跳过 xai，显式指定时报不支持抓取", async (t) => 
 	const server = await startMockServer((request, response) => sendJson(response, 200, RESPONSE_BODY));
 	t.after(() => server.close());
 
-	const loaded = config([xai(server.base, { priority: 5 })]);
+	// 无抓取能力的实例即使配置 priority 也不进入默认抓取链。
+	const byPriority = config([xai(server.base, { priority: 5 })]);
+	assert.deepEqual(byPriority.fetchChain, []);
+
+	const loaded = config([xai(server.base)], { fetchChain: ["xai"] });
 	assert.deepEqual(loaded.fetchChain, ["xai"]);
 
 	const error = await rejection(service(loaded).extract({ url: "https://example.com/a", instance: "xai" }));

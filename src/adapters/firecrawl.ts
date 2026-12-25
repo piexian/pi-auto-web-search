@@ -11,7 +11,7 @@ import type {
 	SearchOutput,
 	SearchParams,
 } from "./types.ts";
-import { asArray, asRecord, asString, businessFailure, exclusiveDomainGaps, markdownForText, qualityGapNote, rejectUnsupported, sourceModeGapNote } from "./util.ts";
+import { asArray, asRecord, asString, businessFailure, classifyBusinessError, exclusiveDomainGaps, markdownForText, qualityGapNote, rejectUnsupported, sourceModeGapNote } from "./util.ts";
 
 const MAX_RESULTS = 100;
 
@@ -31,7 +31,11 @@ function firecrawlBody(response: ProviderResponse): Record<string, unknown> {
 	if (body.success === false) {
 		const code = asString(body.code);
 		const message = asString(body.error) ?? "未知错误";
-		throw businessFailure(response, `firecrawl 返回失败${code ? `（${code}）` : ""}：${message}`);
+		throw businessFailure(
+			response,
+			`firecrawl 返回失败${code ? `（${code}）` : ""}：${message}`,
+			classifyBusinessError(`${code ?? ""} ${message}`),
+		);
 	}
 	return body;
 }
