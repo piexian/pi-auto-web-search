@@ -248,10 +248,58 @@ test("maxAttempts 与两条有效链长度无关，凭证缺失或实例禁用�
 		assert.deepEqual(loaded.searchChain, []);
 		assert.deepEqual(loaded.fetchChain, []);
 	}
-	assert.equal(resolveConfig({ instances: [] }, {}).failover.maxAttempts, 3);
+	assert.equal(resolveConfig({ instances: [] }, {}).failover.maxAttempts, undefined);
 	for (const maxAttempts of [0, -1, 1.5, "3", null]) {
 		assert.throws(() => resolveConfig({ instances: [], failover: { maxAttempts } }, {}), /failover\.maxAttempts/);
 	}
+});
+
+test("全局冷却时长、实例级覆盖、单边 stopOn/on 与能力边界校验", () => {
+	const defaults = resolveConfig({ instances: [instance("tavily")] }, {});
+	assert.equal(defaults.failover.cooldownSeconds, 600);
+	assert.equal(defaults.instances[0]?.cooldownSeconds, 600);
+	assert.ok(defaults.failover.on.includes("timeout"));
+	assert.ok(defaults.failover.on.includes("invalidRequest"));
+	assert.deepEqual(defaults.failover.stopOn, ["aborted"]);
+
+	const disabledGlobal = resolveConfig(
+		{
+			instances: [
+				instance("tavily", "inherit"),
+				instance("exa", "custom", { cooldownSeconds: 120, retrySameInstance: 2, timeoutMs: 35_000 }),
+			],
+			failover: { cooldownSeconds: 0, stopOn: ["timeout", "aborted"] },
+		},
+		{},
+	);
+	assert.equal(disabledGlobal.failover.cooldownSeconds, 0);
+	assert.equal(disabledGlobal.instances[0]?.cooldownSeconds, 0);
+	assert.equal(disabledGlobal.instances[1]?.cooldownSeconds, 120);
+	assert.equal(disabledGlobal.instances[1]?.retrySameInstance, 2);
+	assert.equal(disabledGlobal.instances[1]?.timeoutMs, 35_000);
+	assert.equal(disabledGlobal.failover.on.includes("timeout"), false);
+	assert.equal(disabledGlobal.failover.stopOn.includes("timeout"), true);
+
+	// 无抓取能力的供应商即使写了 priority 也不进入 fetchChain。
+	const noFetch = resolveConfig(
+		{ instances: [instance("tencent", "tc", { priority: 1 }), instance("xai", "xai", { priority: 2 })] },
+		{},
+	);
+	assert.deepEqual(noFetch.searchChain, ["tc", "xai"]);
+	assert.deepEqual(noFetch.fetchChain, []);
+
+	assert.throws(
+		() => resolveConfig({ instances: [], failover: { cooldownSeconds: 86_401 } }, {}),
+		/failover\.cooldownSeconds/,
+	);
+	assert.throws(
+		() => resolveConfig({ instances: [instance("tavily", "x", { retrySameInstance: -1 })] }, {}),
+		/retrySameInstance/,
+	);
+	assert.throws(
+		() => resolveConfig({ instances: [instance("tavily", "x", { timeoutMs: 0 })] }, {}),
+		/timeoutMs/,
+	);
 });
 
 test("数值越界与未知错误类报错", () => {
@@ -434,7 +482,7 @@ test("配置文件不存在时返回默认 anysearch 兜底，移除后不再兜
 	assert.deepEqual(initial.searchChain, ["anysearch"]);
 	assert.deepEqual(initial.fetchChain, ["anysearch"]);
 	assert.equal(initial.limits.maxResults, 20);
-	assert.equal(initial.failover.maxAttempts, 3);
+	assert.equal(initial.failover.maxAttempts, undefined);
 
 	// 首次添加其他供应商时保留 anysearch 在链尾兜底。
 	const withTavily = store.update((file) => {

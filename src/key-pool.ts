@@ -1,7 +1,7 @@
 import type { ErrorClass } from "./config.ts";
 
-/** 会让凭证进入冷却的错误类，与 plan 的 AUTH / QUOTA / RATE_LIMIT 对应。 */
-export type CooldownClass = "AUTH" | "QUOTA" | "RATE_LIMIT";
+/** 会让凭证进入冷却的错误类，与 plan 的 AUTH / QUOTA / RATE_LIMIT 及 Retry-After 对应。 */
+export type CooldownClass = "AUTH" | "QUOTA" | "RATE_LIMIT" | "RETRY_AFTER";
 
 const COOLDOWN_CLASSES: Readonly<Record<ErrorClass, CooldownClass | undefined>> = {
 	auth: "AUTH",
@@ -105,14 +105,29 @@ export class KeyPool {
 		return candidates.reduce((left, right) => (right.cooldownUntil < left.cooldownUntil ? right : left)).key;
 	}
 
-	/** 冷却类失败让凭证进入冷却；Retry-After 优先，其次实例冷却时长。 */
+	/** 冷却类失败或带 Retry-After 时让凭证进入冷却；cooldownSeconds 为 0 表示禁用冷却。 */
 	markFailure(key: string, errorClass: ErrorClass, retryAfterSeconds?: number): void {
 		const entry = this.require(key);
-		const reason = cooldownClassFor(errorClass);
+		if (this.cooldownSeconds === 0) return;
+		const hasRetryAfter = retryAfterSeconds !== undefined && retryAfterSeconds > 0;
+		const reason = cooldownClassFor(errorClass) ?? (hasRetryAfter ? "RETRY_AFTER" : undefined);
 		if (!reason) return;
-		const seconds = retryAfterSeconds ?? this.cooldownSeconds;
-		entry.cooldownUntil = this.clock() + Math.max(0, seconds) * 1000;
+		const seconds = retryAfterSeconds !== undefined ? retryAfterSeconds : this.cooldownSeconds;
+		if (seconds <= 0) return;
+		entry.cooldownUntil = this.clock() + seconds * 1000;
 		entry.reason = reason;
+	}
+
+	/** 池内所有凭证都在冷却中时返回最早到期时间（毫秒时间戳），否则返回 undefined。 */
+	allCoolingUntil(): number | undefined {
+		if (this.entries.length === 0) return undefined;
+		const now = this.clock();
+		let earliest = Number.POSITIVE_INFINITY;
+		for (const entry of this.entries) {
+			if (entry.cooldownUntil <= now) return undefined;
+			if (entry.cooldownUntil < earliest) earliest = entry.cooldownUntil;
+		}
+		return Number.isFinite(earliest) ? earliest : undefined;
 	}
 
 	/** 成功后立即清除冷却。 */

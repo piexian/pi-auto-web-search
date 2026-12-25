@@ -4,7 +4,7 @@ import { fileURLToPath } from "node:url";
 import { joinUrl } from "./base-url.ts";
 import { callableInstance } from "./config.ts";
 import type { ErrorClass, LoadedConfig, ResolvedInstance } from "./config.ts";
-import { KeyPool, KeyPoolExhausted, maskKey, type KeyState } from "./key-pool.ts";
+import { KeyPool, KeyPoolExhausted, cooldownClassFor, maskKey, type CooldownClass, type KeyState } from "./key-pool.ts";
 import { QuotaStorageError, UsageStore, type QuotaReservation } from "./key-quota.ts";
 import type { PresetId } from "./presets.ts";
 import { resolveSecret } from "./secrets.ts";
@@ -13,6 +13,7 @@ import { resolveSecret } from "./secrets.ts";
 export function classifyStatus(status: number): ErrorClass {
 	if (status === 401 || status === 403) return "auth";
 	if (status === 402 || status === 432 || status === 433) return "quota";
+	if (status === 408) return "timeout";
 	if (status === 429) return "rateLimit";
 	if (status >= 500) return "server";
 	return "invalidRequest";
@@ -124,6 +125,10 @@ export interface ProviderResponse<T = unknown> {
 	keyMasked?: string;
 	/** 此前失败的候选实例，仅供本地诊断。 */
 	attempts?: ProviderAttempt[];
+	/** 本次调用跳过的实例说明（含冷却中实例），仅供本地诊断。 */
+	skipped?: string[];
+	/** 链上排在本次命中实例之后尚未尝试的实例。 */
+	unattempted?: ProviderSkip[];
 	/** 换过实例后成功。 */
 	degraded?: boolean;
 }
@@ -321,6 +326,7 @@ export class HttpClient {
 	private readonly onInstanceFailure?: HttpClientOptions["onInstanceFailure"];
 	private readonly usage: UsageStore;
 	private readonly pools = new Map<string, { signature: string; pool: KeyPool }>();
+	private readonly instanceCooldowns = new Map<string, { until: number; reason: CooldownClass }>();
 	private readonly semaphores = new Map<string, Semaphore>();
 	private readonly instances: Map<string, ResolvedInstance>;
 
@@ -336,18 +342,18 @@ export class HttpClient {
 		this.instances = new Map(config.instances.map((instance) => [instance.id, instance]));
 	}
 
-	/** 按链逐个尝试实例；换不换下一个由 failover 配置决定。 */
+	/** 按链逐个尝试实例；全凭证冷却中的实例在存在健康候选时暂时跳过且不计入 maxAttempts。 */
 	async execute(
 		chain: string[],
 		build: (instance: ResolvedInstance) => RequestSpec,
 		options: RequestOptions & { skipped?: string[] } = {},
 		check?: (response: ProviderResponse) => void,
 	): Promise<ProviderResponse> {
-		const candidates = chain
+		const allCandidates = chain
 			.map((id) => this.instances.get(id))
 			.filter((instance): instance is ResolvedInstance => instance !== undefined)
 			.filter(callableInstance);
-		if (candidates.length === 0) {
+		if (allCandidates.length === 0) {
 			const detail = chain.length === 0 ? "链为空" : `${chain.join(", ")} 未启用或未配置`;
 			throw new ProviderError({
 				instance: chain[0] ?? "",
@@ -356,36 +362,74 @@ export class HttpClient {
 			});
 		}
 
+		const now = this.clock();
+		const healthy: ResolvedInstance[] = [];
+		const cooling: { instance: ResolvedInstance; until: number }[] = [];
+		for (const instance of allCandidates) {
+			const until = this.cooldownUntil(instance, now);
+			if (until !== undefined) cooling.push({ instance, until });
+			else healthy.push(instance);
+		}
+
+		const skipped = [...(options.skipped ?? [])];
+		let candidates: ResolvedInstance[];
+		if (healthy.length > 0) {
+			candidates = healthy;
+			for (const item of cooling) {
+				const left = Math.max(1, Math.ceil((item.until - now) / 1000));
+				skipped.push(`已跳过 ${item.instance.id}：冷却中（剩余 ${left}s）`);
+			}
+		} else {
+			// 所有候选都在冷却期时，按最早到期顺序兜底尝试，避免整条链永久锁死。
+			candidates = [...cooling]
+				.sort((left, right) => left.until - right.until)
+				.map((item) => item.instance);
+		}
+
 		const failover = this.config.failover;
-		const limit = failover.enabled ? Math.min(failover.maxAttempts, candidates.length) : 1;
+		const limit = failover.enabled
+			? (failover.maxAttempts === undefined ? candidates.length : Math.min(failover.maxAttempts, candidates.length))
+			: 1;
 		const attempts: ProviderAttempt[] = [];
 		let tried = 0;
+		let nextIndex = 0;
 		let lastError: ProviderError | undefined;
 
-		for (const instance of candidates) {
-			if (tried >= limit) break;
-			if (options.signal?.aborted) throw abortedRequest(instance.id, skipsOf(candidates.slice(tried)), attempts, options.skipped);
+		for (let index = 0; index < candidates.length; index += 1) {
+			if (tried >= limit) {
+				nextIndex = index;
+				break;
+			}
+			const instance = candidates[index]!;
+			if (options.signal?.aborted) {
+				throw abortedRequest(instance.id, skipsOf(candidates.slice(index)), attempts, skipped);
+			}
 
 			let spec: RequestSpec | undefined;
 			let dispatched = false;
-			tried += 1;
 			try {
 				spec = build(instance);
 				const response = await this.request(spec, options, check, () => { dispatched = true; });
+				this.instanceCooldowns.delete(instance.id);
 				response.attempts = attempts;
-				if (tried > 1) response.degraded = true;
+				response.skipped = skipped;
+				response.unattempted = skipsOf(candidates.slice(index + 1));
+				if (attempts.length > 0 || (cooling.length > 0 && allCandidates[0]?.id !== instance.id)) {
+					response.degraded = true;
+				}
 				return response;
 			} catch (error) {
+				nextIndex = index + 1;
 				const stopForStorage = (storage: QuotaStorageError) => new ProviderError({
 					instance: instance.id, code: "invalidRequest", message: storage.message, quotaStorageError: storage,
-					attempts, skipped: options.skipped, unattempted: skipsOf(candidates.slice(dispatched ? tried : tried - 1)),
+					attempts, skipped, unattempted: skipsOf(candidates.slice(dispatched ? index + 1 : index)),
 				});
 				if (error instanceof QuotaStorageError) throw stopForStorage(error);
 				const failure = toProviderError(instance.id, error);
 				// 取消不是供应商失败：已发生的尝试照常带出，取消本身只报一次。
 				if (!failure.quotaStorageError && (failure.code === "aborted" || options.signal?.aborted)) {
-					const remaining = candidates.slice(dispatched ? tried : tried - 1);
-					throw abortedRequest(instance.id, skipsOf(remaining), attempts, options.skipped);
+					const remaining = candidates.slice(dispatched ? index + 1 : index);
+					throw abortedRequest(instance.id, skipsOf(remaining), attempts, skipped);
 				}
 				if (failure.code !== "aborted") {
 					const hop: ProviderAttempt = {
@@ -395,14 +439,17 @@ export class HttpClient {
 					};
 					attempts.push(hop);
 					this.onInstanceFailure?.(hop);
+					if (dispatched) tried += 1;
+					this.recordInstanceCooldown(instance, failure);
 				}
 				if (failure.quotaStorageError) throw stopForStorage(failure.quotaStorageError);
 				lastError = failure;
 				if (!this.shouldContinue(instance, failure)) break;
 			}
+			nextIndex = index + 1;
 		}
 
-		const remaining = skipsOf(candidates.slice(tried));
+		const remaining = skipsOf(candidates.slice(nextIndex));
 		// 只失败一个实例时沿用它的原话，但仍把这条尝试链留在错误里。
 		if (lastError && attempts.length === 1 && remaining.length === 0) {
 			throw new ProviderError({
@@ -412,7 +459,7 @@ export class HttpClient {
 				retryAfter: lastError.retryAfter,
 				requestId: lastError.requestId,
 				message: lastError.message,
-				skipped: options.skipped,
+				skipped,
 				attempts,
 			});
 		}
@@ -426,7 +473,7 @@ export class HttpClient {
 			message: aggregateMessage(remaining, summary),
 			requestId: lastError?.requestId,
 			unattempted: remaining,
-			skipped: options.skipped,
+			skipped,
 			attempts,
 		});
 	}
@@ -439,6 +486,8 @@ export class HttpClient {
 		onDispatch?: () => void,
 	): Promise<ProviderResponse> {
 		const instance = spec.instance;
+		const retrySameInstance = instance.retrySameInstance
+			?? (instance.mode === "pool" ? 0 : this.config.failover.retrySameInstance);
 		if (instance.usesCloudflareOAuth && this.cloudflareOAuth) {
 			let token: string;
 			try {
@@ -451,16 +500,26 @@ export class HttpClient {
 					message: errorMessage(error),
 				});
 			}
-			const response = await this.attempt(spec, token, options, onDispatch);
-			check?.(response);
-			return response;
+			let retries = 0;
+			for (;;) {
+				try {
+					const response = await this.attempt(spec, token, options, onDispatch);
+					check?.(response);
+					return response;
+				} catch (error) {
+					const failure = toProviderError(instance.id, error);
+					if (canRetrySameKey(failure, retries, retrySameInstance)) {
+						retries += 1;
+						continue;
+					}
+					throw failure;
+				}
+			}
 		}
 		const keys = this.resolveKeys(instance);
 		const pool = this.poolFor(instance, keys);
 		const attempted = new Set<string>();
 		const quotaBlocked = new Set<string>();
-		const retrySameInstance = instance.mode === "pool" ? 0 : this.config.failover.retrySameInstance;
-		const idempotent = (spec.method ?? "GET") === "GET";
 		let lastError: ProviderError | undefined;
 
 		for (;;) {
@@ -498,8 +557,8 @@ export class HttpClient {
 						lastError = failure;
 						if (pool && key !== undefined) pool.markFailure(key, failure.code, failure.retryAfter);
 
-						// 同凭证重试只用于幂等请求的 5xx；超时不重试，POST 超时后结果未知。
-						if (idempotent && failure.code === "server" && sameKeyRetries < retrySameInstance) {
+						// 同凭证重试仅用于 5xx/网络失败且无 Retry-After 的场景；超时不重试，避免重复计费。
+						if (canRetrySameKey(failure, sameKeyRetries, retrySameInstance)) {
 							sameKeyRetries += 1;
 							continue;
 						}
@@ -556,6 +615,43 @@ export class HttpClient {
 	/** 实例凭证状态快照；pool 模式不在插件侧建池，返回空数组。 */
 	poolState(instanceId: string): KeyState[] {
 		return this.pools.get(instanceId)?.pool.snapshot() ?? [];
+	}
+
+	/** 实例当前的剩余冷却秒数（涵盖凭证池冷却与无池实例冷却），未冷却返回 0。 */
+	cooldownSecondsLeft(instanceId: string): number {
+		const now = this.clock();
+		let maxSeconds = 0;
+		const poolStates = this.pools.get(instanceId)?.pool.snapshot() ?? [];
+		for (const state of poolStates) {
+			if (state.cooling && state.cooldownSecondsLeft > maxSeconds) maxSeconds = state.cooldownSecondsLeft;
+		}
+		const inst = this.instanceCooldowns.get(instanceId);
+		if (inst && inst.until > now) {
+			const seconds = Math.max(1, Math.ceil((inst.until - now) / 1000));
+			if (seconds > maxSeconds) maxSeconds = seconds;
+		}
+		return maxSeconds;
+	}
+
+	private cooldownUntil(instance: ResolvedInstance, now: number): number | undefined {
+		if (instance.cooldownSeconds === 0) return undefined;
+		const poolUntil = this.pools.get(instance.id)?.pool.allCoolingUntil();
+		if (poolUntil !== undefined && poolUntil > now) return poolUntil;
+		const inst = this.instanceCooldowns.get(instance.id);
+		if (inst && inst.until > now) return inst.until;
+		return undefined;
+	}
+
+	/** 无 KeyPool 的实例（pool、匿名、OAuth）在收到 Retry-After 或冷却类失败时记录实例级冷却。 */
+	private recordInstanceCooldown(instance: ResolvedInstance, failure: ProviderError): void {
+		if (instance.cooldownSeconds === 0) return;
+		if (this.pools.has(instance.id)) return;
+		const hasRetryAfter = failure.retryAfter !== undefined && failure.retryAfter > 0;
+		const reason = cooldownClassFor(failure.code) ?? (hasRetryAfter ? "RETRY_AFTER" : undefined);
+		if (!reason) return;
+		const seconds = failure.retryAfter !== undefined ? failure.retryAfter : instance.cooldownSeconds;
+		if (seconds <= 0) return;
+		this.instanceCooldowns.set(instance.id, { until: this.clock() + seconds * 1000, reason });
 	}
 
 	private shouldContinue(instance: ResolvedInstance, failure: ProviderError): boolean {
@@ -661,7 +757,9 @@ export class HttpClient {
 		const controller = new AbortController();
 		const onCallerAbort = () => controller.abort();
 		const timeoutMs = spec.timeoutMs
-			?? (spec.kind === "crawl" ? this.config.limits.crawlTimeoutMs : this.config.limits.timeoutMs);
+			?? (spec.kind === "crawl"
+				? this.config.limits.crawlTimeoutMs
+				: (instance.timeoutMs ?? this.config.limits.timeoutMs));
 
 		try {
 			release = await this.semaphore(instance).acquire(options.signal);
@@ -689,7 +787,7 @@ export class HttpClient {
 					status: response.status,
 					code: classifyStatus(response.status),
 					message: responseMessage(response.status, data, text),
-					retryAfter: parseRetryAfter(response.headers.get("retry-after")),
+					retryAfter: parseRetryAfter(response.headers.get("retry-after"), this.clock()),
 					requestId,
 				});
 			}
@@ -714,6 +812,11 @@ export class HttpClient {
 
 /** 同一实例内换凭证的失败类：冷却类与 5xx。 */
 const ROTATABLE: ReadonlySet<ErrorClass> = new Set<ErrorClass>(["auth", "quota", "rateLimit", "server"]);
+
+function canRetrySameKey(failure: ProviderError, retries: number, limit: number): boolean {
+	if (retries >= limit || failure.retryAfter !== undefined) return false;
+	return failure.code === "server" || failure.code === "network";
+}
 
 function takeKey(
 	instance: ResolvedInstance,

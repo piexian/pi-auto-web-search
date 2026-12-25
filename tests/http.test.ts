@@ -277,11 +277,21 @@ test("普通超时用 timeoutMs，crawl 用 crawlTimeoutMs；POST 超时不重�
 	assert.equal(server.requests.length, 2);
 });
 
-test("GET 的 5xx 在同实例内重试一次，POST 不重试", async (t) => {
+test("配置 retrySameInstance 时 5xx 在同实例内重试（含 POST 与实例级覆盖），带 Retry-After 不立即同键重试", async (t) => {
 	let getFailed = false;
+	let postCount = 0;
 	const server = await startServer((request, response) => {
+		if (request.url.pathname === "/retry-after") {
+			sendJson(response, 503, { detail: "busy" }, { "retry-after": "30" });
+			return;
+		}
 		if (request.method === "POST") {
-			sendJson(response, 500, { detail: "boom" });
+			postCount += 1;
+			if (postCount === 1) {
+				sendJson(response, 500, { detail: "boom" });
+				return;
+			}
+			sendJson(response, 200, { ok: true });
 			return;
 		}
 		if (!getFailed) {
@@ -293,14 +303,27 @@ test("GET 的 5xx 在同实例内重试一次，POST 不重试", async (t) => {
 	});
 	t.after(() => server.close());
 
-	const client = new HttpClient(config([instance(server.base)], { failover: { retrySameInstance: 1 } }), { env: ENV });
+	const client = new HttpClient(
+		config([instance(server.base, { id: "i1", retrySameInstance: 1 })]),
+		{ env: ENV },
+	);
 	const ok = await client.execute(["i1"], (target) => spec(target, { method: "GET", body: undefined }));
 	assert.equal(ok.status, 200);
 	assert.equal(server.requests.length, 2);
 
-	const postError = await rejection(client.execute(["i1"], (target) => spec(target)));
-	assert.equal(postError.code, "server");
-	assert.equal(server.requests.length, 3);
+	const postOk = await client.execute(["i1"], (target) => spec(target));
+	assert.equal(postOk.status, 200);
+	assert.equal(server.requests.length, 4);
+
+	const retryAfterErr = await rejection(
+		client.execute(["i1"], (target) => spec(target, { path: "/retry-after" })),
+	);
+	assert.equal(retryAfterErr.code, "server");
+	assert.equal(retryAfterErr.retryAfter, 30);
+	// 收到 Retry-After 后不立刻重试同一把 key，而是直接记录冷却。
+	assert.equal(server.requests.length, 5);
+	assert.equal(client.poolState("i1")[0]?.cooling, true);
+	assert.equal(client.poolState("i1")[0]?.reason, "RETRY_AFTER");
 });
 
 test("鉴权落点：bearer、header、query、body、none", async (t) => {
@@ -466,8 +489,8 @@ test("on 里的错误类会换到链上下一个实例", async (t) => {
 test("连接失败归为 network 并换下一个实例", async (t) => {
 	const placeholder = await startServer(() => {});
 	const deadBase = placeholder.base;
-	await placeholder.close();
 	const healthy = await startServer((request, response) => sendJson(response, 200, { ok: true }));
+	await placeholder.close();
 	t.after(() => healthy.close());
 
 	const client = new HttpClient(config([instance(deadBase, { id: "a" }), instance(healthy.base, { id: "b" })]), {
@@ -478,7 +501,22 @@ test("连接失败归为 network 并换下一个实例", async (t) => {
 	assert.equal(response.degraded, true);
 });
 
-test("stopOn 里的错误类立即返回，不试下一个实例", async (t) => {
+test("上游 4xx 默认换下一个实例；显式加入 stopOn 后立即返回", async (t) => {
+	for (const status of [400, 404, 408, 422]) {
+		const failing = await startServer((request, response) => sendJson(response, status, { detail: "bad request" }));
+		const healthy = await startServer((request, response) => sendJson(response, 200, { ok: true }));
+		const client = new HttpClient(config([instance(failing.base, { id: "a" }), instance(healthy.base, { id: "b" })]), {
+			env: ENV,
+		});
+		const response = await client.execute(["a", "b"], (target) => spec(target));
+		assert.equal(response.instance, "b", `status ${status}`);
+		assert.equal(response.degraded, true, `status ${status}`);
+		assert.equal(failing.requests.length, 1, `status ${status}`);
+		assert.equal(healthy.requests.length, 1, `status ${status}`);
+		await failing.close();
+		await healthy.close();
+	}
+
 	const failing = await startServer((request, response) => sendJson(response, 400, { detail: "bad request" }));
 	const healthy = await startServer((request, response) => sendJson(response, 200, { ok: true }));
 	t.after(async () => {
@@ -486,17 +524,20 @@ test("stopOn 里的错误类立即返回，不试下一个实例", async (t) => 
 		await healthy.close();
 	});
 
-	const client = new HttpClient(config([instance(failing.base, { id: "a" }), instance(healthy.base, { id: "b" })]), {
-		env: ENV,
-	});
-	const error = await rejection(client.execute(["a", "b"], (target) => spec(target)));
+	const stoppedClient = new HttpClient(
+		config([instance(failing.base, { id: "a" }), instance(healthy.base, { id: "b" })], {
+			failover: { stopOn: ["invalidRequest", "aborted"] },
+		}),
+		{ env: ENV },
+	);
+	const error = await rejection(stoppedClient.execute(["a", "b"], (target) => spec(target)));
 	assert.equal(error.code, "invalidRequest");
 	assert.equal(failing.requests.length, 1);
 	assert.equal(healthy.requests.length, 0);
 	assert.deepEqual(error.unattempted, [{ instance: "b", provider: "tavily" }]);
 });
 
-test("超时默认属于 stopOn，不再请求下一个实例", async (t) => {
+test("超时默认切换到下一个实例；显式加入 stopOn 后不再切换；支持实例级 timeoutMs", async (t) => {
 	const slow = await startServer(async (request, response) => {
 		await new Promise((resolve) => setTimeout(resolve, 250));
 		sendJson(response, 200, { ok: true });
@@ -507,15 +548,125 @@ test("超时默认属于 stopOn，不再请求下一个实例", async (t) => {
 		await healthy.close();
 	});
 
-	const client = new HttpClient(
+	const defaultClient = new HttpClient(
 		config([instance(slow.base, { id: "a" }), instance(healthy.base, { id: "b" })], {
 			limits: { timeoutMs: 100 },
 		}),
 		{ env: ENV },
 	);
-	const error = await rejection(client.execute(["a", "b"], (target) => spec(target)));
+	const switched = await defaultClient.execute(["a", "b"], (target) => spec(target));
+	assert.equal(switched.instance, "b");
+	assert.equal(switched.degraded, true);
+	assert.equal(healthy.requests.length, 1);
+
+	const stoppedClient = new HttpClient(
+		config([instance(slow.base, { id: "a" }), instance(healthy.base, { id: "b" })], {
+			limits: { timeoutMs: 100 },
+			failover: { stopOn: ["timeout", "aborted"] },
+		}),
+		{ env: ENV },
+	);
+	const error = await rejection(stoppedClient.execute(["a", "b"], (target) => spec(target)));
 	assert.equal(error.code, "timeout");
-	assert.equal(healthy.requests.length, 0);
+	assert.equal(healthy.requests.length, 1);
+
+	const perInstanceTimeout = new HttpClient(
+		config([instance(slow.base, { id: "a", timeoutMs: 1_000 })], { limits: { timeoutMs: 80 } }),
+		{ env: ENV },
+	);
+	const ok = await perInstanceTimeout.execute(["a"], (target) => spec(target));
+	assert.equal(ok.status, 200);
+});
+
+test("全部凭证进入冷却后暂时跳过该供应商且不计入 maxAttempts；支持全局或实例关闭冷却", async (t) => {
+	let now = 1_000_000;
+	const a = await startServer((_request, response) =>
+		sendJson(response, 503, { detail: "retry later" }, { "retry-after": "120" }),
+	);
+	const b = await startServer((_request, response) => sendJson(response, 500, { detail: "b down" }));
+	const c = await startServer((_request, response) => sendJson(response, 200, { ok: true }));
+	t.after(async () => {
+		await a.close();
+		await b.close();
+		await c.close();
+	});
+
+	// 第 1 次：a 收到 Retry-After 冷却，b 返回 500，maxAttempts=2 截断未试 c。
+	const client = new HttpClient(
+		config(
+			[
+				instance(a.base, { id: "a" }),
+				instance(b.base, { id: "b" }),
+				instance(c.base, { id: "c" }),
+			],
+			{ failover: { maxAttempts: 2 } },
+		),
+		{ env: ENV, clock: () => now },
+	);
+	await rejection(client.execute(["a", "b", "c"], (target) => spec(target)));
+	assert.equal(a.requests.length, 1);
+	assert.equal(b.requests.length, 1);
+	assert.equal(c.requests.length, 0);
+	assert.equal(client.cooldownSecondsLeft("a"), 120);
+
+	// 第 2 次：a 仍在冷却期，被跳过且不计入 maxAttempts=2，因此 b + c 都被尝试并由 c 成功返回。
+	now += 10_000;
+	const second = await client.execute(["a", "b", "c"], (target) => spec(target));
+	assert.equal(second.instance, "c");
+	assert.equal(second.degraded, true);
+	assert.equal(a.requests.length, 1, "冷却中的 a 不应再次发起请求");
+	assert.equal(b.requests.length, 2);
+	assert.equal(c.requests.length, 1);
+	assert.ok(second.skipped?.some((line) => /已跳过 a：冷却中（剩余 110s）/.test(line)));
+
+	// 冷却到期后 a 恢复参与尝试。
+	now += 120_000;
+	await client.execute(["a", "c"], (target) => spec(target));
+	assert.equal(a.requests.length, 2);
+
+	// 全局或实例设置 cooldownSeconds: 0 时不冷却，也不跳过。
+	const noCooldown = new HttpClient(
+		config([instance(a.base, { id: "a" }), instance(c.base, { id: "c" })], {
+			failover: { cooldownSeconds: 0 },
+		}),
+		{ env: ENV, clock: () => now },
+	);
+	await noCooldown.execute(["a", "c"], (target) => spec(target));
+	await noCooldown.execute(["a", "c"], (target) => spec(target));
+	assert.equal(a.requests.length, 4);
+	assert.equal(noCooldown.cooldownSecondsLeft("a"), 0);
+});
+
+test("本地配额拦截跳过不计入 maxAttempts", async (t) => {
+	const a = await startServer((_request, response) => sendJson(response, 200, { ok: true }));
+	const b = await startServer((_request, response) => sendJson(response, 500, { detail: "b down" }));
+	const c = await startServer((_request, response) => sendJson(response, 200, { ok: true }));
+	t.after(async () => {
+		await a.close();
+		await b.close();
+		await c.close();
+	});
+
+	const loaded = config(
+		[
+			instance(a.base, { id: "a", keyQuota: { limit: 1, period: "month" } }),
+			instance(b.base, { id: "b" }),
+			instance(c.base, { id: "c" }),
+		],
+		{ failover: { maxAttempts: 2 } },
+	);
+	const client = new HttpClient(loaded, { env: ENV });
+	// 耗尽 a 的本地 1 次配额。
+	const first = await client.execute(["a", "b", "c"], (target) => spec(target));
+	assert.equal(first.instance, "a");
+
+	// 第 2 次：a 本地配额已满（未发请求）不占用 maxAttempts=2，因此 b(1) + c(2) 均可尝试并由 c 成功。
+	const second = await client.execute(["a", "b", "c"], (target) => spec(target));
+	assert.equal(second.instance, "c");
+	assert.equal(second.degraded, true);
+	assert.equal(a.requests.length, 1);
+	assert.equal(b.requests.length, 1);
+	assert.equal(c.requests.length, 1);
 });
 
 test("maxAttempts 大于就绪候选数时每个候选只尝试一次", async (t) => {
@@ -701,6 +852,7 @@ test("状态码分类与 Retry-After 解析", () => {
 	assert.equal(classifyStatus(402), "quota");
 	assert.equal(classifyStatus(432), "quota");
 	assert.equal(classifyStatus(433), "quota");
+	assert.equal(classifyStatus(408), "timeout");
 	assert.equal(classifyStatus(429), "rateLimit");
 	assert.equal(classifyStatus(503), "server");
 	assert.equal(classifyStatus(404), "invalidRequest");

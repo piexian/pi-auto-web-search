@@ -277,7 +277,7 @@ export class SearchService {
 			providerUsed: instance.preset.id,
 			degraded,
 			notes: [...paramNotes, ...(output.notes ?? [])],
-			skipped,
+			skipped: response.skipped ?? skipped,
 			attempts: response.attempts ?? [],
 			requestId: response.requestId,
 			rateLimit: output.rateLimit,
@@ -318,9 +318,9 @@ export class SearchService {
 			providerUsed: instance.preset.id,
 			degraded: response.degraded === true,
 			notes: [],
-			skipped,
+			skipped: response.skipped ?? skipped,
 			attempts,
-			unattempted: chain.slice(attempts.length + 1).map((id) => ({ instance: id, provider: this.instanceOf(id).preset.id })),
+			unattempted: response.unattempted ?? chain.slice(attempts.length + 1).map((id) => ({ instance: id, provider: this.instanceOf(id).preset.id })),
 			requestId: response.requestId,
 			rateLimit: response.rateLimit,
 		};
@@ -355,7 +355,7 @@ export class SearchService {
 			providerUsed: instance.preset.id,
 			degraded: response.degraded === true,
 			notes: output.notes ?? [],
-			skipped,
+			skipped: response.skipped ?? skipped,
 			attempts: response.attempts ?? [],
 			requestId: response.requestId,
 			rateLimit: response.rateLimit,
@@ -365,6 +365,11 @@ export class SearchService {
 	/** 实例凭证冷却状态，供设置面板显示；pool 模式不在插件侧建池，返回空数组。 */
 	poolState(instanceId: string): KeyState[] {
 		return this.client.poolState(instanceId);
+	}
+
+	/** 实例剩余冷却秒数（包含凭证池与无池实例），供面板与状态命令显示。 */
+	cooldownSecondsLeft(instanceId: string): number {
+		return this.client.cooldownSecondsLeft(instanceId);
 	}
 
 	/** 实例测试只调用目标实例；工具调用只在当前操作的有效链内筛选。 */

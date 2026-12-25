@@ -1,7 +1,7 @@
 import type { ResolvedInstance } from "../config.ts";
 import type { ProviderResponse, RequestSpec } from "../http.ts";
 import type { ExtractOutput, ExtractParams, SearchAdapter, SearchHit, SearchOutput, SearchParams } from "./types.ts";
-import { asArray, asRecord, asString, businessFailure, countryGapNote, markdownOnlyExtract, qualityGapNote, rejectNoMap, rejectUnsupported, sourceModeGapNote, topicGapNote } from "./util.ts";
+import { asArray, asRecord, asString, businessFailure, classifyBusinessError, countryGapNote, markdownOnlyExtract, qualityGapNote, rejectNoMap, rejectUnsupported, sourceModeGapNote, topicGapNote } from "./util.ts";
 
 const MAX_RESULTS = 10;
 
@@ -19,7 +19,7 @@ function envelope(response: ProviderResponse): Record<string, unknown> {
 	if (!body) throw businessFailure(response, "anysearch 响应不是 JSON 对象");
 	if (body.code !== 0) {
 		const message = asString(body.message) ?? "未知错误";
-		throw businessFailure(response, `anysearch 返回 code=${String(body.code)}：${message}`);
+		throw businessFailure(response, `anysearch 返回 code=${String(body.code)}：${message}`, classifyBusinessError(message));
 	}
 	return asRecord(body.data) ?? {};
 }
@@ -86,7 +86,7 @@ export const anysearchAdapter: SearchAdapter = {
 	checkExtract(response: ProviderResponse): void {
 		const data = envelope(response);
 		if (!asString(data.content)) {
-			throw businessFailure(response, "anysearch 提取未返回正文");
+			throw businessFailure(response, "anysearch 提取未返回正文", "network");
 		}
 	},
 

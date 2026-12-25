@@ -50,11 +50,27 @@ function siteOf(params: SearchParams): string | undefined {
 
 /** 腾讯云业务错误码到重试分类的映射。 */
 function errorClassOf(code: string): ErrorClass {
-	if (code === "RequestLimitExceeded") return "rateLimit";
-	if (code === "UnauthorizedOperation" || code === "ResourceNotFound" || code.startsWith("AuthFailure")) return "auth";
-	if (code === "ResourceUnavailable") return "quota";
-	if (code.startsWith("InternalError")) return "server";
-	return "invalidRequest";
+	if (code === "RequestLimitExceeded" || code.startsWith("RequestLimitExceeded.") || code.startsWith("LimitExceeded")) {
+		return "rateLimit";
+	}
+	if (
+		code === "UnauthorizedOperation"
+		|| code.startsWith("UnauthorizedOperation.")
+		|| code === "ResourceNotFound"
+		|| code.startsWith("AuthFailure")
+	) {
+		return "auth";
+	}
+	if (
+		code === "ResourceUnavailable"
+		|| code.startsWith("ResourceUnavailable.")
+		|| code === "ResourceInsufficient"
+		|| code.startsWith("ResourceInsufficient.")
+	) {
+		return "quota";
+	}
+	if (code.startsWith("InvalidParameter")) return "invalidRequest";
+	return "server";
 }
 
 /** 响应信封：Response.Error 与只有 Msg 的异常状态都在这里抛 ProviderError。 */

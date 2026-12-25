@@ -21,11 +21,20 @@ export function asArray(value: unknown): unknown[] {
 	return Array.isArray(value) ? value : [];
 }
 
-/** 业务失败：保留状态码与上游 request_id，消息只写供应商结论。 */
+/** 根据上游业务错误码或消息归类常见错误；无法识别时落回 server 以允许切换重试。 */
+export function classifyBusinessError(text: string, fallback: ErrorClass = "server"): ErrorClass {
+	if (/unauth|forbidden|invalid.?api.?key|invalid.?token|authentication|access.?denied/i.test(text)) return "auth";
+	if (/quota|credit|insufficient|payment|balance|billing/i.test(text)) return "quota";
+	if (/rate.?limit|too.?many|throttl|qps/i.test(text)) return "rateLimit";
+	if (/time.?out|timed.?out/i.test(text)) return "timeout";
+	return fallback;
+}
+
+/** 业务失败：保留状态码与上游 request_id，消息只写供应商结论；默认归为 server 以参与切换重试。 */
 export function businessFailure(
 	response: ProviderResponse,
 	message: string,
-	code: ErrorClass = "invalidRequest",
+	code: ErrorClass = "server",
 ): ProviderError {
 	return new ProviderError({
 		instance: response.instance,
