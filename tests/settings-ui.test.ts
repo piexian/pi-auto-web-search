@@ -1273,7 +1273,18 @@ test("排序对话框支持抓取时 Esc 撤回、Ctrl+C 放弃退出，以及�
 	await openSearchPanel(ctx, { source: h.runtime });
 	assert.equal(h.runtime.snapshot().config.file.defaultChain, undefined);
 
-	// 2. 无 custom 方法时自动回退到 select 排序流并保存。
+	// 2. 无 custom 方法时自动回退到 select 排序流：取消（undefined）放弃修改，显式选保存才写入。
+	const fallbackCancel = fakeContext([
+		{ kind: "select", value: searchPriorityMenuOf(h.runtime) },
+		{ kind: "select", value: "#2 · tavily（tavily · 已配置）" },
+		{ kind: "select", value: PANEL_CHOICES.chainMoveUp },
+		{ kind: "select", value: undefined },
+		{ kind: "select", value: undefined },
+	]);
+	await openSearchPanel(fallbackCancel.ctx, { source: h.runtime });
+	assert.equal(fallbackCancel.remaining(), 0);
+	assert.equal(h.runtime.snapshot().config.file.defaultChain, undefined);
+
 	const fallback = fakeContext([
 		{ kind: "select", value: searchPriorityMenuOf(h.runtime) },
 		{ kind: "select", value: "#2 · tavily（tavily · 已配置）" },

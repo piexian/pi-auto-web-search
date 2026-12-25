@@ -4,6 +4,7 @@ import { readFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { resolveConfig, type ConfigFile, type LoadedConfig, type ResolvedInstance } from "../src/config.ts";
+import { UsageStore } from "../src/key-quota.ts";
 import {
 	HttpClient,
 	ProviderError,
@@ -667,6 +668,87 @@ test("本地配额拦截跳过不计入 maxAttempts", async (t) => {
 	assert.equal(a.requests.length, 1);
 	assert.equal(b.requests.length, 1);
 	assert.equal(c.requests.length, 1);
+});
+
+test("HTTP 200 业务失败与空正文不在同实例重试，直接切下一个实例", async (t) => {
+	const bizFail = await startServer((_request, response) => sendJson(response, 200, { code: -1 }));
+	const healthy = await startServer((_request, response) => sendJson(response, 200, { ok: true }));
+	t.after(async () => {
+		await bizFail.close();
+		await healthy.close();
+	});
+
+	for (const code of ["server", "network"] as const) {
+		const beforeFail = bizFail.requests.length;
+		const beforeOk = healthy.requests.length;
+		const client = new HttpClient(
+			config([instance(bizFail.base, { id: "a", retrySameInstance: 2 }), instance(healthy.base, { id: "b" })]),
+			{ env: ENV },
+		);
+		const response = await client.execute(
+			["a", "b"],
+			(target) => spec(target),
+			{},
+			(res) => {
+				if (res.instance === "a") {
+					throw new ProviderError({ instance: "a", code, status: 200, message: "business failure" });
+				}
+			},
+		);
+		assert.equal(response.instance, "b", code);
+		assert.equal(bizFail.requests.length - beforeFail, 1, `HTTP 200 ${code} 业务失败不应同键重试`);
+		assert.equal(healthy.requests.length - beforeOk, 1, code);
+	}
+});
+
+test("未发请求的本地配额拦截与 OAuth 取令牌失败不触发实例冷却", async (t) => {
+	let now = 1_000_000;
+	const a = await startServer((_request, response) => sendJson(response, 200, { ok: true }));
+	const b = await startServer((_request, response) => sendJson(response, 200, { ok: true }));
+	t.after(async () => {
+		await a.close();
+		await b.close();
+	});
+
+	// 1. pool 模式无 KeyPool：本地配额用满拦截后不应进入冷却，清零后立即恢复调用。
+	const usage = new UsageStore({ clock: () => now });
+	const poolLoaded = config([
+		instance(a.base, { id: "pool-a", mode: "pool", keyQuota: { limit: 1, period: "month" } }),
+		instance(b.base, { id: "b" }),
+	]);
+	const poolClient = new HttpClient(poolLoaded, { env: ENV, usage, clock: () => now });
+	assert.equal((await poolClient.execute(["pool-a", "b"], (target) => spec(target))).instance, "pool-a");
+	assert.equal((await poolClient.execute(["pool-a", "b"], (target) => spec(target))).instance, "b");
+	assert.equal(poolClient.cooldownSecondsLeft("pool-a"), 0);
+	usage.setUsage("tavily", "key-a", { limit: 1, period: "month" }, 0);
+	assert.equal((await poolClient.execute(["pool-a", "b"], (target) => spec(target))).instance, "pool-a");
+
+	// 2. Cloudflare OAuth 取令牌失败（未发上游请求）不应进入冷却，恢复后立即调用。
+	let failOAuth = true;
+	const cfLoaded = resolveConfig(
+		{
+			instances: [
+				{ id: "cf", preset: "cloudflare", mode: "sdk", baseUrl: a.base, keys: [], accountId: "acct-1" },
+				instance(b.base, { id: "b" }),
+			],
+		},
+		ENV,
+		{ cloudflareOAuthTokens: { cf: { accountId: "acct-1" } } },
+	);
+	const cfClient = new HttpClient(cfLoaded, {
+		env: ENV,
+		clock: () => now,
+		cloudflareOAuth: {
+			async accessToken() {
+				if (failOAuth) throw new Error("temporary refresh failure");
+				return "cf-live-token";
+			},
+		},
+	});
+	assert.equal((await cfClient.execute(["cf", "b"], (target) => spec(target))).instance, "b");
+	assert.equal(cfClient.cooldownSecondsLeft("cf"), 0);
+	failOAuth = false;
+	assert.equal((await cfClient.execute(["cf", "b"], (target) => spec(target))).instance, "cf");
 });
 
 test("maxAttempts 大于就绪候选数时每个候选只尝试一次", async (t) => {

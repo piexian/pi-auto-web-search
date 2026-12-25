@@ -2506,7 +2506,8 @@ async function showChainOrderFallback(
 			PANEL_CHOICES.back,
 		];
 		const picked = await ctx.ui.select(`${kindLabel}优先级排序`, choices);
-		if (picked === undefined || picked === PANEL_CHOICES.chainSave) {
+		if (picked === undefined || picked === PANEL_CHOICES.back) return { kind: "cancel" };
+		if (picked === PANEL_CHOICES.chainSave) {
 			return {
 				kind: "save",
 				chain: items.filter((item) => item.included).map((item) => item.id),
@@ -2514,7 +2515,6 @@ async function showChainOrderFallback(
 				changed: dirty,
 			};
 		}
-		if (picked === PANEL_CHOICES.back) return { kind: "cancel" };
 		if (picked === PANEL_CHOICES.chainRestoreDefault) {
 			items = cloneOrderItems(state.defaultItems);
 			resetToDefault = true;

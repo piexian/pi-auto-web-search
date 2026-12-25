@@ -439,8 +439,10 @@ export class HttpClient {
 					};
 					attempts.push(hop);
 					this.onInstanceFailure?.(hop);
-					if (dispatched) tried += 1;
-					this.recordInstanceCooldown(instance, failure);
+					if (dispatched) {
+						tried += 1;
+						this.recordInstanceCooldown(instance, failure);
+					}
 				}
 				if (failure.quotaStorageError) throw stopForStorage(failure.quotaStorageError);
 				lastError = failure;
@@ -815,7 +817,9 @@ const ROTATABLE: ReadonlySet<ErrorClass> = new Set<ErrorClass>(["auth", "quota",
 
 function canRetrySameKey(failure: ProviderError, retries: number, limit: number): boolean {
 	if (retries >= limit || failure.retryAfter !== undefined) return false;
-	return failure.code === "server" || failure.code === "network";
+	if (failure.code === "server") return failure.status !== undefined && failure.status >= 500;
+	if (failure.code === "network") return failure.status === undefined;
+	return false;
 }
 
 function takeKey(
