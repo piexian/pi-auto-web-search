@@ -23,6 +23,7 @@ import { SearchService, ToolRequestError, type ExtractResponse, type MapResponse
 import { formatTimeoutLabel, instanceChainBadge, instanceStatusLabel, openSearchPanel, runCloudflareLogin, runCloudflareLogout } from "./settings-ui.ts";
 import { ADAPTERS } from "./adapters/index.ts";
 import { FETCH_FORMATS, type AdapterCapabilities, type MapLink, type SearchResult } from "./adapters/types.ts";
+import type { PresetId } from "./presets.ts";
 
 /** 单条摘要在工具输出里的上限，避免把长正文全部塞回模型上下文。 */
 const SNIPPET_CHARS = 400;
@@ -267,7 +268,10 @@ function providerRouting(operation: keyof AdapterCapabilities) {
 	const providers = Object.values(ADAPTERS)
 		.filter((adapter) => adapter.capabilities[operation])
 		.map((adapter) => adapter.preset);
-	const parameter = Type.Optional(stringEnum(providers, "默认按配置顺序调用；仅在用户点名供应商时传其 preset ID"));
+	const parameter = Type.Optional(Type.Unsafe<PresetId>({
+		type: "string",
+		description: "默认按配置顺序调用；仅在用户点名供应商时传其 preset ID",
+	}));
 
 	function checkRoute(args: unknown): void {
 		if (args !== null && typeof args === "object") {
