@@ -18,6 +18,7 @@ import {
 	type OAuthToken,
 } from "./cloudflare-oauth.ts";
 import { HttpClient, ProviderError, type ProviderAttempt, type ProviderSkip } from "./http.ts";
+import { oauthLockTarget } from "./oauth-lock.ts";
 import { formatInstanceQuotaSummary, UsageStore } from "./key-quota.ts";
 import { SearchService, ToolRequestError, type ExtractResponse, type MapResponse, type SearchResponse } from "./search-service.ts";
 import { formatTimeoutLabel, instanceChainBadge, instanceStatusLabel, openSearchPanel, runCloudflareLogin, runCloudflareLogout } from "./settings-ui.ts";
@@ -59,6 +60,7 @@ export interface SearchRuntimeOptions {
 export class SearchRuntime {
 	readonly configPath: string;
 	readonly oauthDir: string;
+	readonly oauthLockTarget: string;
 	readonly legacyTokenPath: string;
 	readonly usagePath: string;
 	readonly store: ConfigStore;
@@ -78,6 +80,7 @@ export class SearchRuntime {
 	constructor(options: SearchRuntimeOptions) {
 		this.configPath = options.configPath;
 		this.oauthDir = options.oauthDir ?? join(dirname(options.configPath), "search-oauth");
+		this.oauthLockTarget = oauthLockTarget(options.configPath);
 		this.legacyTokenPath = options.legacyTokenPath ?? join(dirname(options.configPath), "search-oauth.json");
 		this.usagePath = options.usagePath ?? join(dirname(options.configPath), "search-usage.json");
 		this.store = new ConfigStore(options.configPath);
@@ -95,7 +98,7 @@ export class SearchRuntime {
 		const only = eligible.length === 1 ? eligible[0] : undefined;
 		if (!targetId && only?.accountIdSetting && (!only.accountId || only.accountId !== this.legacyToken()?.account_id)) return [];
 		return migrateLegacyOAuthToken({
-			legacyTokenPath: this.legacyTokenPath, tokenDir: this.oauthDir,
+			legacyTokenPath: this.legacyTokenPath, tokenDir: this.oauthDir, lockTarget: this.oauthLockTarget,
 			instanceIds: eligible.map(instance => instance.id), targetId,
 		});
 	}
@@ -106,7 +109,7 @@ export class SearchRuntime {
 
 	logoutLegacy() {
 		return logoutLegacyOAuth({
-			legacyTokenPath: this.legacyTokenPath, tokenDir: this.oauthDir, config: this.store.load(this.env).cloudflareOAuth,
+			legacyTokenPath: this.legacyTokenPath, tokenDir: this.oauthDir, lockTarget: this.oauthLockTarget, config: this.store.load(this.env).cloudflareOAuth,
 			fetch: this.oauthFetch, revokeUrl: this.oauthRevokeUrl,
 		});
 	}
@@ -174,6 +177,7 @@ export class SearchRuntime {
 				config: oauthConfig,
 				configPath: this.configPath,
 				tokenDir: this.oauthDir,
+				lockTarget: this.oauthLockTarget,
 				env: this.env,
 				clock: this.clock,
 				fetch: this.oauthFetch,

@@ -14,7 +14,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { ConfigStore, type BackfillCloudflareOptions, type CloudflareOAuthConfig } from "./config.ts";
-import { withOAuthLock } from "./oauth-lock.ts";
+import { oauthLockTarget, withOAuthLock } from "./oauth-lock.ts";
 
 /** 默认多实例 OAuth 令牌目录。 */
 export const DEFAULT_TOKEN_DIR = join(homedir(), ".pi", "agent", "search-oauth");
@@ -93,6 +93,8 @@ export interface CloudflareOAuthOptions {
 	/** 多实例令牌保存目录，默认 ~/.pi/agent/search-oauth。 */
 	tokenDir?: string;
 	configPath?: string;
+	/** 配置文件与令牌目录分离时仍使用配置目录下的稳定共享锁。 */
+	lockTarget?: string;
 	fetch?: typeof globalThis.fetch;
 	/** 返回 epoch 毫秒。 */
 	clock?: () => number;
@@ -294,8 +296,8 @@ function installToken(tokenDir: string, instanceId: string, token: OAuthToken, b
 }
 
 /** 将实例令牌原子写入并清理该实例的旧文件名。 */
-export function saveInstanceOAuthToken(tokenDir: string, instanceId: string, token: OAuthToken): string {
-	return withOAuthLock(tokenDir, () => installToken(tokenDir, instanceId, token));
+export function saveInstanceOAuthToken(tokenDir: string, instanceId: string, token: OAuthToken, lockTarget: string = tokenDir): string {
+	return withOAuthLock(tokenDir, () => installToken(tokenDir, instanceId, token), lockTarget);
 }
 
 function removeTokenFiles(tokenDir: string, instanceId: string): void {
@@ -303,17 +305,17 @@ function removeTokenFiles(tokenDir: string, instanceId: string): void {
 }
 
 /** 在同一次写锁内清理实例文件并取出需要撤销的授权。 */
-function takeInstanceToken(tokenDir: string, instanceId: string): OAuthToken | undefined {
+function takeInstanceToken(tokenDir: string, instanceId: string, lockTarget: string = tokenDir): OAuthToken | undefined {
 	if (!existsSync(tokenDir)) return undefined;
 	return withOAuthLock(tokenDir, () => {
 		const token = readInstanceOAuthToken(tokenDir, instanceId)?.token;
 		removeTokenFiles(tokenDir, instanceId);
 		return token;
-	});
+	}, lockTarget);
 }
 
-export function clearInstanceOAuthTokens(tokenDir: string, instanceId: string): void {
-	takeInstanceToken(tokenDir, instanceId);
+export function clearInstanceOAuthTokens(tokenDir: string, instanceId: string, lockTarget: string = tokenDir): void {
+	takeInstanceToken(tokenDir, instanceId, lockTarget);
 }
 
 function ownerOfGrant(tokenDir: string, token: OAuthToken): string | undefined {
@@ -328,8 +330,9 @@ export function migrateLegacyOAuthToken(options: {
 	tokenDir: string;
 	instanceIds: readonly string[];
 	targetId?: string;
+	lockTarget?: string;
 }): string[] {
-	const { legacyTokenPath, tokenDir, targetId } = options;
+	const { legacyTokenPath, tokenDir, targetId, lockTarget = tokenDir } = options;
 	const ids = [...new Set(options.instanceIds)];
 	if (targetId !== undefined && !ids.includes(targetId)) throw new Error(`不是已启用的 OAuth 实例：${targetId}`);
 	const id = targetId ?? (ids.length === 1 ? ids[0] : undefined);
@@ -357,12 +360,12 @@ export function migrateLegacyOAuthToken(options: {
 			throw error;
 		}
 		return [id];
-	});
+	}, lockTarget);
 }
 
 /** 退出仍在旧文件中的授权，无需创建或启用实例。 */
 export async function logoutLegacyOAuth(options: {
-	legacyTokenPath: string; tokenDir: string; config: CloudflareOAuthConfig; fetch?: typeof globalThis.fetch; revokeUrl?: string;
+	legacyTokenPath: string; tokenDir: string; lockTarget?: string; config: CloudflareOAuthConfig; fetch?: typeof globalThis.fetch; revokeUrl?: string;
 }): Promise<LogoutResult> {
 	if (!statSync(options.legacyTokenPath, { throwIfNoEntry: false })) return {};
 	const token = withOAuthLock(options.tokenDir, () => {
@@ -372,7 +375,7 @@ export async function logoutLegacyOAuth(options: {
 		if (owner) throw new Error(`旧授权仍由实例 ${owner} 使用，请先完成迁移`);
 		unlinkSync(options.legacyTokenPath);
 		return stored;
-	});
+	}, options.lockTarget ?? options.tokenDir);
 	return new OAuthHttp(options.fetch).revoke(token, options.config.clientId, options.revokeUrl ?? DEFAULT_REVOKE_URL);
 }
 
@@ -621,6 +624,7 @@ export class CloudflareOAuth {
 	readonly instanceId: string;
 	readonly tokenDir: string;
 	readonly configPath: string;
+	readonly lockTarget: string;
 
 	private readonly config: CloudflareOAuthConfig;
 	private readonly http: OAuthHttp;
@@ -636,6 +640,7 @@ export class CloudflareOAuth {
 		this.config = options.config;
 		this.tokenDir = options.tokenDir ?? DEFAULT_TOKEN_DIR;
 		this.configPath = options.configPath ?? DEFAULT_CONFIG_PATH;
+		this.lockTarget = options.lockTarget ?? oauthLockTarget(this.configPath);
 		this.http = new OAuthHttp(options.fetch, options.timeoutMs);
 		this.clock = options.clock ?? Date.now;
 		this.accountsUrl = options.accountsUrl ?? DEFAULT_ACCOUNTS_URL;
@@ -725,7 +730,7 @@ export class CloudflareOAuth {
 
 	/** 撤销远端授权并删除当前实例的本地令牌；撤销失败也清除本地文件。 */
 	async logout(): Promise<LogoutResult> {
-		const token = takeInstanceToken(this.tokenDir, this.instanceId);
+		const token = takeInstanceToken(this.tokenDir, this.instanceId, this.lockTarget);
 		return this.http.revoke(token, this.config.clientId, this.revokeUrl);
 	}
 
@@ -736,7 +741,7 @@ export class CloudflareOAuth {
 
 	/** 删除当前实例的令牌文件。 */
 	clearToken(): void {
-		clearInstanceOAuthTokens(this.tokenDir, this.instanceId);
+		clearInstanceOAuthTokens(this.tokenDir, this.instanceId, this.lockTarget);
 	}
 
 	private async refresh(current: OAuthToken): Promise<OAuthToken> {
@@ -787,7 +792,7 @@ export class CloudflareOAuth {
 				throw new OAuthError("credentials_changed", "此实例的 OAuth 凭据已变更，本次结果未使用");
 			}
 			installToken(this.tokenDir, this.instanceId, token, beforePublish);
-		});
+		}, this.lockTarget);
 	}
 
 	private isExpiring(token: OAuthToken): boolean {

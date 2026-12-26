@@ -199,7 +199,7 @@ test("写入收紧已有目录权限，且不接管大小写不同的实例", (t
 	saveInstanceOAuthToken(store, "Cf", token);
 	if (process.platform !== "win32") assert.equal(statSync(store).mode & 0o777, 0o700);
 	assert.throws(() => saveInstanceOAuthToken(store, "cf", token), /大小写/);
-	assert.deepEqual(readdirSync(store), ["Cf+a.json"]);
+	assert.deepEqual(readdirSync(store).sort(), ["Cf+a.json"]);
 });
 
 test("code_verifier 为 32 字节 base64url，S256 挑战值与之对应", () => {
@@ -311,7 +311,7 @@ test("同一份混合配置只回填当前登录实例，切号重新登录更�
 	});
 	assert.equal(statSync(firstFile).mode & 0o777, 0o600);
 	assert.equal(statSync(fixture.tokenDir).mode & 0o777, 0o700);
-	assert.deepEqual(readdirSync(fixture.tokenDir), ["defaults+acct-42.json"]);
+	assert.deepEqual(readdirSync(fixture.tokenDir).sort(), ["defaults+acct-42.json"]);
 	assert.deepEqual(readdirSync(fixture.dir).sort(), ["search-oauth", "search-oauth.lock.sqlite", "search.json"]);
 
 	const written = readFileSync(fixture.configPath, "utf8");
@@ -329,7 +329,7 @@ test("同一份混合配置只回填当前登录实例，切号重新登录更�
 	assert.deepEqual(again.updatedInstances, ["defaults"]);
 	assert.equal(again.token.account_id, "acct-other");
 	assert.equal(again.warning, undefined);
-	assert.deepEqual(readdirSync(fixture.tokenDir), ["defaults+acct-other.json"]);
+	assert.deepEqual(readdirSync(fixture.tokenDir).sort(), ["defaults+acct-other.json"]);
 	const afterRelogin = new ConfigStore(fixture.configPath).load({}).file.instances;
 	assert.deepEqual(JSON.parse(JSON.stringify(afterRelogin)), instances.map((entry) => entry.id === "defaults"
 		? { ...entry, accountId: "acct-other", oauthBackfilledAccountId: "acct-other" } : entry));
@@ -376,7 +376,7 @@ test("切号查询、配置回填或令牌发布失败时保留原令牌和绑�
 	accountError = false;
 	writeFileSync(fixture.configPath, "{invalid config");
 	await assert.rejects(login(), /无法解析/);
-	assert.deepEqual(readdirSync(fixture.tokenDir), ["cf-main+A.json"]);
+	assert.deepEqual(readdirSync(fixture.tokenDir).sort(), ["cf-main+A.json"]);
 	assert.equal(readFileSync(fixture.configPath, "utf8"), "{invalid config");
 	writeFileSync(fixture.configPath, original);
 	mkdirSync(fixture.tokenFile("B"));
@@ -528,7 +528,7 @@ test("logout 撤销 refresh_token 后删除本地文件", async (t) => {
 	assert.equal(form.get("client_id"), "client-1");
 	assert.equal(form.has("client_secret"), false);
 	assert.equal(fixture.oauth.loadToken(), undefined);
-	assert.deepEqual(readdirSync(fixture.tokenDir), []);
+	assert.deepEqual(readdirSync(fixture.tokenDir).sort(), []);
 });
 
 test("撤销失败也清除本地令牌，错误里不带令牌", async (t) => {
@@ -617,7 +617,7 @@ test("账号接口失败时保留令牌并给出 warning，配置不被改写", 
 	assert.match(result.warning ?? "", /accounts_request_failed HTTP 403）：Authentication error/);
 	assert.doesNotMatch(result.warning ?? "", /at-1|rt-1/);
 	assert.equal(fixture.oauth.loadToken()?.access_token, "at-1");
-	assert.deepEqual(readdirSync(fixture.tokenDir), ["cf-main.json"]);
+	assert.deepEqual(readdirSync(fixture.tokenDir).sort(), ["cf-main.json"]);
 	assert.equal(readFileSync(fixture.configPath, "utf8"), before);
 });
 
@@ -663,7 +663,7 @@ test("没有 OAuth 回填目标时不创建配置，也不重排已有 JSONC", (
 	t.after(() => rmSync(dir, { recursive: true, force: true }));
 	const path = join(dir, "search.json");
 	assert.deepEqual(backfillAccountId(path, "acct-42", {}), []);
-	assert.deepEqual(readdirSync(dir), ["search-oauth.lock.sqlite"]);
+	assert.deepEqual(readdirSync(dir).sort(), ["search-oauth.lock.sqlite"]);
 
 	const original = '\uFEFF{ /* no targets */ "instances": [{"id":"static","preset":"cloudflare","keys":["$CF_KEY"]}] }\r\n';
 	writeFileSync(path, original);
@@ -690,7 +690,7 @@ test("OAuth 回填拒绝覆盖读取后被修改的配置", (t) => {
 	};
 	assert.throws(() => backfillAccountId(path, "acct-login", env), /配置文件已被其他进程修改/);
 	assert.equal(readFileSync(path, "utf8"), concurrent);
-	assert.deepEqual(readdirSync(dir), ["search-oauth.lock.sqlite", "search.json"]);
+	assert.deepEqual(readdirSync(dir).sort(), ["search-oauth.lock.sqlite", "search.json"]);
 });
 
 test("buildAuthorizeUrl 使用传入配置，不夹带 client_secret", () => {

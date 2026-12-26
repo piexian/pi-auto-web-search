@@ -100,6 +100,7 @@ pi -e .
 - **Cloudflare 账号**：登录只回填当前实例。自动回填的 `accountId` 会随重新登录切号更新；旧配置里没有 `oauthBackfilledAccountId` 标记的字面值和 `${VAR}` 始终按手工绑定处理。在面板手工设置账号会清除标记。未绑定时使用令牌账号；显式账号变量未设置时，只能使用不含 `{accountId}` 的自定义端点。
 - **按密钥调用次数限额（`keyQuota`）**：支持为任意实例配置 `{ "limit": 2000, "period": "month" }`，周期支持自然周期（`day`、`week`、`month`、`year`）与固定时长（`24h`、`7d`、`30d`、`2w` 等），用量以密钥 SHA-256 指纹持久化在配置同目录的 `search-usage.json`（权限 `0600`）。由于腾讯云元宝搜索属于后付费服务且超出免费额度不会自动停服，`tencent` 实例默认启用单密钥每自然月 `2000` 次硬拦截（可设为 `keyQuota: false` 关闭或在 `/search` 面板修改/校准）；单密钥达到上限后自动切换到池内下一把未满密钥，全部用满时直接停止发请求并触发故障切换。
 - **多进程共用配额**：所有客户端都应升级，共用同一个本地 `search-usage.json`，并为同一密钥设置一致的周期。已有 v1 计数继续有效；同目录的 `search-usage.json.lock.sqlite` 只用于互斥，不保存用量，不要删除。锁竞争最多等待 1 秒，网络请求期间不持锁。请求发送前先持久预占；成功或超时保留计数，明确失败或取消退回。锁或台账不可用时停止请求；本地结算失败不会触发重发。
+- **旧版进程与锁**：旧版 pi 进程不会识别新版锁。升级后，如果还有旧进程运行，请先重启它们，再并发写配置；新版代码不能强制旧进程参与这把锁。
 - **核对与校准**：本地台账不是供应商账单。`/search` 的校准和清零只调整当前周期已确认的次数，不释放未结算预占。在途请求按实际结果结算；如果进程在结算前退出，遗留的预占会一直占用名额，直到周期结束。
 - **高级选项**：可通过 `/search` 面板的「搜索优先级」「抓取优先级」直接可视化排序（写入 `defaultChain` / `fetchChain`），或在「全局配置」与单实例编辑页调整 `limits`、`failover`（含全局 `cooldownSeconds`、`retrySameInstance`、`maxAttempts` 与错误类切换开关）及实例级的 `priority`、`concurrency`、`cooldownSeconds`、`retrySameInstance`、`timeoutMs`、`failover` 与 `enabled`。将 `failover.cooldownSeconds` 或实例的 `cooldownSeconds` 设为 `0` 可关闭冷却。xAI 实例支持配置 `model`（默认 `grok-4.7`）以及 `xSearch: true` 固定启用 `x_search`（默认关闭，不受 `quality` 影响）。
 - **尝试次数与冷却跳过**：`failover.maxAttempts` 默认省略，表示尝试完当前可用链；显式配置时需为正整数。因全部凭证冷却或本地配额用满而跳过的实例不计入 `maxAttempts`；若整条链所有候选均在冷却中，则按最早到期顺序兜底尝试。`limits.maxPages` 可保留在配置中，但三个工具均不使用它。

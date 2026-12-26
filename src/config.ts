@@ -1,13 +1,13 @@
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { dirname } from "node:path";
 import { randomUUID } from "node:crypto";
 import { parse, stringify } from "comment-json";
 import { FETCH_FORMATS, type FetchOutputFormat } from "./adapters/types.ts";
-import { assertBaseUrl } from "./base-url.ts";
+import { assertAuthenticatedBaseUrl, assertBaseUrl } from "./base-url.ts";
 import { parseQuotaPeriod, type KeyQuotaConfig } from "./key-quota.ts";
 import { resolveSecret, secretVariables } from "./secrets.ts";
 import { CLOUDFLARE_TOOL_PATHS, PRESETS, isPresetId, type AuthSetting, type AuthType, type ChainKind, type Preset } from "./presets.ts";
-import { withSiblingSqliteLock } from "./oauth-lock.ts";
+import { oauthLockTarget, withSiblingSqliteLock } from "./oauth-lock.ts";
 
 export type InstanceMode = "sdk" | "pool" | "proxy";
 
@@ -231,6 +231,7 @@ function resolveAuth(value: unknown, preset: Preset, label: string, keys: readon
 		return { ...preset.auth };
 	}
 	const raw = record(value, `${label}.auth`);
+	if (preset.id === "anysearch" && keys.length === 0 && raw.type === undefined) return { type: "none" };
 	const type = raw.type === undefined ? preset.auth.type : requiredString(raw.type, `${label}.auth.type`);
 	if (!(AUTH_TYPES as readonly string[]).includes(type)) {
 		invalid(`${label}.auth.type 未知鉴权类型：${type}`);
@@ -316,6 +317,7 @@ function resolveInstance(
 	const keys = keyList(raw.keys, label, warnings, mode);
 	const auth = resolveAuth(raw.auth, preset, label, keys);
 	const resolvedKeys = keys.filter((key) => resolveSecret(key, env) !== undefined);
+	if (auth.type !== "none") assertAuthenticatedBaseUrl(baseUrl, label);
 	const enabled = booleanValue(raw.enabled, `${label}.enabled`, true);
 	const usesCloudflareOAuth = enabled && preset.id === "cloudflare" && mode === "sdk"
 		&& auth.type === "bearer" && keys.length === 0;
@@ -580,6 +582,12 @@ function parseConfigText(text: string, path: string): ConfigFile {
 }
 
 /** 配置读写：JSONC 注释与 BOM、换行符保留，写入走临时文件 + rename。 */
+const configRawSnapshots = new WeakMap<ConfigFile, string>();
+
+function rememberConfigRaw(file: ConfigFile, raw: string): void {
+	configRawSnapshots.set(file, raw);
+}
+
 export class ConfigStore {
 	readonly path: string;
 
@@ -588,8 +596,9 @@ export class ConfigStore {
 	}
 
 	load(env: NodeJS.ProcessEnv = process.env, options?: ResolveConfigOptions): LoadedConfig {
-		const { text, exists } = this.read();
+		const { raw, text, exists } = this.read();
 		const file = exists ? parseConfigText(text, this.path) : defaultConfigFile();
+		rememberConfigRaw(file, raw);
 		return resolveConfig(file, env, options);
 	}
 
@@ -604,7 +613,8 @@ export class ConfigStore {
 			const file = exists ? parseConfigText(text, this.path) : defaultConfigFile();
 			mutate(file);
 			const loaded = resolveConfig(file, env, options);
-			this.write(file, raw, exists);
+			const written = this.write(file, raw, exists);
+			rememberConfigRaw(file, written);
 			return loaded;
 		});
 	}
@@ -656,13 +666,18 @@ export class ConfigStore {
 	save(file: ConfigFile, env: NodeJS.ProcessEnv = process.env, options?: ResolveConfigOptions): void {
 		this.withWriteLock(() => {
 			const { raw, exists } = this.read();
+			const snapshot = configRawSnapshots.get(file);
+			if (snapshot !== undefined && snapshot !== raw) {
+				invalid(`配置快照已过期，检测到并发修改，未写入: ${this.path}`);
+			}
 			resolveConfig(file, env, options);
-			this.write(file, raw, exists);
+			const written = this.write(file, raw, exists);
+			rememberConfigRaw(file, written);
 		});
 	}
 
 	private lockTarget(): string {
-		return join(dirname(this.path), "search-oauth");
+		return oauthLockTarget(this.path);
 	}
 
 	private withWriteLock<T>(action: () => T): T {

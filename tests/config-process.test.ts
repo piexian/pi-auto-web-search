@@ -16,7 +16,7 @@ type Worker = {
 
 function runWorker(
 	configPath: string,
-	mode: "config" | "backfill",
+	mode: "config" | "backfill" | "oauth",
 	field: string,
 	value: number,
 	startedPath: string,
@@ -130,4 +130,37 @@ test("配置写入与 OAuth 回填共用稳定锁", async (t) => {
 	assert.equal(existsSync(`${path}.lock.sqlite`), false);
 	assert.equal(statSync(join(dir, "search-oauth.lock.sqlite")).mode & 0o777, 0o600);
 	assert.match(readFileSync(path, "utf8"), /acct-new/);
+});
+
+test("自定义 OAuth tokenDir 与配置写入共用配置目录锁", async (t) => {
+	const path = configPath(t);
+	const dir = dirname(path);
+	const tokenDir = join(dir, "custom-oauth");
+	const marker = (name: string) => join(dir, name);
+	writeFileSync(path, JSON.stringify({
+		instances: [{ id: "wait", preset: "anysearch", keys: [] }],
+		limits: {},
+	}));
+
+	const first = runWorker(path, "config", "maxResults", 5, marker("config-started"), marker("config-mutated"), marker("config-release"), marker("config-done"));
+	const children = [first.child];
+	t.after(() => {
+		for (const child of children) {
+			if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+		}
+	});
+	assert.equal(await waitForFile(marker("config-mutated"), 5_000), true);
+
+	const second = runWorker(path, "oauth", tokenDir, 0, marker("oauth-started"), marker("oauth-mutated"), marker("oauth-release"), marker("oauth-done"));
+	children.push(second.child);
+	assert.equal(await waitForFile(marker("oauth-started"), 5_000), true);
+	assert.equal(await waitForFile(marker("oauth-done"), 250), false);
+	assert.equal(existsSync(join(tokenDir, "cf-main+acct-test.json")), false);
+
+	writeFileSync(marker("config-release"), "done", "utf8");
+	assert.equal(await waitForFile(marker("oauth-done"), 5_000), true);
+	await Promise.all([first.done, second.done]);
+
+	assert.equal(existsSync(join(tokenDir, "cf-main+acct-test.json")), true);
+	assert.equal(statSync(join(dir, "search-oauth.lock.sqlite")).mode & 0o777, 0o600);
 });
