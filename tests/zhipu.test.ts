@@ -31,6 +31,14 @@ async function rejection(promise: Promise<unknown>): Promise<ProviderError> {
 	assert.fail("预期请求失败，但成功返回了");
 }
 
+function assertMessage(error: ProviderError, pattern: RegExp): void {
+	const message = error.message;
+	if (typeof message !== "string") {
+		throw new Error("错误消息应存在");
+	}
+	assert.match(message, pattern);
+}
+
 const SEARCH_RESPONSE = {
 	request_id: "zhipu-search-1",
 	search_result: [
@@ -102,7 +110,8 @@ test("summary 请求使用官方 content_size=medium", async (t) => {
 	await service(config([zhipu(server.base)])).search({ query: "摘要", contents: "summary" });
 	const request = server.requests[0];
 	assert.ok(request);
-	assert.equal(request.json?.content_size, "medium");
+	const body = request.json as Record<string, unknown>;
+	assert.equal(body.content_size, "medium");
 });
 
 test("搜索 freshness 映射与默认 noLimit", async (t) => {
@@ -137,8 +146,13 @@ test("默认 preset 地址保留智谱官方 /v4 端点", () => {
 	const loaded = config([{ id: "zhipu", preset: "zhipu", mode: "sdk", keys: ["${ZHIPU_API_KEY}"] }]);
 	const instance = loaded.instances[0];
 	assert.ok(instance);
-	assert.equal(joinUrl(instance.baseUrl, instance.paths.search), "https://open.bigmodel.cn/api/paas/v4/web_search");
-	assert.equal(joinUrl(instance.baseUrl, instance.paths.reader), "https://open.bigmodel.cn/api/paas/v4/reader");
+	const searchPath = instance.paths.search;
+	const readerPath = instance.paths.reader;
+	if (typeof searchPath !== "string" || typeof readerPath !== "string") {
+		throw new Error("智谱 preset 路径应存在");
+	}
+	assert.equal(joinUrl(instance.baseUrl, searchPath), "https://open.bigmodel.cn/api/paas/v4/web_search");
+	assert.equal(joinUrl(instance.baseUrl, readerPath), "https://open.bigmodel.cn/api/paas/v4/reader");
 });
 
 test("domains 只接受一个包含域名，排除域名和 answer 在发请求前拒绝", async (t) => {
@@ -153,7 +167,7 @@ test("domains 只接受一个包含域名，排除域名和 answer 在发请求�
 	]) {
 		const error = await rejection(search.search({ query: "q", instance: "zhipu", ...params }));
 		assert.equal(error.code, "invalidRequest");
-		assert.match(error.message, /不支持/);
+		assertMessage(error, /不支持/);
 	}
 	assert.equal(server.requests.length, 0);
 });
@@ -182,8 +196,8 @@ test("HTTP 200 业务错误保留状态码、request_id 与供应商消息", asy
 	assert.equal(error.code, "server");
 	assert.equal(error.status, 200);
 	assert.equal(error.requestId, "zhipu-error-1");
-	assert.match(error.message, /1301/);
-	assert.match(error.message, /搜索服务暂不可用/);
+	assertMessage(error, /1301/);
+	assertMessage(error, /搜索服务暂不可用/);
 });
 
 test("Reader 请求只发送 url，返回 Markdown 与 request_id", async (t) => {
@@ -215,7 +229,7 @@ test("Reader 的 text 由公共服务转换，html 不伪造", async (t) => {
 
 	const error = await rejection(search.extract({ url: "https://example.com/article", instance: "zhipu", format: "html" }));
 	assert.equal(error.code, "invalidRequest");
-	assert.match(error.message, /不支持/);
+	assertMessage(error, /不支持/);
 	assert.equal(server.requests.length, 1);
 });
 
@@ -232,5 +246,5 @@ test("Reader 正文缺失按业务失败处理", async (t) => {
 	assert.equal(error.code, "network");
 	assert.equal(error.status, 200);
 	assert.equal(error.requestId, "zhipu-reader-missing-1");
-	assert.match(error.message, /未返回正文/);
+	assertMessage(error, /未返回正文/);
 });
