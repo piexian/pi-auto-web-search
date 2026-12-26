@@ -16,6 +16,24 @@ export function parseBaseUrl(value: string): URL | undefined {
 	}
 }
 
+/** 判断主机名是否是允许携带凭证的本机 HTTP 地址。 */
+export function isLoopbackHost(hostname: string): boolean {
+	const normalized = hostname.trim().toLowerCase().replace(/^\[|\]$/g, "");
+	return normalized === "localhost" || normalized === "127.0.0.1" || normalized === "::1";
+}
+
+/** 校验带凭证的 base 地址；远程 HTTP 不允许发送鉴权信息。 */
+export function assertAuthenticatedBaseUrl(value: string, label: string): string {
+	const url = parseBaseUrl(value);
+	if (!url) {
+		throw new Error(`${label} 必须是无账号密码、无查询串的 http(s) 地址：${value}`);
+	}
+	if (url.protocol === "http:" && !isLoopbackHost(url.hostname)) {
+		throw new Error(`${label} 带凭证时必须使用 HTTPS，HTTP 仅允许 localhost、127.0.0.1 或 ::1`);
+	}
+	return canonicalBase(value);
+}
+
 /** host 加路径前缀，去掉结尾斜杠与版本段；无法解析时原样返回。 */
 export function canonicalBase(value: string): string {
 	const url = parseBaseUrl(value);

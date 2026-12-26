@@ -345,6 +345,12 @@ test("鉴权落点：bearer、header、query、body、none", async (t) => {
 			check: (request) => assert.equal(request.headers.authorization, "Bearer key-a"),
 		},
 		{
+			name: "anysearch bearer",
+			preset: "anysearch",
+			keys: ["${KEY_A}"],
+			check: (request) => assert.equal(request.headers.authorization, "Bearer key-a"),
+		},
+		{
 			name: "header",
 			preset: "exa",
 			keys: ["${KEY_A}"],
