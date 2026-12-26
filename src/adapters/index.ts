@@ -1,5 +1,6 @@
 import type { PresetId } from "../presets.ts";
 import { anysearchAdapter } from "./anysearch.ts";
+import { baiduAdapter } from "./baidu.ts";
 import { cloudflareAdapter } from "./cloudflare.ts";
 import { deepseekAdapter } from "./deepseek.ts";
 import { exaAdapter } from "./exa.ts";
@@ -9,7 +10,7 @@ import { tencentAdapter } from "./tencent.ts";
 import type { SearchAdapter } from "./types.ts";
 import { xaiAdapter } from "./xai.ts";
 
-/** 八家内置供应商的适配器；xai 与 tencent 没有抓取接口，由 capabilities 标记。 */
+/** 九家内置供应商的适配器；xai 与 tencent 没有抓取接口，由 capabilities 标记。 */
 export const ADAPTERS: Partial<Record<PresetId, SearchAdapter>> = {
 	tavily: tavilyAdapter,
 	exa: exaAdapter,
@@ -19,4 +20,5 @@ export const ADAPTERS: Partial<Record<PresetId, SearchAdapter>> = {
 	cloudflare: cloudflareAdapter,
 	anysearch: anysearchAdapter,
 	tencent: tencentAdapter,
+	baidu: baiduAdapter,
 };
