@@ -153,6 +153,57 @@ test("零凭证可用性看有效 auth.type", () => {
 	assert.equal(loaded.instances[2]?.status, "ready");
 });
 
+test("AnySearch 默认按凭证选择匿名或 Bearer，显式 auth 优先", () => {
+	const anonymous = resolveConfig(
+		{ instances: [{ id: "anonymous", preset: "anysearch", keys: [] }] },
+		{},
+	);
+	assert.deepEqual(anonymous.instances[0]?.auth, { type: "none" });
+	assert.equal(anonymous.instances[0]?.status, "ready");
+
+	const keyed = resolveConfig(
+		{ instances: [{ id: "keyed", preset: "anysearch", keys: ["${ANYSEARCH_KEY}"] }] },
+		{ ANYSEARCH_KEY: "sk-anysearch" },
+	);
+	assert.deepEqual(keyed.instances[0]?.auth, { type: "bearer" });
+	assert.equal(keyed.instances[0]?.status, "ready");
+
+	const explicitNone = resolveConfig(
+		{ instances: [{ id: "explicit-none", preset: "anysearch", auth: { type: "none" }, keys: ["${ANYSEARCH_KEY}"] }] },
+		{ ANYSEARCH_KEY: "sk-anysearch" },
+	);
+	assert.deepEqual(explicitNone.instances[0]?.auth, { type: "none" });
+	assert.equal(explicitNone.instances[0]?.status, "ready");
+
+	const explicitBearer = resolveConfig(
+		{ instances: [{ id: "explicit-bearer", preset: "anysearch", auth: { type: "bearer" }, keys: [] }] },
+		{},
+	);
+	assert.equal(explicitBearer.instances[0]?.status, "unconfigured");
+});
+
+test("AnySearch auth 空对象无凭证按匿名，显式鉴权无凭证仍未配置", () => {
+	const anonymous = resolveConfig(
+		{ instances: [{ id: "empty-auth", preset: "anysearch", auth: {}, keys: [] }] },
+		{},
+	);
+	assert.deepEqual(anonymous.instances[0]?.auth, { type: "none" });
+	assert.equal(anonymous.instances[0]?.status, "ready");
+
+	for (const type of ["bearer", "header", "query", "body"] as const) {
+		const auth = type === "bearer" ? { type } : { type, name: "token" };
+		const loaded = resolveConfig({ instances: [{ id: type, preset: "anysearch", auth, keys: [] }] }, {});
+		assert.equal(loaded.instances[0]?.status, "unconfigured", type);
+	}
+
+	const keyed = resolveConfig(
+		{ instances: [{ id: "keyed-empty-auth", preset: "anysearch", auth: {}, keys: ["${KEY}"] }] },
+		{ KEY: "keyed" },
+	);
+	assert.deepEqual(keyed.instances[0]?.auth, { type: "bearer" });
+	assert.equal(keyed.instances[0]?.status, "ready");
+});
+
 test("凭证变量缺失时标记未配置并列出变量名", () => {
 	const loaded = resolveConfig(
 		{ instances: [{ id: "tavily-main", preset: "tavily", keys: ["${TAVILY_API_KEY}"] }] },
@@ -352,6 +403,28 @@ test("baseUrl 规范化后拼接，Cloudflare 保留 /client/v4", () => {
 	);
 });
 
+test("带凭证的远程 HTTP 被拒绝，本机 HTTP 与匿名实例保持兼容", () => {
+	for (const preset of ["tavily", "exa", "firecrawl", "deepseek", "xai", "cloudflare", "tencent"] as const) {
+		assert.throws(
+			() => resolveConfig({ instances: [instance(preset, preset, { baseUrl: "http://api.example.test", keys: ["secret-key"] })] }, {}),
+			(error: unknown) => error instanceof Error
+				&& /HTTPS|远程 HTTP|localhost/.test(error.message)
+				&& !error.message.includes("secret-key"),
+		);
+	}
+
+	for (const baseUrl of ["http://localhost:8080", "http://127.0.0.1:8080", "http://[::1]:8080"]) {
+		const loaded = resolveConfig({ instances: [instance("tavily", "local", { baseUrl, keys: ["secret-key"] })] }, {});
+		assert.equal(loaded.instances[0]?.status, "ready", baseUrl);
+	}
+
+	const anonymous = resolveConfig(
+		{ instances: [{ id: "anonymous-http", preset: "anysearch", baseUrl: "http://api.example.test", keys: [] }] },
+		{},
+	);
+	assert.equal(anonymous.instances[0]?.status, "ready");
+});
+
 test("Cloudflare 默认端点缺少 accountId 时未就绪，两条有效链均排除该实例", () => {
 	const loaded = resolveConfig({ instances: [instance("cloudflare")], defaultChain: ["cloudflare"] }, {});
 	assert.equal(loaded.instances[0]?.status, "unconfigured");
@@ -460,6 +533,33 @@ test("JSONC 注释在写入后保留", () => {
 	assert.match(raw, /\/\/ 搜索实例/);
 	assert.match(raw, /\/\/ 行尾注释/);
 	assert.match(raw, /"maxResults": 5/);
+});
+
+test("ConfigStore.save 拒绝过期快照并保留手工 ConfigFile 兼容", () => {
+	const path = tempPath();
+	writeFileSync(path, JSON.stringify({ instances: [{ id: "anysearch", preset: "anysearch", keys: [] }], limits: { maxResults: 20 } }));
+	const store = new ConfigStore(path);
+	const loaded = store.load({});
+	const concurrent = JSON.stringify({ instances: [{ id: "anysearch", preset: "anysearch", keys: [] }], limits: { maxResults: 10 } });
+	writeFileSync(path, concurrent);
+
+	assert.throws(
+		() => store.save(loaded.file, {}),
+		(error: unknown) => error instanceof Error
+			&& error.message.includes(path)
+			&& /过期|并发修改/.test(error.message),
+	);
+	assert.equal(readFileSync(path, "utf8"), concurrent);
+
+	const updated = store.update((file) => {
+		(file.limits as Record<string, unknown>).maxResults = 5;
+	});
+	(updated.file.limits as Record<string, unknown>).maxPages = 7;
+	store.save(updated.file, {});
+	assert.match(readFileSync(path, "utf8"), /maxPages/);
+
+	store.save({ instances: [{ id: "anysearch", preset: "anysearch", keys: [] }] }, {});
+	assert.doesNotMatch(readFileSync(path, "utf8"), /maxPages/);
 });
 
 test("解析失败时报错含文件路径且文件未被改动", () => {

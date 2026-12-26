@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- 新增 Kimi Web Search Pro 搜索与 Fetch Markdown 抓取供应商。
 - 新增百度 AI Search 供应商：支持 Bearer API Key、域名与时效筛选，以及 Markdown/纯文本网页抓取。
 
 ## 1.3.0
