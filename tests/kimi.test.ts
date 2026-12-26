@@ -6,6 +6,7 @@ import { SearchService } from "../src/search-service.ts";
 import { sendJson, startMockServer } from "./mock-server.ts";
 
 const ENV: NodeJS.ProcessEnv = { MOONSHOT_API_KEY: "moonshot-test-key" };
+const TWO_KEYS = ["${MOONSHOT_API_KEY}", "moonshot-test-backup"];
 
 function config(instances: Record<string, unknown>[], extra: Record<string, unknown> = {}): LoadedConfig {
 	return resolveConfig({ instances, ...extra } as ConfigFile, ENV);
@@ -213,4 +214,109 @@ test("html、json 与 links 不会发给只支持 Markdown 的 Kimi Fetch", asyn
 		assert.match(error.message, /已跳过|不支持/);
 	}
 	assert.equal(server.requests.length, 0);
+});
+
+test("Kimi Fetch 的 security_risk 只请求一次，不轮换或冷却密钥", async (t) => {
+	const server = await startMockServer((_request, response) => sendJson(
+		response,
+		403,
+		{ error: { type: "security_risk", message: "URL blocked by Kimi security policy" } },
+		{ "x-msh-track-id": "kimi-blocked" },
+	));
+	t.after(() => server.close());
+
+	const client = service(config([kimi(server.base, { keys: TWO_KEYS })]));
+	const error = await rejection(client.extract({ url: "https://example.com/article" }));
+	assert.equal(error.code, "invalidRequest");
+	assert.equal(error.status, 403);
+	assert.equal(error.requestId, "kimi-blocked");
+	assert.match(error.message, /URL blocked by Kimi security policy/);
+	assert.doesNotMatch(error.message, /moonshot-test-/);
+	assert.deepEqual(server.requests.map((request) => request.path), ["/v1/tools/fetch"]);
+	assert.deepEqual(client.poolState("kimi").map((key) => key.cooling), [false, false]);
+});
+
+test("Kimi Fetch 普通 403 冷却第一把密钥并使用第二把重试", async (t) => {
+	const server = await startMockServer((request, response) => {
+		if (request.headers.authorization === `Bearer ${ENV.MOONSHOT_API_KEY}`) {
+			return sendJson(response, 403, { error: { type: "permission_denied", code: "security_risk" } });
+		}
+		sendJson(response, 200, { markdown: "page" }, { "x-msh-track-id": "kimi-retry" });
+	});
+	t.after(() => server.close());
+
+	const client = service(config([kimi(server.base, { keys: TWO_KEYS })]));
+	const result = await client.extract({ url: "https://example.com/article" });
+	assert.equal(server.requests.length, 2);
+	assert.ok(server.requests[1]?.headers.authorization === `Bearer ${TWO_KEYS[1]}`);
+	assert.deepEqual(client.poolState("kimi").map((key) => key.reason), ["AUTH", undefined]);
+	assert.equal(result.requestId, "kimi-retry");
+	assert.equal(result.content, "page");
+});
+
+test("Kimi 搜索与抓取 paths 相同时按 operation 分类 403", async (t) => {
+	const paths = { search: "/same", fetch: "/same" };
+	const searchServer = await startMockServer((_request, response) => sendJson(
+		response,
+		403,
+		{ error: { type: "security_risk", message: "URL blocked by Kimi security policy" } },
+		{ "x-msh-track-id": "kimi-same-search" },
+	));
+	const fetchServer = await startMockServer((_request, response) => sendJson(
+		response,
+		403,
+		{ error: { type: "security_risk", message: "URL blocked by Kimi security policy" } },
+		{ "x-msh-track-id": "kimi-same-fetch" },
+	));
+	t.after(async () => {
+		await searchServer.close();
+		await fetchServer.close();
+	});
+
+	const search = service(config([kimi(searchServer.base, { keys: TWO_KEYS, paths })]));
+	const searchError = await rejection(search.search({ query: "node 26" }));
+	assert.equal(searchError.code, "auth");
+	assert.equal(searchError.status, 403);
+	assert.equal(searchError.requestId, "kimi-same-search");
+	assert.equal(searchServer.requests.length, 2);
+	assert.deepEqual(searchServer.requests.map((request) => request.path), ["/same", "/same"]);
+	assert.deepEqual(search.poolState("kimi").map((key) => key.reason), ["AUTH", "AUTH"]);
+	assert.doesNotMatch(searchError.message, /moonshot-test-/);
+
+	const fetch = service(config([kimi(fetchServer.base, { keys: TWO_KEYS, paths })]));
+	const fetchError = await rejection(fetch.extract({ url: "https://example.com/article" }));
+	assert.equal(fetchError.code, "invalidRequest");
+	assert.equal(fetchError.status, 403);
+	assert.equal(fetchError.requestId, "kimi-same-fetch");
+	assert.equal(fetchServer.requests.length, 1);
+	assert.deepEqual(fetchServer.requests.map((request) => request.path), ["/same"]);
+	assert.deepEqual(fetch.poolState("kimi").map((key) => key.cooling), [false, false]);
+	assert.doesNotMatch(fetchError.message, /moonshot-test-/);
+});
+
+test("Kimi 搜索和抓取的 429 只在 error.type 或 error.code 表示配额耗尽时归为 quota", async (t) => {
+	const cases = [
+		[{ type: "exceeded_current_quota_error" }, "quota", "QUOTA"],
+		[{ code: "exceeded_current_quota_error" }, "quota", "QUOTA"],
+		[{ type: "rate_limit_reached_error" }, "rateLimit", "RATE_LIMIT"],
+	] as const;
+
+	for (const [detail, expected, reason] of cases) {
+		const server = await startMockServer((_request, response) => sendJson(
+			response, 429, { error: detail }, { "x-msh-track-id": "kimi-429" },
+		));
+		t.after(() => server.close());
+
+		for (const operation of ["search", "fetch"]) {
+			const client = service(config([kimi(server.base)]));
+			const error = await rejection(operation === "search"
+				? client.search({ query: "node 26" })
+				: client.extract({ url: "https://example.com/article" }));
+			assert.equal(error.code, expected, operation);
+			assert.equal(error.status, 429);
+			assert.equal(error.requestId, "kimi-429");
+			assert.doesNotMatch(error.message, /moonshot-test-/);
+			assert.equal(client.poolState("kimi")[0]?.reason, reason);
+		}
+	}
 });
