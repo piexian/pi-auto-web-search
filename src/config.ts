@@ -1,5 +1,5 @@
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
-import { dirname } from "node:path";
+import { dirname, join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { parse, stringify } from "comment-json";
 import { FETCH_FORMATS, type FetchOutputFormat } from "./adapters/types.ts";
@@ -7,6 +7,7 @@ import { assertBaseUrl } from "./base-url.ts";
 import { parseQuotaPeriod, type KeyQuotaConfig } from "./key-quota.ts";
 import { resolveSecret, secretVariables } from "./secrets.ts";
 import { CLOUDFLARE_TOOL_PATHS, PRESETS, isPresetId, type AuthSetting, type AuthType, type ChainKind, type Preset } from "./presets.ts";
+import { withSiblingSqliteLock } from "./oauth-lock.ts";
 
 export type InstanceMode = "sdk" | "pool" | "proxy";
 
@@ -224,8 +225,11 @@ function keyList(value: unknown, label: string, warnings: string[], mode: Instan
 	return keys;
 }
 
-function resolveAuth(value: unknown, preset: Preset, label: string): AuthSetting {
-	if (value === undefined) return { ...preset.auth };
+function resolveAuth(value: unknown, preset: Preset, label: string, keys: readonly string[]): AuthSetting {
+	if (value === undefined) {
+		if (preset.id === "anysearch" && keys.length === 0) return { type: "none" };
+		return { ...preset.auth };
+	}
 	const raw = record(value, `${label}.auth`);
 	const type = raw.type === undefined ? preset.auth.type : requiredString(raw.type, `${label}.auth.type`);
 	if (!(AUTH_TYPES as readonly string[]).includes(type)) {
@@ -308,10 +312,9 @@ function resolveInstance(
 	const explicitBase = raw.baseUrl === undefined ? undefined : requiredString(raw.baseUrl, `${label}.baseUrl`);
 	if (explicitBase === undefined && mode !== "sdk") invalid(`${label}.baseUrl 在 ${mode} 模式下必填`);
 	const baseUrl = explicitBase === undefined ? preset.baseUrl : assertBaseUrl(explicitBase, `${label}.baseUrl`);
-	const auth = resolveAuth(raw.auth, preset, label);
-
 	const warnings: string[] = [];
 	const keys = keyList(raw.keys, label, warnings, mode);
+	const auth = resolveAuth(raw.auth, preset, label, keys);
 	const resolvedKeys = keys.filter((key) => resolveSecret(key, env) !== undefined);
 	const enabled = booleanValue(raw.enabled, `${label}.enabled`, true);
 	const usesCloudflareOAuth = enabled && preset.id === "cloudflare" && mode === "sdk"
@@ -596,12 +599,14 @@ export class ConfigStore {
 		env: NodeJS.ProcessEnv = process.env,
 		options?: ResolveConfigOptions,
 	): LoadedConfig {
-		const { raw, text, exists } = this.read();
-		const file = exists ? parseConfigText(text, this.path) : defaultConfigFile();
-		mutate(file);
-		const loaded = resolveConfig(file, env, options);
-		this.write(file, raw, exists);
-		return loaded;
+		return this.withWriteLock(() => {
+			const { raw, text, exists } = this.read();
+			const file = exists ? parseConfigText(text, this.path) : defaultConfigFile();
+			mutate(file);
+			const loaded = resolveConfig(file, env, options);
+			this.write(file, raw, exists);
+			return loaded;
+		});
 	}
 
 	/** 从同一份配置快照选择 OAuth 回填目标，没有目标时保留原文件。 */
@@ -610,30 +615,81 @@ export class ConfigStore {
 		env: NodeJS.ProcessEnv,
 		options: BackfillCloudflareOptions = {},
 	): { updatedInstances: string[]; rollback?: () => void } {
+		const needsWrite = this.needsCloudflareBackfill(accountId, env, options);
+		if (!needsWrite && !this.hasExistingWriteLock()) return { updatedInstances: [] };
+		return this.withWriteLock(() => {
+			const { raw, text, exists } = this.read();
+			if (!exists) return { updatedInstances: [] };
+			const file = parseConfigText(text, this.path);
+			const { instances } = resolveConfig(file, env);
+			const targets = this.backfillTargets(file, instances, accountId, options);
+			if (!targets.length) return { updatedInstances: [] };
+			for (const target of targets) {
+				const entry = (file.instances as Record<string, unknown>[])[target.index]!;
+				entry.accountId = accountId;
+				entry.oauthBackfilledAccountId = accountId;
+			}
+			const written = this.write(file, raw, exists);
+			return {
+				updatedInstances: targets.map((target) => target.id),
+				rollback: () => this.withWriteLock(() => this.writeRaw(raw, written, true)),
+			};
+		});
+	}
+
+	private needsCloudflareBackfill(
+		accountId: string,
+		env: NodeJS.ProcessEnv,
+		options: BackfillCloudflareOptions,
+	): boolean {
 		const { raw, text, exists } = this.read();
-		if (!exists) return { updatedInstances: [] };
+		if (!exists) return false;
 		const file = parseConfigText(text, this.path);
 		const { instances } = resolveConfig(file, env);
-		const updated: string[] = [];
-		if (!Array.isArray(file.instances)) return { updatedInstances: updated };
+		if (!this.backfillTargets(file, instances, accountId, options).length) return false;
+		const current = this.read();
+		if (current.raw !== raw) invalid(`配置文件已被其他进程修改，未写入: ${this.path}`);
+		return true;
+	}
+
+	private backfillTargets(
+		file: ConfigFile,
+		instances: ResolvedInstance[],
+		accountId: string,
+		options: BackfillCloudflareOptions,
+	): { index: number; id: string }[] {
+		if (!Array.isArray(file.instances)) return [];
+		const targets: { index: number; id: string }[] = [];
 		for (const [index, instance] of instances.entries()) {
 			if (options.instanceId !== undefined && instance.id !== options.instanceId) continue;
 			if (!instance.usesCloudflareOAuth) continue;
 			const current = instance.accountIdSetting;
 			if (current && (!instance.accountIdFromOAuth || current === accountId)) continue;
-			file.instances[index].accountId = accountId;
-			file.instances[index].oauthBackfilledAccountId = accountId;
-			updated.push(instance.id);
+			targets.push({ index, id: instance.id });
 		}
-		if (!updated.length) return { updatedInstances: updated };
-		const written = this.write(file, raw, exists);
-		return { updatedInstances: updated, rollback: () => this.writeRaw(raw, written, true) };
+		return targets;
 	}
 
 	save(file: ConfigFile, env: NodeJS.ProcessEnv = process.env, options?: ResolveConfigOptions): void {
-		const { raw, exists } = this.read();
-		resolveConfig(file, env, options);
-		this.write(file, raw, exists);
+		this.withWriteLock(() => {
+			const { raw, exists } = this.read();
+			resolveConfig(file, env, options);
+			this.write(file, raw, exists);
+		});
+	}
+
+	private lockTarget(): string {
+		const oauthTarget = join(dirname(this.path), "search-oauth");
+		return existsSync(`${oauthTarget}.lock.sqlite`) ? oauthTarget : this.path;
+	}
+
+	private hasExistingWriteLock(): boolean {
+		const target = this.lockTarget();
+		return existsSync(`${target}.lock.sqlite`);
+	}
+
+	private withWriteLock<T>(action: () => T): T {
+		return withSiblingSqliteLock(this.lockTarget(), action);
 	}
 
 	private read(): { raw: string; text: string; exists: boolean } {

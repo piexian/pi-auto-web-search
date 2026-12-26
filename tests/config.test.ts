@@ -153,6 +153,35 @@ test("零凭证可用性看有效 auth.type", () => {
 	assert.equal(loaded.instances[2]?.status, "ready");
 });
 
+test("AnySearch 默认按凭证选择匿名或 Bearer，显式 auth 优先", () => {
+	const anonymous = resolveConfig(
+		{ instances: [{ id: "anonymous", preset: "anysearch", keys: [] }] },
+		{},
+	);
+	assert.deepEqual(anonymous.instances[0]?.auth, { type: "none" });
+	assert.equal(anonymous.instances[0]?.status, "ready");
+
+	const keyed = resolveConfig(
+		{ instances: [{ id: "keyed", preset: "anysearch", keys: ["${ANYSEARCH_KEY}"] }] },
+		{ ANYSEARCH_KEY: "sk-anysearch" },
+	);
+	assert.deepEqual(keyed.instances[0]?.auth, { type: "bearer" });
+	assert.equal(keyed.instances[0]?.status, "ready");
+
+	const explicitNone = resolveConfig(
+		{ instances: [{ id: "explicit-none", preset: "anysearch", auth: { type: "none" }, keys: ["${ANYSEARCH_KEY}"] }] },
+		{ ANYSEARCH_KEY: "sk-anysearch" },
+	);
+	assert.deepEqual(explicitNone.instances[0]?.auth, { type: "none" });
+	assert.equal(explicitNone.instances[0]?.status, "ready");
+
+	const explicitBearer = resolveConfig(
+		{ instances: [{ id: "explicit-bearer", preset: "anysearch", auth: { type: "bearer" }, keys: [] }] },
+		{},
+	);
+	assert.equal(explicitBearer.instances[0]?.status, "unconfigured");
+});
+
 test("凭证变量缺失时标记未配置并列出变量名", () => {
 	const loaded = resolveConfig(
 		{ instances: [{ id: "tavily-main", preset: "tavily", keys: ["${TAVILY_API_KEY}"] }] },

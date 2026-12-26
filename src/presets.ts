@@ -126,7 +126,7 @@ export const PRESETS: Readonly<Record<PresetId, Preset>> = {
 	anysearch: {
 		id: "anysearch",
 		baseUrl: "https://api.anysearch.com",
-		auth: { type: "none" },
+		auth: { type: "bearer" },
 		paths: {
 			search: "/v1/search",
 			extract: "/v1/extract",
