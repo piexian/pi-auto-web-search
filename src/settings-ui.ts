@@ -164,6 +164,7 @@ const KEY_PLACEHOLDER: Readonly<Record<PresetId, string>> = {
 	cloudflare: "${CF_API_TOKEN}",
 	anysearch: "anysearch 可匿名，留空即可",
 	tencent: "${TENCENTCLOUD_WSA_APIKEY}",
+	baidu: "${BAIDU_API_KEY}",
 };
 
 /** 面板里显示的一行。 */
@@ -901,6 +902,7 @@ const BASE_URL_GUIDE: Readonly<Record<PresetId, string>> = {
 	cloudflare: "只需填到域名或 /client 前缀（如 https://proxy.example.com/client，结尾 /v4 会自动处理），不要包含 /accounts/...",
 	anysearch: "只需填到域名或反代前缀（如 https://proxy.example.com），结尾 /v1 会自动处理，不要包含 /search",
 	tencent: "只需填到域名或反代前缀（如 https://api.wsa.cloud.tencent.com），不要包含 /SearchPro",
+	baidu: "官方默认地址为 https://qianfan.baidubce.com；只需填到域名或反代前缀，不要包含 /v2/ai_search/web_search 或 /v2/ai_search/web_fetch",
 };
 
 function baseUrlPrompt(

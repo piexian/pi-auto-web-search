@@ -2,8 +2,7 @@ import type { FetchOutputFormat } from "./adapters/types.ts";
 import type { KeyQuotaConfig } from "./key-quota.ts";
 
 /** 供应商预设：描述一家供应商的默认接口形态，实例只声明差异项。 */
-type BuiltInPresetId = "tavily" | "exa" | "firecrawl" | "deepseek" | "xai" | "cloudflare" | "anysearch" | "tencent" | "baidu";
-export type PresetId = BuiltInPresetId | (string & {});
+export type PresetId = "tavily" | "exa" | "firecrawl" | "deepseek" | "xai" | "cloudflare" | "anysearch" | "tencent" | "baidu";
 
 export type AuthType = "bearer" | "header" | "query" | "body" | "none";
 
