@@ -1,12 +1,9 @@
 # Changelog
 
-## Unreleased
-
-- 新增 Kimi Web Search Pro 搜索与 Fetch Markdown 抓取供应商。
-- 新增百度 AI Search 供应商：支持 Bearer API Key、域名与时效筛选，以及 Markdown/纯文本网页抓取。
-- 新增智谱 Web Search/Reader 供应商，支持 Bearer API Key、单域名过滤、时间范围映射和 Markdown Reader。
-
 ## 1.3.0
+
+- 新增百度 AI Search、智谱 Web Search/Reader、Kimi Search Pro/Fetch 三个供应商：均使用 Bearer 鉴权；百度支持域名与时效筛选，智谱支持搜索摘要与 Reader，Kimi 支持站点与时间范围搜索及 Markdown Fetch。
+- 配置写入与 OAuth 写入使用稳定的短 SQLite 锁，拒绝过期 ConfigStore 快照覆盖；AnySearch 支持匿名和 Bearer 鉴权，并拒绝带凭证的远程 HTTP。
 
 - `/search` TUI 主面板重构为「供应商」「搜索优先级」「抓取优先级」「全局配置」分类入口，新增搜索/抓取优先级可视化排序组件与凭据快捷键管理列表（支持按 `d`/`Delete`/`Backspace` 删除凭据、抓取调序、`Esc` 保存）；实例列表与编辑页标题仅显示凭据数量，打码摘要集中在凭据列表页展示。
 - 故障切换默认覆盖 `auth`/`quota`/`rateLimit`/`server`/`network`/`timeout`/`invalidRequest`（仅本地参数校验与 `aborted` 默认中止），HTTP `408` 归类为 `timeout`；修复各适配器 HTTP 200 业务失败与 AnySearch 空正文提取的错误分类，使业务失败正常参与切换重试，并避免无抓取能力实例因设置 `priority` 混入 `fetchChain`。

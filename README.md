@@ -25,13 +25,13 @@
 | Exa | `exa` | 支持 | 支持 | 不支持 | 支持搜索质量档位、新闻分类、地区偏好与实时正文提取 |
 | Firecrawl | `firecrawl` | 支持 | 支持 | 支持 | 支持网页与新闻搜索、地区偏好、实时单页抓取与站点地图 |
 | AnySearch | `anysearch` | 支持 | 支持 | 不支持 | 可免 Key 匿名调用，适合快速上手或兜底 |
-| 百度 AI Search | `baidu` | 支持 | 支持 | 不支持 | 百度千帆 AI Search，Bearer API Key，支持域名过滤、时效筛选和原生 Markdown/纯文本抓取 |
+| 百度 AI Search | `baidu` | 支持 | 支持 | 不支持 | 百度千帆 AI Search，Bearer API Key，支持域名与 freshness、72 字符查询限制、block_websites 最多 20 个 |
 | 腾讯云元宝搜索 | `tencent` | 支持 | 不支持 | 不支持 | SearchPro 服务 API KEY（Bearer）模式，默认单密钥每自然月限额 2000 次，支持信源范围（`sourceMode`）与 10/20 条档位 |
 | 智谱 | `zhipu` | 支持 | 支持 | 不支持 | Web Search 与 Reader；Reader 返回 Markdown 或原生 text |
 | Tavily | `tavily` | 支持 | 支持 | 支持 | 支持搜索深度、新闻主题、实时正文提取与站点地图 |
 | Cloudflare | `cloudflare` | 支持 | 支持 | 不支持 | Web Search 与 Browser Rendering，支持 API Token 或 OAuth 登录 |
 | DeepSeek | `deepseek` | 支持 | 支持 | 不支持 | 支持官方 Search 与 Fetch 接口 |
-| Kimi | `kimi` | 支持 | 支持 | 不支持 | Moonshot Web Search Pro 与 Fetch，搜索正文映射 `chunks`，抓取只返回 Markdown |
+| Kimi | `kimi` | 支持 | 支持 | 不支持 | Moonshot Search Pro，支持站点与时间范围搜索，Fetch 返回 Markdown |
 | xAI | `xai` | 支持 | 不支持 | 不支持 | 基于 Responses API `web_search`，实例配置 `xSearch: true` 时固定附加 `x_search` |
 
 `web-fetch` 的正文输出上限为 12,000 字符（按 JavaScript 字符串长度计算）。`markdown`、`text`、`html` 超限时返回带截断提示的预览；`json` 和 `links` 只返回完整结果，序列化后超限会报本地输出错误，不重试或切换供应商。
