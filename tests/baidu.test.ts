@@ -73,7 +73,7 @@ test("搜索请求使用官方字段，映射 references 并保留 request_id", 
 		search_filter: {
 			match: { site: ["example.com", "docs.example.com"] },
 			not: { match: { site: ["spam.example"] } },
-			range: { page_time: "week" },
+			range: { page_time: { gte: "now-1w/d", lt: "now/d" } },
 		},
 	});
 
@@ -93,16 +93,34 @@ test("搜索请求使用官方字段，映射 references 并保留 request_id", 
 	]);
 });
 
-test("freshness 的四个公共值映射到 page_time", async (t) => {
+test("freshness 的四个公共值映射到完整 page_time range", async (t) => {
 	const server = await startMockServer((_request, response) => sendJson(response, 200, { references: [] }));
 	t.after(() => server.close());
 
-	for (const freshness of ["day", "week", "month", "year"] as const) {
-		await service(config([baidu(server.base)])).search({ query: freshness, freshness });
+	const cases = [
+		{ freshness: "day" as const, pageTime: { gte: "now-1d/d", lt: "now/d" } },
+		{ freshness: "week" as const, pageTime: { gte: "now-1w/d", lt: "now/d" } },
+		{ freshness: "month" as const, pageTime: { gte: "now-1M/d", lt: "now/d" } },
+		{ freshness: "year" as const, pageTime: { gte: "now-1y/d", lt: "now/d" } },
+	];
+
+	for (const item of cases) {
+		await service(config([baidu(server.base)])).search({
+			query: item.freshness,
+			limit: 3,
+			freshness: item.freshness,
+		});
+		const request = server.requests.at(-1);
+		assert.ok(request, item.freshness);
 		assert.deepEqual(
-			(server.requests.at(-1)?.json as Record<string, unknown>).search_filter,
-			{ range: { page_time: freshness } },
-			freshness,
+			request.json,
+			{
+				messages: [{ role: "user", content: item.freshness }],
+				search_source: "baidu_search_v2",
+				resource_type_filter: [{ type: "web", top_k: 3 }],
+				search_filter: { range: { page_time: item.pageTime } },
+			},
+			item.freshness,
 		);
 	}
 });

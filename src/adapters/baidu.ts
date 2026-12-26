@@ -23,11 +23,11 @@ import {
 } from "./util.ts";
 
 const SEARCH_SOURCE = "baidu_search_v2";
-const FRESHNESS_PAGE_TIME: Record<Freshness, string> = {
-	day: "day",
-	week: "week",
-	month: "month",
-	year: "year",
+const FRESHNESS_PAGE_TIME: Record<Freshness, { gte: string; lt: string }> = {
+	day: { gte: "now-1d/d", lt: "now/d" },
+	week: { gte: "now-1w/d", lt: "now/d" },
+	month: { gte: "now-1M/d", lt: "now/d" },
+	year: { gte: "now-1y/d", lt: "now/d" },
 };
 
 function textOf(value: unknown): string | undefined {
