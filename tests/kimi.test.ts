@@ -254,6 +254,46 @@ test("Kimi Fetch 普通 403 冷却第一把密钥并使用第二把重试", asyn
 	assert.equal(result.content, "page");
 });
 
+test("Kimi 搜索与抓取 paths 相同时按 operation 分类 403", async (t) => {
+	const paths = { search: "/same", fetch: "/same" };
+	const searchServer = await startMockServer((_request, response) => sendJson(
+		response,
+		403,
+		{ error: { type: "security_risk", message: "URL blocked by Kimi security policy" } },
+		{ "x-msh-track-id": "kimi-same-search" },
+	));
+	const fetchServer = await startMockServer((_request, response) => sendJson(
+		response,
+		403,
+		{ error: { type: "security_risk", message: "URL blocked by Kimi security policy" } },
+		{ "x-msh-track-id": "kimi-same-fetch" },
+	));
+	t.after(async () => {
+		await searchServer.close();
+		await fetchServer.close();
+	});
+
+	const search = service(config([kimi(searchServer.base, { keys: TWO_KEYS, paths })]));
+	const searchError = await rejection(search.search({ query: "node 26" }));
+	assert.equal(searchError.code, "auth");
+	assert.equal(searchError.status, 403);
+	assert.equal(searchError.requestId, "kimi-same-search");
+	assert.equal(searchServer.requests.length, 2);
+	assert.deepEqual(searchServer.requests.map((request) => request.path), ["/same", "/same"]);
+	assert.deepEqual(search.poolState("kimi").map((key) => key.reason), ["AUTH", "AUTH"]);
+	assert.doesNotMatch(searchError.message, /moonshot-test-/);
+
+	const fetch = service(config([kimi(fetchServer.base, { keys: TWO_KEYS, paths })]));
+	const fetchError = await rejection(fetch.extract({ url: "https://example.com/article" }));
+	assert.equal(fetchError.code, "invalidRequest");
+	assert.equal(fetchError.status, 403);
+	assert.equal(fetchError.requestId, "kimi-same-fetch");
+	assert.equal(fetchServer.requests.length, 1);
+	assert.deepEqual(fetchServer.requests.map((request) => request.path), ["/same"]);
+	assert.deepEqual(fetch.poolState("kimi").map((key) => key.cooling), [false, false]);
+	assert.doesNotMatch(fetchError.message, /moonshot-test-/);
+});
+
 test("Kimi 搜索和抓取的 429 只在 error.type 或 error.code 表示配额耗尽时归为 quota", async (t) => {
 	const cases = [
 		[{ type: "exceeded_current_quota_error" }, "quota", "QUOTA"],

@@ -92,6 +92,8 @@ export interface RequestSpec {
 	instance: ResolvedInstance;
 	/** 以 / 开头时直接当路径用，否则取实例的 paths 键。 */
 	path: string;
+	/** 业务操作，用于区分同一路径配置下的搜索和抓取。 */
+	operation?: "search" | "fetch";
 	method?: "GET" | "POST";
 	body?: Record<string, unknown>;
 	query?: Record<string, string | number | boolean | undefined>;
@@ -265,17 +267,15 @@ function errorDetail(data: unknown): string | undefined {
 	return undefined;
 }
 
-function classifyResponseError({ instance, path }: RequestSpec, status: number, data: unknown): ErrorClass {
+function classifyResponseError({ instance, operation }: RequestSpec, status: number, data: unknown): ErrorClass {
 	const fallback = classifyStatus(status);
-	if (instance.preset.id !== "kimi" || !isRecord(data) || !isRecord(data.error)) return fallback;
+	if (instance.preset.id !== "kimi" || !operation || !isRecord(data) || !isRecord(data.error)) return fallback;
 
 	const { type, code } = data.error;
-	const isFetch = path === "fetch" || path === instance.paths.fetch;
-	if (status === 403 && isFetch && type === "security_risk") return "invalidRequest";
+	if (status === 403 && operation === "fetch" && type === "security_risk") return "invalidRequest";
 
-	const isSearch = path === "search" || path === instance.paths.search;
 	const quotaExceeded = type === "exceeded_current_quota_error" || code === "exceeded_current_quota_error";
-	if (status === 429 && (isSearch || isFetch) && quotaExceeded) return "quota";
+	if (status === 429 && (operation === "search" || operation === "fetch") && quotaExceeded) return "quota";
 	return fallback;
 }
 

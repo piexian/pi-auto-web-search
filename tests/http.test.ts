@@ -200,23 +200,23 @@ test("相同的错误体只在 Kimi 对应端点覆盖 HTTP 状态码分类", as
 	const quota = { type: "exceeded_current_quota_error", message: "current quota exceeded" };
 	const quotaByCode = { code: "exceeded_current_quota_error", message: "current quota exceeded" };
 	const cases = [
-		["deepseek", "fetch", 403, blocked, "auth"],
-		["deepseek", "search", 429, quota, "rateLimit"],
-		["deepseek", "fetch", 429, quotaByCode, "rateLimit"],
-		["kimi", "search", 403, blocked, "auth"],
-		["kimi", "/v1/tools/fetch", 403, blocked, "invalidRequest"],
-		["kimi", "/v1/tools/search_pro", 429, quota, "quota"],
-		["kimi", "/other", 429, quota, "rateLimit"],
+		["deepseek", "fetch", undefined, 403, blocked, "auth"],
+		["deepseek", "search", undefined, 429, quota, "rateLimit"],
+		["deepseek", "fetch", undefined, 429, quotaByCode, "rateLimit"],
+		["kimi", "search", "search", 403, blocked, "auth"],
+		["kimi", "/v1/tools/fetch", "fetch", 403, blocked, "invalidRequest"],
+		["kimi", "/v1/tools/search_pro", "search", 429, quota, "quota"],
+		["kimi", "/other", undefined, 429, quota, "rateLimit"],
 	] as const;
 
-	for (const [preset, path, status, detail, expected] of cases) {
+	for (const [preset, path, operation, status, detail, expected] of cases) {
 		const server = await startServer((_request, response) => sendJson(
 			response, status, { error: detail }, { "x-request-id": "req-classification" },
 		));
 		t.after(() => server.close());
 
 		const client = new HttpClient(config([instance(server.base, { preset })]), { env: ENV });
-		const error = await rejection(client.execute(["i1"], (target) => spec(target, { path })));
+		const error = await rejection(client.execute(["i1"], (target) => spec(target, { path, operation })));
 		assert.equal(error.code, expected, `${preset} ${path} ${status}`);
 		assert.equal(error.status, status);
 		assert.equal(error.requestId, "req-classification");
