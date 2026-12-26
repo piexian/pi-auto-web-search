@@ -1,5 +1,8 @@
 # Changelog
 
+## Unreleased
+
+- 新增 Kimi Web Search Pro 搜索与 Fetch Markdown 抓取供应商。
 ## 1.3.0
 
 - `/search` TUI 主面板重构为「供应商」「搜索优先级」「抓取优先级」「全局配置」分类入口，新增搜索/抓取优先级可视化排序组件与凭据快捷键管理列表（支持按 `d`/`Delete`/`Backspace` 删除凭据、抓取调序、`Esc` 保存）；实例列表与编辑页标题仅显示凭据数量，打码摘要集中在凭据列表页展示。

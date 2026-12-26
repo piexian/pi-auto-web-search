@@ -29,6 +29,7 @@ Connect multiple search and scraping services behind one interface with automati
 | Tavily | `tavily` | Yes | Yes | Yes | Search depth, news topic, live content extraction, and site mapping |
 | Cloudflare | `cloudflare` | Yes | Yes | No | Web Search and Browser Rendering via API token or OAuth login |
 | DeepSeek | `deepseek` | Yes | Yes | No | Official Search and Fetch endpoints |
+| Kimi | `kimi` | Yes | Yes | No | Moonshot Web Search Pro and Fetch; search chunks become content and Fetch returns Markdown |
 | xAI | `xai` | Yes | No | No | Responses API `web_search`; set `xSearch: true` on an instance to also enable `x_search` |
 
 `web-fetch` limits the returned content to 12,000 characters (JavaScript string length). Oversized `markdown`, `text`, and `html` responses return a marked preview. `json` and `links` are returned only in full: exceeding the limit after serialization produces a local output error without retrying or switching providers.
@@ -78,6 +79,7 @@ When no configuration file exists yet, the extension includes an anonymous `anys
     { "id": "tavily", "preset": "tavily", "mode": "sdk", "keys": ["${TAVILY_API_KEY}"] },
     { "id": "xai", "preset": "xai", "mode": "sdk", "keys": ["${XAI_API_KEY}"], "model": "grok-4.7" },
     { "id": "tencent", "preset": "tencent", "mode": "sdk", "keys": ["${TENCENTCLOUD_WSA_APIKEY}"] },
+    { "id": "kimi", "preset": "kimi", "mode": "sdk", "keys": ["${MOONSHOT_API_KEY}"] },
     {
       "id": "cloudflare",
       "preset": "cloudflare",
@@ -95,6 +97,7 @@ When no configuration file exists yet, the extension includes an anonymous `anys
   - `proxy`: Routes requests through a custom proxy (`baseUrl` required) while keeping local multi-key rotation and cooldowns (supports adding and removing multiple keys in `/search`).
 - **`baseUrl` path level**: Provide only the origin or proxy prefix (for example `https://proxy.example.com`) without endpoint paths such as `/search`, `/extract`, or `/responses`; trailing version segments (`/v1`, `/v2`, `/v4`) are normalized automatically. For Cloudflare, point to the origin or `/client` (or `/client/v4`).
 - **Credentials & environment variables**: Tencent Yuanbao uses the Service API KEY compatibility mode (`api.wsa.cloud.tencent.com/SearchPro`, Bearer `sk-...` key created under Console → Overview → Service API KEY, e.g. `${TENCENTCLOUD_WSA_APIKEY}`). Instances without usable credentials are marked as unconfigured and skipped automatically.
+- **Kimi credentials:** Use a Moonshot API key (recommended `${MOONSHOT_API_KEY}`) for the Search Pro and Fetch endpoints at `api.moonshot.cn`.
 - **Cloudflare OAuth:** Only enabled Cloudflare `sdk` instances using `bearer` without static `keys` use OAuth. An unresolved static key never falls back to OAuth. Each instance logs in, refreshes, and logs out independently. Instance IDs must not differ from a stored OAuth ID only by case. Reading configuration or testing a connection does not backfill an account.
 - **Legacy authorization:** `search-oauth.json` migrates automatically only to a single eligible instance with no conflicting account. For multiple candidates, choose one with `/search migrate cloudflare <id>`; other instances require separate logins. Existing different or damaged credentials are never overwritten. Use `/search logout cloudflare @legacy` to revoke an unmigrated grant.
 - **Cloudflare account:** Login backfills only the selected instance. An automatically filled `accountId` follows account changes on re-login. Unmarked literals in older configurations and `${VAR}` references remain manual bindings. Setting the account in the panel clears the `oauthBackfilledAccountId` marker. An unbound instance uses the token account; an unset explicit variable permits only custom endpoints without `{accountId}`.
@@ -116,7 +119,7 @@ Remove `instance` and `chain` from existing tool calls; both inputs are rejected
 | Parameter | Description |
 | --- | --- |
 | `query` | Required search query |
-| `provider` | Optional; accepts any of the eight preset IDs listed above |
+| `provider` | Optional; accepts any preset ID listed above |
 | `limit` | Number of results, 1–20, default `10` |
 | `domains` | Restrict results to these domains |
 | `excludeDomains` | Exclude results from these domains |
@@ -130,7 +133,7 @@ Remove `instance` and `chain` from existing tool calls; both inputs are rejected
 
 #### Cross-provider parameter mapping
 
-- **Domain filters:** Firecrawl, xAI, and Tencent cannot combine `domains` with `excludeDomains`. xAI accepts up to five domains in either list without truncation; Tencent accepts one included domain or up to five excluded domains. When a domain filter is set, xAI instances with `xSearch` enabled are skipped because X results cannot be filtered by website domain. Other xAI instances on the chain remain eligible.
+- **Domain filters:** Firecrawl, xAI, and Tencent cannot combine `domains` with `excludeDomains`; Kimi supports only `domains` and rejects `excludeDomains` before the request. xAI accepts up to five domains in either list without truncation; Tencent accepts one included domain or up to five excluded domains. When a domain filter is set, xAI instances with `xSearch` enabled are skipped because X results cannot be filtered by website domain. Other xAI instances on the chain remain eligible.
 - **Search content:** `contents=markdown` skips Cloudflare Web Search, which returns page descriptions rather than full text. These requirements are checked before sending a request; no extra fetch is made.
 
 - **Quality (`quality`)**:
@@ -141,13 +144,13 @@ Remove `instance` and `chain` from existing tool calls; both inputs are rejected
   | `advanced` | `auto` | `advanced` | `medium` |
   | `deep` | `deep` | `advanced` | `high` |
 
-  Firecrawl, DeepSeek, Cloudflare, AnySearch, and Tencent do not expose a native quality parameter; the field is omitted and `advanced`/`deep` requests record a downgrade note in `notes`. Exa `lite` rejects live content parameters, so content requests automatically fall back to `auto` with a note.
+  Firecrawl, DeepSeek, Cloudflare, AnySearch, Kimi, and Tencent do not expose a native quality parameter; the field is omitted and `advanced`/`deep` requests record a downgrade note in `notes`. Exa `lite` rejects live content parameters, so content requests automatically fall back to `auto` with a note.
 
 - **Source scope (`sourceMode`)**: Tencent maps to its official `Mode` (`0` public web when unset or `public`, `1` authoritative vertical sources, `2` mixed). Other providers omit the field and add a downgrade note in `notes`; xAI injects it into the prompt as a soft constraint without adding `notes`.
 
-- **Topic (`topic`)**: `general` behaves identically to unset; `news` maps to Tavily `topic: "news"`, Exa `category: "news"`, Firecrawl `sources: ["news"]` (reading `data.news`), and Tencent `Industry: "news"`. DeepSeek, Cloudflare, and AnySearch record a downgrade note; xAI applies a soft prompt constraint.
+- **Topic (`topic`)**: `general` behaves identically to unset; `news` maps to Tavily `topic: "news"`, Exa `category: "news"`, Firecrawl `sources: ["news"]` (reading `data.news`), and Tencent `Industry: "news"`. DeepSeek, Cloudflare, AnySearch, and Kimi record a downgrade note; xAI applies a soft prompt constraint.
 
-- **Regional preference (`country`)**: Validated as ISO 3166-1 alpha-2 and uppercased; invalid codes are rejected before sending any request. Maps natively to Exa `userLocation.country` and Firecrawl `country` (both bias ranking rather than hard-filtering). Tavily accepts only full country name enums, so the field is omitted with a downgrade note; DeepSeek, Cloudflare, AnySearch, and Tencent record a downgrade note; xAI applies a soft prompt constraint.
+- **Regional preference (`country`)**: Validated as ISO 3166-1 alpha-2 and uppercased; invalid codes are rejected before sending any request. Maps natively to Exa `userLocation.country` and Firecrawl `country` (both bias ranking rather than hard-filtering). Tavily accepts only full country name enums, so the field is omitted with a downgrade note; DeepSeek, Cloudflare, AnySearch, Kimi, and Tencent record a downgrade note; xAI applies a soft prompt constraint.
 
 - **Live content**: Content is fetched live by default and cache age is not exposed as a tool argument. Tavily always sends `max_age_hours: 0`; Exa sends `contents.maxAgeHours: 0` for content and `/contents` calls; Firecrawl sends `maxAge: 0` for search scrapes and single-page scrapes; xAI steers toward current sources and applies `freshness` via prompt instructions.
 
@@ -158,7 +161,7 @@ Remove `instance` and `chain` from existing tool calls; both inputs are rejected
 | `url` | Required HTTP(S) URL to fetch |
 | `format` | `markdown` (default), `text`, `html`, `json`, `links`. Tavily's native text preserves literal Markdown characters and whitespace; Markdown returned by other instances is converted locally when `text` is requested; `html` / `json` / `links` are fulfilled only by Firecrawl and Cloudflare, other instances on the chain are skipped |
 | `schema` | JSON scrape schema; treated as `json` when given alone. Firecrawl and Cloudflare only |
-| `provider` | Optional: `tavily`, `exa`, `firecrawl`, `deepseek`, `cloudflare`, `anysearch` |
+| `provider` | Optional: `tavily`, `exa`, `firecrawl`, `deepseek`, `kimi`, `cloudflare`, `anysearch` |
 
 ### `web-map`
 
