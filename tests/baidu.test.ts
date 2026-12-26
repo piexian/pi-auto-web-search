@@ -225,6 +225,42 @@ test("domains 白名单最多 100 个，超出时在请求前拒绝", async (t) 
 	assert.equal(server.requests.length, 1);
 });
 
+
+test("block_websites 最多 20 个站点，超出时预筛并可切换默认链", async (t) => {
+	const server = await startMockServer((_request, response) => sendJson(response, 200, { references: [] }));
+	const baiduServer = await startMockServer((_request, response) => sendJson(response, 500, { unexpected: true }));
+	const fallbackServer = await startMockServer((_request, response) =>
+		sendJson(response, 200, { results: [{ title: "Fallback", url: "https://example.com/fallback", content: "ok" }] }),
+	);
+	t.after(async () => {
+		await server.close();
+		await baiduServer.close();
+		await fallbackServer.close();
+	});
+
+	const search = service(config([baidu(server.base)]));
+	const excluded = Array.from({ length: 20 }, (_, index) => `blocked${index}.example`);
+	await search.search({ query: "block boundary", provider: "baidu", excludeDomains: excluded });
+	assert.deepEqual((server.requests[0]?.json as { block_websites: string[] }).block_websites, excluded);
+
+	const tooMany = [...excluded, "overflow.example"];
+	const error = await rejection(search.search({ query: "block too many", provider: "baidu", excludeDomains: tooMany }));
+	assert.equal(error.code, "invalidRequest");
+	assert.deepEqual(error.attempts, []);
+	assert.match(error.message, /20/);
+	assert.equal(server.requests.length, 1);
+
+	const response = await service(config(
+		[baidu(baiduServer.base), tavily(fallbackServer.base)],
+		{ defaultChain: ["baidu", "fallback"] },
+	)).search({ query: "default block fallback", excludeDomains: tooMany });
+	assert.equal(response.instance, "fallback");
+	assert.equal(response.degraded, false);
+	assert.deepEqual(response.skipped, ["已跳过 baidu：不支持 超过 20 个 excludeDomains"]);
+	assert.equal(baiduServer.requests.length, 0);
+	assert.equal(fallbackServer.requests.length, 1);
+});
+
 test("HTTP 200 业务错误保留 request_id、分类且不暴露 API Key", async (t) => {
 	const server = await startMockServer((_request, response) =>
 		sendJson(response, 200, {

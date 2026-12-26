@@ -136,7 +136,7 @@ pi -e .
 #### 跨供应商参数映射
 
 - **域名过滤**：Firecrawl、xAI 和腾讯云不支持同时使用 `domains` 和 `excludeDomains`；Kimi 只支持 `domains`，`excludeDomains` 会在请求前拒绝。xAI 每个列表最多 5 个域名，不会截断；腾讯云最多包含 1 个或排除 5 个。请求带有任一域名列表时，工具会跳过启用 `xSearch` 的 xAI 实例，因为 X 搜索不支持网站域名过滤；链内未启用 `xSearch` 的实例仍可用。
-- **百度 AI Search 搜索限制**：`query` 最多 72 个字符，汉字按 2 个字符计算；`domains` 最多 100 个；`excludeDomains` 映射为 `block_websites`；`day` 只查询当天，`week`、`month`、`year` 使用供应商原生 `search_recency_filter`。
+- **百度 AI Search 搜索限制**：`query` 最多 72 个字符，汉字按 2 个字符计算；`domains` 最多 100 个；`block_websites` 最多 20 个站点（由 `excludeDomains` 映射）；`day` 只查询当天，`week`、`month`、`year` 使用供应商原生 `search_recency_filter`。
 - **搜索正文**：`contents=markdown` 会跳过只返回网页摘要的 Cloudflare Web Search，不会额外发起抓取。以上硬条件都在发送请求前检查。
 
 - **搜索质量（`quality`）**：

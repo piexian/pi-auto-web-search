@@ -136,7 +136,7 @@ Remove `instance` and `chain` from existing tool calls; both inputs are rejected
 #### Cross-provider parameter mapping
 
 - **Domain filters:** Firecrawl, xAI, and Tencent cannot combine `domains` with `excludeDomains`; Kimi supports only `domains` and rejects `excludeDomains` before the request. xAI accepts up to five domains in either list without truncation; Tencent accepts one included domain or up to five excluded domains. When a domain filter is set, xAI instances with `xSearch` enabled are skipped because X results cannot be filtered by website domain. Other xAI instances on the chain remain eligible.
-- **Baidu AI Search limits:** `query` accepts at most 72 characters, with each Han character counting as two; `domains` accepts at most 100 sites; `excludeDomains` maps to `block_websites`; `day` covers today only, while `week`, `month`, and `year` use the native `search_recency_filter`.
+- **Baidu AI Search limits:** `query` accepts at most 72 characters, with each Han character counting as two; `domains` accepts at most 100 sites; `block_websites` accepts at most 20 sites through `excludeDomains`; `day` covers today only, while `week`, `month`, and `year` use the native `search_recency_filter`.
 - **Search content:** `contents=markdown` skips Cloudflare Web Search, which returns page descriptions rather than full text. These requirements are checked before sending a request; no extra fetch is made.
 
 - **Quality (`quality`)**:

@@ -24,6 +24,7 @@ import {
 const SEARCH_SOURCE = "baidu_search_v2";
 const MAX_QUERY_CHARS = 72;
 const MAX_SITES = 100;
+const MAX_BLOCKED_SITES = 20;
 const HAN_CHARACTER = /\p{Script=Han}/u;
 const DAY_PAGE_TIME = { gte: "now/d", lte: "now/d" } as const;
 
@@ -68,6 +69,7 @@ function unsupportedParams(params: SearchParams): string[] {
 	const queryChars = queryCharCount(params.query);
 	if (queryChars > MAX_QUERY_CHARS) names.push(`query 超过 ${MAX_QUERY_CHARS} 字符限制（当前 ${queryChars}）`);
 	if ((params.domains?.length ?? 0) > MAX_SITES) names.push(`超过 ${MAX_SITES} 个 domains`);
+	if ((params.excludeDomains?.length ?? 0) > MAX_BLOCKED_SITES) names.push(`超过 ${MAX_BLOCKED_SITES} 个 excludeDomains`);
 	return names;
 }
 
