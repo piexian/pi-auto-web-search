@@ -115,15 +115,18 @@ test("工具参数按计划暴露必填项与 limit 范围", () => {
 	assert.deepEqual(searchSchema.properties.sourceMode?.enum, ["public", "authoritative", "mixed"]);
 	assert.deepEqual(searchSchema.properties.topic?.enum, ["general", "news"]);
 	assert.equal(searchSchema.properties.country?.type, "string");
-	const fetchProviders = ["tavily", "exa", "firecrawl", "deepseek", "cloudflare", "anysearch"];
-	for (const [tool, providers] of [
-		[search, [...fetchProviders, "xai", "tencent"]],
-		[fetch, fetchProviders],
-		[map, ["tavily", "firecrawl"]],
-	] as const) {
-		const parameter = tool.parameters.properties.provider;
-		assert.ok("enum" in parameter && Array.isArray(parameter.enum));
-		assert.deepEqual([...parameter.enum].sort(), [...providers].sort());
+	const providerDescription = "默认按配置顺序调用；仅在用户点名供应商时传其 preset ID";
+	const providerGuideline = "Omit provider by default. Set it only when the user explicitly names a provider.";
+	for (const tool of [search, fetch, map]) {
+		const parameter = tool.parameters.properties.provider as {
+			type?: string;
+			enum?: readonly string[];
+			description?: string;
+		};
+		assert.equal(parameter.type, "string");
+		assert.equal("enum" in parameter, false);
+		assert.equal(parameter.description, providerDescription);
+		assert.ok(tool.promptGuidelines?.includes(providerGuideline));
 		assert.equal("instance" in tool.parameters.properties, false);
 		assert.equal("chain" in tool.parameters.properties, false);
 	}
@@ -279,6 +282,7 @@ test("搜索用搜索链，抓取和站点地图用抓取链；没有匹配或�
 	const map = createMapTool(runtime);
 	for (const [result, reason] of [
 		[await search.execute("id", { query: "q", provider: "tavily" }, undefined, undefined, TOOL_CONTEXT), /web-search.*tavily/],
+		[await search.execute("id", { query: "q", provider: "anysearch" }, undefined, undefined, TOOL_CONTEXT), /web-search.*anysearch/],
 		[await fetch.execute("id", { url, provider: "firecrawl" }, undefined, undefined, TOOL_CONTEXT), /web-fetch.*firecrawl/],
 		[await map.execute("id", { url, provider: "firecrawl" }, undefined, undefined, TOOL_CONTEXT), /web-map.*firecrawl/],
 		[await fetch.execute("id", { url, provider: "tavily", format: "html" }, undefined, undefined, TOOL_CONTEXT), /web-fetch.*tavily.*不支持 html/],
