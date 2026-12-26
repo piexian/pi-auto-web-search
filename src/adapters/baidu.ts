@@ -1,5 +1,5 @@
 import type { ResolvedInstance } from "../config.ts";
-import type { ProviderResponse, RequestSpec } from "../http.ts";
+import { ProviderError, type ProviderResponse, type RequestSpec } from "../http.ts";
 import type {
 	ExtractOutput,
 	ExtractParams,
@@ -23,11 +23,13 @@ import {
 } from "./util.ts";
 
 const SEARCH_SOURCE = "baidu_search_v2";
-const FRESHNESS_PAGE_TIME: Record<Freshness, { gte: string; lt: string }> = {
-	day: { gte: "now-1d/d", lt: "now/d" },
-	week: { gte: "now-1w/d", lt: "now/d" },
-	month: { gte: "now-1M/d", lt: "now/d" },
-	year: { gte: "now-1y/d", lt: "now/d" },
+const MAX_QUERY_CHARS = 72;
+const HAN_CHARACTER = /\p{Script=Han}/u;
+const FRESHNESS_PAGE_TIME: Record<Freshness, { gte: string; lte: string }> = {
+	day: { gte: "now-1d/d", lte: "now/d" },
+	week: { gte: "now-1w/d", lte: "now/d" },
+	month: { gte: "now-1M/d", lte: "now/d" },
+	year: { gte: "now-1y/d", lte: "now/d" },
 };
 
 function textOf(value: unknown): string | undefined {
@@ -39,6 +41,22 @@ function textOf(value: unknown): string | undefined {
 	return asString(record?.message) ?? asString(record?.detail) ?? asString(record?.code);
 }
 
+function queryCharCount(query: string): number {
+	let count = 0;
+	for (const character of query) count += HAN_CHARACTER.test(character) ? 2 : 1;
+	return count;
+}
+
+function rejectLongQuery(instance: ResolvedInstance, query: string): void {
+	const count = queryCharCount(query);
+	if (count <= MAX_QUERY_CHARS) return;
+	throw new ProviderError({
+		instance: instance.id,
+		code: "invalidRequest",
+		message: `baidu query 超过 ${MAX_QUERY_CHARS} 字符限制（当前 ${count}）`,
+	});
+}
+
 function bodyOf(response: ProviderResponse): Record<string, unknown> {
 	const body = asRecord(response.data);
 	if (!body) throw businessFailure(response, "baidu 响应不是 JSON 对象");
@@ -47,14 +65,17 @@ function bodyOf(response: ProviderResponse): Record<string, unknown> {
 
 function checkBusiness(response: ProviderResponse, body: Record<string, unknown>): void {
 	const code = textOf(body.code);
-	const codeFailed = body.code !== undefined && body.code !== null && code !== "0";
 	const error = textOf(body.error);
+	const message = textOf(body.message);
+	const codeFailed = body.code !== undefined && body.code !== null && code !== "0";
 	const errorFailed = body.error !== undefined && body.error !== null && (error !== undefined || typeof body.error === "object");
-	if (!codeFailed && !errorFailed) return;
+	const messageFailed = body.message !== undefined && body.message !== null && (message !== undefined || typeof body.message === "object");
+	if (!codeFailed && !errorFailed && !messageFailed) return;
 
-	const classification = classifyBusinessError([code, error].filter(Boolean).join(" "));
+	const classification = classifyBusinessError([code, error, message].filter(Boolean).join(" "));
 	const suffix = code ? `（${code}）` : "";
-	throw businessFailure(response, `baidu 返回业务失败${suffix}`, classification);
+	const detail = message ? `：${message}` : "";
+	throw businessFailure(response, `baidu 返回业务失败${suffix}${detail}`, classification);
 }
 
 function unsupportedParams(params: SearchParams): string[] {
@@ -98,6 +119,7 @@ export const baiduAdapter: SearchAdapter = {
 
 	buildSearch(instance: ResolvedInstance, params: SearchParams): RequestSpec {
 		rejectUnsupported(instance, "baidu", unsupportedParams(params));
+		rejectLongQuery(instance, params.query);
 
 		const body: Record<string, unknown> = {
 			messages: [{ role: "user", content: params.query }],
@@ -106,7 +128,7 @@ export const baiduAdapter: SearchAdapter = {
 		};
 		const searchFilter: Record<string, unknown> = {};
 		if (params.domains?.length) searchFilter.match = { site: params.domains };
-		if (params.excludeDomains?.length) searchFilter.not = { match: { site: params.excludeDomains } };
+		if (params.excludeDomains?.length) body.block_websites = params.excludeDomains;
 		if (params.freshness) searchFilter.range = { page_time: FRESHNESS_PAGE_TIME[params.freshness] };
 		if (Object.keys(searchFilter).length > 0) body.search_filter = searchFilter;
 		return { instance, path: "search", method: "POST", body };

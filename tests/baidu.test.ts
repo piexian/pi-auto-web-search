@@ -72,9 +72,9 @@ test("搜索请求使用官方字段，映射 references 并保留 request_id", 
 		resource_type_filter: [{ type: "web", top_k: 7 }],
 		search_filter: {
 			match: { site: ["example.com", "docs.example.com"] },
-			not: { match: { site: ["spam.example"] } },
-			range: { page_time: { gte: "now-1w/d", lt: "now/d" } },
+			range: { page_time: { gte: "now-1w/d", lte: "now/d" } },
 		},
+		block_websites: ["spam.example"],
 	});
 
 	const result = response.results[0];
@@ -98,10 +98,10 @@ test("freshness 的四个公共值映射到完整 page_time range", async (t) =>
 	t.after(() => server.close());
 
 	const cases = [
-		{ freshness: "day" as const, pageTime: { gte: "now-1d/d", lt: "now/d" } },
-		{ freshness: "week" as const, pageTime: { gte: "now-1w/d", lt: "now/d" } },
-		{ freshness: "month" as const, pageTime: { gte: "now-1M/d", lt: "now/d" } },
-		{ freshness: "year" as const, pageTime: { gte: "now-1y/d", lt: "now/d" } },
+		{ freshness: "day" as const, pageTime: { gte: "now-1d/d", lte: "now/d" } },
+		{ freshness: "week" as const, pageTime: { gte: "now-1w/d", lte: "now/d" } },
+		{ freshness: "month" as const, pageTime: { gte: "now-1M/d", lte: "now/d" } },
+		{ freshness: "year" as const, pageTime: { gte: "now-1y/d", lte: "now/d" } },
 	];
 
 	for (const item of cases) {
@@ -125,11 +125,47 @@ test("freshness 的四个公共值映射到完整 page_time range", async (t) =>
 	}
 });
 
+test("query 按百度字符规则校验 72 字符边界", async (t) => {
+	const server = await startMockServer((_request, response) => sendJson(response, 200, { references: [] }));
+	t.after(() => server.close());
+
+	const search = service(config([baidu(server.base)]));
+	const validQueries = [
+		"a".repeat(72),
+		"中".repeat(36),
+		`${"中".repeat(35)}ab`,
+	];
+	for (const query of validQueries) {
+		const response = await search.search({ query, instance: "baidu" });
+		assert.equal(response.results.length, 0, query);
+	}
+	assert.equal(server.requests.length, validQueries.length);
+	for (const [index, query] of validQueries.entries()) {
+		const request = server.requests[index];
+		assert.ok(request, query);
+		assert.deepEqual(
+			(request.json as { messages: Array<{ content: string }> }).messages,
+			[{ role: "user", content: query }],
+			query,
+		);
+	}
+
+	const invalidQueries = ["a".repeat(73), "中".repeat(37), `${"中".repeat(35)}abc`];
+	for (const query of invalidQueries) {
+		const error = await rejection(search.search({ query, instance: "baidu" }));
+		assert.equal(error.code, "invalidRequest", query);
+		assert.match(error.message, /72/);
+		assert.doesNotMatch(error.message, /baidu-secret-key/);
+	}
+	assert.equal(server.requests.length, validQueries.length);
+});
+
 test("HTTP 200 业务错误保留 request_id、分类且不暴露 API Key", async (t) => {
 	const server = await startMockServer((_request, response) =>
 		sendJson(response, 200, {
-			code: "INVALID_API_KEY",
-			error: "invalid api key: baidu-secret-key",
+			code: "INVALID_ARGUMENT",
+			message: "invalid api key",
+			error: "request rejected: baidu-secret-key",
 			request_id: "req-baidu-business-error",
 		}),
 	);
@@ -139,7 +175,8 @@ test("HTTP 200 业务错误保留 request_id、分类且不暴露 API Key", asyn
 	assert.equal(error.code, "auth");
 	assert.equal(error.status, 200);
 	assert.equal(error.requestId, "req-baidu-business-error");
-	assert.match(error.message, /INVALID_API_KEY/);
+	assert.match(error.message, /INVALID_ARGUMENT/);
+	assert.match(error.message, /invalid api key/);
 	assert.doesNotMatch(error.message, /baidu-secret-key/);
 });
 
