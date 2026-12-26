@@ -150,9 +150,9 @@ export const PRESETS: Readonly<Record<PresetId, Preset>> = {
 	},
 	zhipu: {
 		id: "zhipu",
-		baseUrl: "https://open.bigmodel.cn/api/paas/v4",
+		baseUrl: "https://open.bigmodel.cn",
 		auth: { type: "bearer" },
-		paths: { search: "/v4/web_search", reader: "/v4/reader" },
+		paths: { search: "/api/paas/v4/web_search", reader: "/api/paas/v4/reader" },
 		capabilities: { search: true, fetch: true, map: false },
 		defaultPriority: { search: 45, fetch: 45 },
 		...NO_ACCOUNT,

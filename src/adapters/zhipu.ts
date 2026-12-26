@@ -34,18 +34,18 @@ const RECENCY_FILTERS: Record<Freshness | "noLimit", string> = {
 	noLimit: "noLimit",
 };
 
-/** 智谱只接受一个包含域名，不支持排除域名或整理答案。 */
+/** 智谱只接受一个包含域名，不支持排除域名、Markdown 正文或整理答案。 */
 function unsupportedParams(params: SearchParams): string[] {
 	const names: string[] = [];
 	if ((params.domains?.length ?? 0) > 1) names.push("多个 domains");
 	if (params.excludeDomains?.length) names.push("excludeDomains");
 	if (params.answer) names.push("answer");
+	if (params.contents === "markdown") names.push("contents=markdown");
 	return names;
 }
 
 function contentSizeOf(params: SearchParams): string | undefined {
 	if (params.contents === "summary") return "medium";
-	if (params.contents === "markdown") return "high";
 	return undefined;
 }
 
@@ -148,7 +148,7 @@ export const zhipuAdapter: SearchAdapter = {
 	},
 
 	buildExtract(instance: ResolvedInstance, params: ExtractParams): RequestSpec {
-		return { instance, path: "reader", method: "POST", body: { url: params.url } };
+		return { instance, path: "reader", method: "POST", body: { url: params.url, no_cache: true } };
 	},
 
 	checkExtract(response: ProviderResponse): void {

@@ -67,18 +67,18 @@ test("搜索请求构造、Bearer 鉴权、结果映射与 request_id", async (t
 	const server = await startMockServer((_request, response) => sendJson(response, 200, SEARCH_RESPONSE));
 	t.after(() => server.close());
 
-	const response = await service(config([zhipu(server.base)])).search({
+	const response = await service(config([zhipu(`${server.base}/proxy`)])).search({
 		query: "智谱搜索",
 		limit: 20,
 		domains: ["example.com"],
 		freshness: "week",
-		contents: "markdown",
+		contents: "summary",
 	});
 
 	const request = server.requests[0];
 	assert.ok(request);
 	assert.equal(request.method, "POST");
-	assert.equal(request.path, "/v4/web_search");
+	assert.equal(request.path, "/proxy/api/paas/v4/web_search");
 	assert.equal(request.headers.authorization, "Bearer zhipu-test-key");
 	assert.equal(request.headers["content-type"], "application/json");
 	assert.deepEqual(request.json, {
@@ -88,7 +88,7 @@ test("搜索请求构造、Bearer 鉴权、结果映射与 request_id", async (t
 		count: 20,
 		search_domain_filter: "example.com",
 		search_recency_filter: "oneWeek",
-		content_size: "high",
+		content_size: "medium",
 	});
 
 	assert.equal(response.requestId, "zhipu-search-1");
@@ -112,6 +112,22 @@ test("summary 请求使用官方 content_size=medium", async (t) => {
 	assert.ok(request);
 	const body = request.json as Record<string, unknown>;
 	assert.equal(body.content_size, "medium");
+});
+
+test("contents=markdown 在请求前拒绝", async (t) => {
+	const server = await startMockServer((_request, response) => sendJson(response, 200, SEARCH_RESPONSE));
+	t.after(() => server.close());
+
+	const error = await rejection(
+		service(config([zhipu(server.base)])).search({
+			query: "网页正文",
+			instance: "zhipu",
+			contents: "markdown",
+		}),
+	);
+	assert.equal(error.code, "invalidRequest");
+	assertMessage(error, /contents=markdown/);
+	assert.equal(server.requests.length, 0);
 });
 
 test("搜索 freshness 映射与默认 noLimit", async (t) => {
@@ -142,7 +158,7 @@ test("count 在适配器层限制为 50", () => {
 	assert.equal(spec.body?.count, 50);
 });
 
-test("默认 preset 地址保留智谱官方 /v4 端点", () => {
+test("默认和自定义反代 baseUrl 都保留智谱官方路径", () => {
 	const loaded = config([{ id: "zhipu", preset: "zhipu", mode: "sdk", keys: ["${ZHIPU_API_KEY}"] }]);
 	const instance = loaded.instances[0];
 	assert.ok(instance);
@@ -153,6 +169,12 @@ test("默认 preset 地址保留智谱官方 /v4 端点", () => {
 	}
 	assert.equal(joinUrl(instance.baseUrl, searchPath), "https://open.bigmodel.cn/api/paas/v4/web_search");
 	assert.equal(joinUrl(instance.baseUrl, readerPath), "https://open.bigmodel.cn/api/paas/v4/reader");
+
+	const proxyLoaded = config([zhipu("https://proxy.example.com/zhipu")]);
+	const proxy = proxyLoaded.instances[0];
+	assert.ok(proxy);
+	assert.equal(joinUrl(proxy.baseUrl, searchPath), "https://proxy.example.com/zhipu/api/paas/v4/web_search");
+	assert.equal(joinUrl(proxy.baseUrl, readerPath), "https://proxy.example.com/zhipu/api/paas/v4/reader");
 });
 
 test("domains 只接受一个包含域名，排除域名和 answer 在发请求前拒绝", async (t) => {
@@ -200,7 +222,7 @@ test("HTTP 200 业务错误保留状态码、request_id 与供应商消息", asy
 	assertMessage(error, /搜索服务暂不可用/);
 });
 
-test("Reader 请求只发送 url，返回 Markdown 与 request_id", async (t) => {
+test("Reader 请求发送 url 和 no_cache，返回 Markdown 与 request_id", async (t) => {
 	const server = await startMockServer((_request, response) => sendJson(response, 200, READER_RESPONSE));
 	t.after(() => server.close());
 
@@ -208,10 +230,10 @@ test("Reader 请求只发送 url，返回 Markdown 与 request_id", async (t) =>
 	const request = server.requests[0];
 	assert.ok(request);
 	assert.equal(request.method, "POST");
-	assert.equal(request.path, "/v4/reader");
+	assert.equal(request.path, "/api/paas/v4/reader");
 	assert.equal(request.headers.authorization, "Bearer zhipu-test-key");
 	assert.equal(request.headers["content-type"], "application/json");
-	assert.deepEqual(request.json, { url: "https://example.com/article" });
+	assert.deepEqual(request.json, { url: "https://example.com/article", no_cache: true });
 	assert.equal(response.format, "markdown");
 	assert.equal(response.title, "智谱文章");
 	assert.equal(response.content, "# 智谱文章\n\n正文内容。");

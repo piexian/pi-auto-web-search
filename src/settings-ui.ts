@@ -902,7 +902,7 @@ const BASE_URL_GUIDE: Readonly<Record<PresetId, string>> = {
 	cloudflare: "只需填到域名或 /client 前缀（如 https://proxy.example.com/client，结尾 /v4 会自动处理），不要包含 /accounts/...",
 	anysearch: "只需填到域名或反代前缀（如 https://proxy.example.com），结尾 /v1 会自动处理，不要包含 /search",
 	tencent: "只需填到域名或反代前缀（如 https://api.wsa.cloud.tencent.com），不要包含 /SearchPro",
-	zhipu: "官方默认 https://open.bigmodel.cn/api/paas/v4；不要包含 /v4/web_search 或 /v4/reader",
+	zhipu: "官方默认 https://open.bigmodel.cn；只需填到域名或反代前缀，不要包含 /api/paas/v4/web_search 或 /api/paas/v4/reader",
 };
 
 function baseUrlPrompt(
