@@ -615,8 +615,6 @@ export class ConfigStore {
 		env: NodeJS.ProcessEnv,
 		options: BackfillCloudflareOptions = {},
 	): { updatedInstances: string[]; rollback?: () => void } {
-		const needsWrite = this.needsCloudflareBackfill(accountId, env, options);
-		if (!needsWrite && !this.hasExistingWriteLock()) return { updatedInstances: [] };
 		return this.withWriteLock(() => {
 			const { raw, text, exists } = this.read();
 			if (!exists) return { updatedInstances: [] };
@@ -635,21 +633,6 @@ export class ConfigStore {
 				rollback: () => this.withWriteLock(() => this.writeRaw(raw, written, true)),
 			};
 		});
-	}
-
-	private needsCloudflareBackfill(
-		accountId: string,
-		env: NodeJS.ProcessEnv,
-		options: BackfillCloudflareOptions,
-	): boolean {
-		const { raw, text, exists } = this.read();
-		if (!exists) return false;
-		const file = parseConfigText(text, this.path);
-		const { instances } = resolveConfig(file, env);
-		if (!this.backfillTargets(file, instances, accountId, options).length) return false;
-		const current = this.read();
-		if (current.raw !== raw) invalid(`配置文件已被其他进程修改，未写入: ${this.path}`);
-		return true;
 	}
 
 	private backfillTargets(
@@ -679,13 +662,7 @@ export class ConfigStore {
 	}
 
 	private lockTarget(): string {
-		const oauthTarget = join(dirname(this.path), "search-oauth");
-		return existsSync(`${oauthTarget}.lock.sqlite`) ? oauthTarget : this.path;
-	}
-
-	private hasExistingWriteLock(): boolean {
-		const target = this.lockTarget();
-		return existsSync(`${target}.lock.sqlite`);
+		return join(dirname(this.path), "search-oauth");
 	}
 
 	private withWriteLock<T>(action: () => T): T {

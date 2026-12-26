@@ -194,7 +194,7 @@ pi -e .
 | `~/.pi/agent/search.json` | 默认配置文件 |
 | `PI_SEARCH_CONFIG` | 覆盖配置文件路径的环境变量 |
 | `~/.pi/agent/search-oauth/<实例名>+<accountId>.json` | 实例 OAuth 令牌（目录 `0700`、文件 `0600`） |
-| `~/.pi/agent/search-oauth.lock.sqlite` | 多个 pi 进程写入或迁移 OAuth 凭据时使用的锁，不保存令牌 |
+| `~/.pi/agent/search-oauth.lock.sqlite` | 配置与 OAuth 写入的短互斥锁，不保存令牌 |
 
 ## 开发检查
 

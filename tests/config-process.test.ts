@@ -16,6 +16,7 @@ type Worker = {
 
 function runWorker(
 	configPath: string,
+	mode: "config" | "backfill",
 	field: string,
 	value: number,
 	startedPath: string,
@@ -25,7 +26,7 @@ function runWorker(
 ): Worker {
 	const child = spawn(
 		process.execPath,
-		[worker, configPath, field, String(value), startedPath, mutatedPath, releasePath, donePath],
+		[worker, configPath, mode, field, String(value), startedPath, mutatedPath, releasePath, donePath],
 		{ env: { ...process.env, TZ: "UTC" }, stdio: ["ignore", "ignore", "pipe"] },
 	);
 	let stderr = "";
@@ -65,7 +66,7 @@ test("配置写入跨进程串行化并保留两个修改", async (t) => {
 		{ mode: 0o600 },
 	);
 
-	const first = runWorker(path, "maxResults", 5, marker("first-started"), marker("first-mutated"), marker("first-release"), marker("first-done"));
+	const first = runWorker(path, "config", "maxResults", 5, marker("first-started"), marker("first-mutated"), marker("first-release"), marker("first-done"));
 	const children = [first.child];
 	t.after(() => {
 		for (const child of children) {
@@ -74,7 +75,7 @@ test("配置写入跨进程串行化并保留两个修改", async (t) => {
 	});
 	assert.equal(await waitForFile(marker("first-mutated"), 5_000), true);
 
-	const second = runWorker(path, "maxPages", 7, marker("second-started"), marker("second-mutated"), marker("second-release"), marker("second-done"));
+	const second = runWorker(path, "config", "maxPages", 7, marker("second-started"), marker("second-mutated"), marker("second-release"), marker("second-done"));
 	children.push(second.child);
 	assert.equal(await waitForFile(marker("second-started"), 5_000), true);
 	const secondEnteredBeforeRelease = await waitForFile(marker("second-mutated"), 250);
@@ -92,5 +93,41 @@ test("配置写入跨进程串行化并保留两个修改", async (t) => {
 	const limits = loaded.file.limits as { maxResults?: number; maxPages?: number };
 	assert.equal(limits.maxResults, 5);
 	assert.equal(limits.maxPages, 7);
-	assert.equal(statSync(`${path}.lock.sqlite`).mode & 0o777, 0o600);
+	assert.equal(statSync(join(dir, "search-oauth.lock.sqlite")).mode & 0o777, 0o600);
+});
+
+test("配置写入与 OAuth 回填共用稳定锁", async (t) => {
+	const path = configPath(t);
+	const dir = dirname(path);
+	const marker = (name: string) => join(dir, name);
+	writeFileSync(path, JSON.stringify({
+		instances: [
+			{ id: "target", preset: "cloudflare", accountId: "acct-old", oauthBackfilledAccountId: "acct-old" },
+			{ id: "wait", preset: "anysearch", keys: ["${WAIT}"] },
+		],
+		limits: {},
+	}));
+
+	const first = runWorker(path, "config", "maxResults", 5, marker("config-started"), marker("config-mutated"), marker("config-release"), marker("config-done"));
+	const children = [first.child];
+	t.after(() => {
+		for (const child of children) {
+			if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+		}
+	});
+	assert.equal(await waitForFile(marker("config-mutated"), 5_000), true);
+
+	const second = runWorker(path, "backfill", "unused", 0, marker("backfill-started"), marker("backfill-mutated"), marker("backfill-release"), marker("backfill-done"));
+	children.push(second.child);
+	assert.equal(await waitForFile(marker("backfill-started"), 5_000), true);
+	const backfillEnteredBeforeRelease = await waitForFile(marker("backfill-mutated"), 250);
+	writeFileSync(marker("config-release"), "done", "utf8");
+	assert.equal(await waitForFile(marker("backfill-mutated"), 5_000), true);
+	writeFileSync(marker("backfill-release"), "done", "utf8");
+	await Promise.all([first.done, second.done]);
+
+	assert.equal(backfillEnteredBeforeRelease, false);
+	assert.equal(existsSync(`${path}.lock.sqlite`), false);
+	assert.equal(statSync(join(dir, "search-oauth.lock.sqlite")).mode & 0o777, 0o600);
+	assert.match(readFileSync(path, "utf8"), /acct-new/);
 });

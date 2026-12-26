@@ -194,7 +194,7 @@ All three tools return `content` (model-facing text), `details` (TUI summary), a
 | `~/.pi/agent/search.json` | Default search configuration |
 | `PI_SEARCH_CONFIG` | Overrides the configuration file path |
 | `~/.pi/agent/search-oauth/<id>+<accountId>.json` | Per-instance OAuth token (`0700` directory, `0600` file) |
-| `~/.pi/agent/search-oauth.lock.sqlite` | Cross-process lock for OAuth writes and migration; contains no tokens |
+| `~/.pi/agent/search-oauth.lock.sqlite` | Short cross-process mutex for configuration and OAuth writes; contains no tokens |
 
 ## Development Checks
 

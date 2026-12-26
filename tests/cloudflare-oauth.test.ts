@@ -663,7 +663,7 @@ test("没有 OAuth 回填目标时不创建配置，也不重排已有 JSONC", (
 	t.after(() => rmSync(dir, { recursive: true, force: true }));
 	const path = join(dir, "search.json");
 	assert.deepEqual(backfillAccountId(path, "acct-42", {}), []);
-	assert.deepEqual(readdirSync(dir), []);
+	assert.deepEqual(readdirSync(dir), ["search-oauth.lock.sqlite"]);
 
 	const original = '\uFEFF{ /* no targets */ "instances": [{"id":"static","preset":"cloudflare","keys":["$CF_KEY"]}] }\r\n';
 	writeFileSync(path, original);
@@ -690,7 +690,7 @@ test("OAuth 回填拒绝覆盖读取后被修改的配置", (t) => {
 	};
 	assert.throws(() => backfillAccountId(path, "acct-login", env), /配置文件已被其他进程修改/);
 	assert.equal(readFileSync(path, "utf8"), concurrent);
-	assert.deepEqual(readdirSync(dir), ["search.json"]);
+	assert.deepEqual(readdirSync(dir), ["search-oauth.lock.sqlite", "search.json"]);
 });
 
 test("buildAuthorizeUrl 使用传入配置，不夹带 client_secret", () => {
