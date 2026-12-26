@@ -2,7 +2,7 @@ import type { FetchOutputFormat } from "./adapters/types.ts";
 import type { KeyQuotaConfig } from "./key-quota.ts";
 
 /** 供应商预设：描述一家供应商的默认接口形态，实例只声明差异项。 */
-export type PresetId = "tavily" | "exa" | "firecrawl" | "deepseek" | "xai" | "cloudflare" | "anysearch" | "tencent";
+export type PresetId = "tavily" | "exa" | "firecrawl" | "deepseek" | "xai" | "cloudflare" | "anysearch" | "tencent" | "zhipu";
 
 export type AuthType = "bearer" | "header" | "query" | "body" | "none";
 
@@ -47,7 +47,7 @@ export interface Preset {
 
 const NO_ACCOUNT = { anonymous: false, requiresAccountId: false };
 
-/** 八家内置供应商预设的默认地址、鉴权、端点与默认链位置。 */
+/** 九家内置供应商预设的默认地址、鉴权、端点与默认链位置。 */
 export const PRESETS: Readonly<Record<PresetId, Preset>> = {
 	tavily: {
 		id: "tavily",
@@ -146,6 +146,15 @@ export const PRESETS: Readonly<Record<PresetId, Preset>> = {
 		capabilities: { search: true, fetch: false, map: false },
 		defaultPriority: { search: 35 },
 		defaultKeyQuota: { limit: 2000, period: "month" },
+		...NO_ACCOUNT,
+	},
+	zhipu: {
+		id: "zhipu",
+		baseUrl: "https://open.bigmodel.cn/api/paas/v4",
+		auth: { type: "bearer" },
+		paths: { search: "/v4/web_search", reader: "/v4/reader" },
+		capabilities: { search: true, fetch: true, map: false },
+		defaultPriority: { search: 45, fetch: 45 },
 		...NO_ACCOUNT,
 	},
 };

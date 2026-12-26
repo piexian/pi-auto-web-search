@@ -1,0 +1,226 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { joinUrl } from "../src/base-url.ts";
+import { resolveConfig, type ConfigFile, type LoadedConfig } from "../src/config.ts";
+import { HttpClient, ProviderError } from "../src/http.ts";
+import { zhipuAdapter } from "../src/adapters/zhipu.ts";
+import { SearchService } from "../src/search-service.ts";
+import { sendJson, startMockServer } from "./mock-server.ts";
+
+const ENV: NodeJS.ProcessEnv = { ZHIPU_API_KEY: "zhipu-test-key" };
+
+function config(instances: Record<string, unknown>[]): LoadedConfig {
+	return resolveConfig({ instances } as ConfigFile, ENV);
+}
+
+function zhipu(base: string, overrides: Record<string, unknown> = {}): Record<string, unknown> {
+	return { id: "zhipu", preset: "zhipu", mode: "sdk", baseUrl: base, keys: ["${ZHIPU_API_KEY}"], ...overrides };
+}
+
+function service(loaded: LoadedConfig): SearchService {
+	return new SearchService(loaded, new HttpClient(loaded, { env: ENV }));
+}
+
+async function rejection(promise: Promise<unknown>): Promise<ProviderError> {
+	try {
+		await promise;
+	} catch (error) {
+		assert.ok(error instanceof ProviderError, `预期 ProviderError，实际 ${String(error)}`);
+		return error;
+	}
+	assert.fail("预期请求失败，但成功返回了");
+}
+
+const SEARCH_RESPONSE = {
+	request_id: "zhipu-search-1",
+	search_result: [
+		{
+			title: "智谱文档",
+			content: "搜索结果正文。",
+			link: "https://example.com/zhipu",
+			media: "example.com",
+			icon: "https://example.com/icon.png",
+			refer: "来源",
+			publish_date: "2026-12-01",
+		},
+	],
+};
+
+const READER_RESPONSE = {
+	request_id: "zhipu-reader-1",
+	reader_result: {
+		content: "# 智谱文章\n\n正文内容。",
+		title: "智谱文章",
+		url: "https://example.com/article",
+	},
+};
+
+test("搜索请求构造、Bearer 鉴权、结果映射与 request_id", async (t) => {
+	const server = await startMockServer((_request, response) => sendJson(response, 200, SEARCH_RESPONSE));
+	t.after(() => server.close());
+
+	const response = await service(config([zhipu(server.base)])).search({
+		query: "智谱搜索",
+		limit: 20,
+		domains: ["example.com"],
+		freshness: "week",
+		contents: "markdown",
+	});
+
+	const request = server.requests[0];
+	assert.ok(request);
+	assert.equal(request.method, "POST");
+	assert.equal(request.path, "/v4/web_search");
+	assert.equal(request.headers.authorization, "Bearer zhipu-test-key");
+	assert.equal(request.headers["content-type"], "application/json");
+	assert.deepEqual(request.json, {
+		search_query: "智谱搜索",
+		search_engine: "search_std",
+		search_intent: false,
+		count: 20,
+		search_domain_filter: "example.com",
+		search_recency_filter: "oneWeek",
+		content_size: "high",
+	});
+
+	assert.equal(response.requestId, "zhipu-search-1");
+	const result = response.results[0];
+	assert.ok(result);
+	assert.equal(result.title, "智谱文档");
+	assert.equal(result.url, "https://example.com/zhipu");
+	assert.equal(result.snippet, "搜索结果正文。");
+	assert.equal(result.content, "搜索结果正文。");
+	assert.equal(result.date, "2026-12-01");
+	assert.equal(result.instance, "zhipu");
+	assert.equal(result.providerUsed, "zhipu");
+});
+
+test("搜索 freshness 映射与默认 noLimit", async (t) => {
+	const server = await startMockServer((_request, response) => sendJson(response, 200, { search_result: [] }));
+	t.after(() => server.close());
+
+	const cases = [
+		{ freshness: undefined, expected: "noLimit" },
+		{ freshness: "day" as const, expected: "oneDay" },
+		{ freshness: "week" as const, expected: "oneWeek" },
+		{ freshness: "month" as const, expected: "oneMonth" },
+		{ freshness: "year" as const, expected: "oneYear" },
+	];
+	for (const item of cases) {
+		await service(config([zhipu(server.base)])).search({ query: "q", freshness: item.freshness });
+		const body = server.requests.at(-1)?.json as Record<string, unknown>;
+		assert.equal(body.search_recency_filter, item.expected, item.freshness ?? "默认");
+		assert.equal(body.count, 10, item.freshness ?? "默认");
+	}
+});
+
+test("count 在适配器层限制为 50", () => {
+	const loaded = config([zhipu("http://127.0.0.1:1")]);
+	const instance = loaded.instances[0];
+	assert.ok(instance);
+
+	const spec = zhipuAdapter.buildSearch(instance, { query: "q", limit: 75, quality: "basic" });
+	assert.equal(spec.body?.count, 50);
+});
+
+test("默认 preset 地址保留智谱官方 /v4 端点", () => {
+	const loaded = config([{ id: "zhipu", preset: "zhipu", mode: "sdk", keys: ["${ZHIPU_API_KEY}"] }]);
+	const instance = loaded.instances[0];
+	assert.ok(instance);
+	assert.equal(joinUrl(instance.baseUrl, instance.paths.search), "https://open.bigmodel.cn/api/paas/v4/web_search");
+	assert.equal(joinUrl(instance.baseUrl, instance.paths.reader), "https://open.bigmodel.cn/api/paas/v4/reader");
+});
+
+test("domains 只接受一个包含域名，排除域名和 answer 在发请求前拒绝", async (t) => {
+	const server = await startMockServer((_request, response) => sendJson(response, 200, SEARCH_RESPONSE));
+	t.after(() => server.close());
+	const search = service(config([zhipu(server.base)]));
+
+	for (const params of [
+		{ domains: ["a.example", "b.example"] },
+		{ excludeDomains: ["a.example"] },
+		{ answer: true },
+	]) {
+		const error = await rejection(search.search({ query: "q", instance: "zhipu", ...params }));
+		assert.equal(error.code, "invalidRequest");
+		assert.match(error.message, /不支持/);
+	}
+	assert.equal(server.requests.length, 0);
+});
+
+test("空 search_result 是成功的空结果", async (t) => {
+	const server = await startMockServer((_request, response) =>
+		sendJson(response, 200, { request_id: "zhipu-empty-1", search_result: [] }),
+	);
+	t.after(() => server.close());
+
+	const response = await service(config([zhipu(server.base)])).search({ query: "没有结果" });
+	assert.deepEqual(response.results, []);
+	assert.equal(response.requestId, "zhipu-empty-1");
+});
+
+test("HTTP 200 业务错误保留状态码、request_id 与供应商消息", async (t) => {
+	const server = await startMockServer((_request, response) =>
+		sendJson(response, 200, {
+			request_id: "zhipu-error-1",
+			error: { code: "1301", message: "搜索服务暂不可用" },
+		}),
+	);
+	t.after(() => server.close());
+
+	const error = await rejection(service(config([zhipu(server.base)])).search({ query: "q" }));
+	assert.equal(error.code, "server");
+	assert.equal(error.status, 200);
+	assert.equal(error.requestId, "zhipu-error-1");
+	assert.match(error.message, /1301/);
+	assert.match(error.message, /搜索服务暂不可用/);
+});
+
+test("Reader 请求只发送 url，返回 Markdown 与 request_id", async (t) => {
+	const server = await startMockServer((_request, response) => sendJson(response, 200, READER_RESPONSE));
+	t.after(() => server.close());
+
+	const response = await service(config([zhipu(server.base)])).extract({ url: "https://example.com/article" });
+	const request = server.requests[0];
+	assert.ok(request);
+	assert.equal(request.method, "POST");
+	assert.equal(request.path, "/v4/reader");
+	assert.equal(request.headers.authorization, "Bearer zhipu-test-key");
+	assert.equal(request.headers["content-type"], "application/json");
+	assert.deepEqual(request.json, { url: "https://example.com/article" });
+	assert.equal(response.format, "markdown");
+	assert.equal(response.title, "智谱文章");
+	assert.equal(response.content, "# 智谱文章\n\n正文内容。");
+	assert.equal(response.requestId, "zhipu-reader-1");
+});
+
+test("Reader 的 text 由公共服务转换，html 不伪造", async (t) => {
+	const server = await startMockServer((_request, response) => sendJson(response, 200, READER_RESPONSE));
+	t.after(() => server.close());
+	const search = service(config([zhipu(server.base)]));
+
+	const text = await search.extract({ url: "https://example.com/article", format: "text" });
+	assert.equal(text.format, "text");
+	assert.equal(text.content, "智谱文章\n\n正文内容。");
+
+	const error = await rejection(search.extract({ url: "https://example.com/article", instance: "zhipu", format: "html" }));
+	assert.equal(error.code, "invalidRequest");
+	assert.match(error.message, /不支持/);
+	assert.equal(server.requests.length, 1);
+});
+
+test("Reader 正文缺失按业务失败处理", async (t) => {
+	const server = await startMockServer((_request, response) =>
+		sendJson(response, 200, {
+			request_id: "zhipu-reader-missing-1",
+			reader_result: { title: "没有正文", url: "https://example.com/article" },
+		}),
+	);
+	t.after(() => server.close());
+
+	const error = await rejection(service(config([zhipu(server.base)])).extract({ url: "https://example.com/article" }));
+	assert.equal(error.code, "network");
+	assert.equal(error.status, 200);
+	assert.equal(error.requestId, "zhipu-reader-missing-1");
+	assert.match(error.message, /未返回正文/);
+});
