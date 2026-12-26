@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- 新增 Kimi Web Search Pro 搜索与 Fetch Markdown 抓取供应商。
 - 新增智谱 Web Search/Reader 供应商，支持 Bearer API Key、单域名过滤、时间范围映射和 Markdown Reader。
 
 ## 1.3.0

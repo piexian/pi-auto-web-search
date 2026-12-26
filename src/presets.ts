@@ -2,7 +2,7 @@ import type { FetchOutputFormat } from "./adapters/types.ts";
 import type { KeyQuotaConfig } from "./key-quota.ts";
 
 /** 供应商预设：描述一家供应商的默认接口形态，实例只声明差异项。 */
-export type PresetId = "tavily" | "exa" | "firecrawl" | "deepseek" | "xai" | "cloudflare" | "anysearch" | "tencent" | "zhipu";
+export type PresetId = "tavily" | "exa" | "firecrawl" | "deepseek" | "kimi" | "xai" | "cloudflare" | "anysearch" | "tencent" | "zhipu";
 
 export type AuthType = "bearer" | "header" | "query" | "body" | "none";
 
@@ -47,7 +47,7 @@ export interface Preset {
 
 const NO_ACCOUNT = { anonymous: false, requiresAccountId: false };
 
-/** 九家内置供应商预设的默认地址、鉴权、端点与默认链位置。 */
+/** 内置供应商预设的默认地址、鉴权、端点与默认链位置。 */
 export const PRESETS: Readonly<Record<PresetId, Preset>> = {
 	tavily: {
 		id: "tavily",
@@ -96,6 +96,15 @@ export const PRESETS: Readonly<Record<PresetId, Preset>> = {
 		defaultPriority: { search: 50, fetch: 50 },
 		...NO_ACCOUNT,
 	},
+	kimi: {
+		id: "kimi",
+		baseUrl: "https://api.moonshot.cn",
+		auth: { type: "bearer" },
+		paths: { search: "/v1/tools/search_pro", fetch: "/v1/tools/fetch" },
+		capabilities: { search: true, fetch: true, map: false },
+		defaultPriority: { search: 55, fetch: 55 },
+		...NO_ACCOUNT,
+	},
 	xai: {
 		id: "xai",
 		baseUrl: "https://api.x.ai",
@@ -126,7 +135,7 @@ export const PRESETS: Readonly<Record<PresetId, Preset>> = {
 	anysearch: {
 		id: "anysearch",
 		baseUrl: "https://api.anysearch.com",
-		auth: { type: "none" },
+		auth: { type: "bearer" },
 		paths: {
 			search: "/v1/search",
 			extract: "/v1/extract",

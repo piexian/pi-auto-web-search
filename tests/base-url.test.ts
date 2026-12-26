@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { assertBaseUrl, canonicalBase, joinUrl, parseBaseUrl } from "../src/base-url.ts";
+import { assertBaseUrl, canonicalBase, isLoopbackHost, joinUrl, parseBaseUrl } from "../src/base-url.ts";
 
 test("拒绝非 http(s) 地址", () => {
 	assert.equal(parseBaseUrl("ftp://api.example.com"), undefined);
@@ -24,6 +24,13 @@ test("结尾版本段与结尾斜杠都规范化掉", () => {
 	assert.equal(canonicalBase("https://api.example.com/v1beta"), "https://api.example.com");
 	assert.equal(canonicalBase("https://api.example.com/gateway"), "https://api.example.com/gateway");
 	assert.equal(assertBaseUrl("https://api.firecrawl.dev/v2/", "baseUrl"), "https://api.firecrawl.dev");
+});
+
+test("loopback 主机名仅允许本机 HTTP 携带凭证", () => {
+	assert.equal(isLoopbackHost("localhost"), true);
+	assert.equal(isLoopbackHost("127.0.0.1"), true);
+	assert.equal(isLoopbackHost("[::1]"), true);
+	assert.equal(isLoopbackHost("api.example.com"), false);
 });
 
 test("joinUrl 只出现一个版本段，Cloudflare 路径自带 /v4", () => {

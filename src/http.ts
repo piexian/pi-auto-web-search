@@ -202,7 +202,7 @@ class Semaphore {
 	}
 }
 
-const REQUEST_ID_HEADERS = ["x-request-id", "x-tavily-request-id", "x-proxy-request-id", "cf-ray"];
+const REQUEST_ID_HEADERS = ["x-request-id", "x-msh-track-id", "x-tavily-request-id", "x-proxy-request-id", "cf-ray"];
 
 const PI_PACKAGE = "@earendil-works/pi-coding-agent";
 
