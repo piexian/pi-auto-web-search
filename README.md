@@ -29,6 +29,7 @@
 | Tavily | `tavily` | 支持 | 支持 | 支持 | 支持搜索深度、新闻主题、实时正文提取与站点地图 |
 | Cloudflare | `cloudflare` | 支持 | 支持 | 不支持 | Web Search 与 Browser Rendering，支持 API Token 或 OAuth 登录 |
 | DeepSeek | `deepseek` | 支持 | 支持 | 不支持 | 支持官方 Search 与 Fetch 接口 |
+| Kimi | `kimi` | 支持 | 支持 | 不支持 | Moonshot Web Search Pro 与 Fetch，搜索正文映射 `chunks`，抓取只返回 Markdown |
 | xAI | `xai` | 支持 | 不支持 | 不支持 | 基于 Responses API `web_search`，实例配置 `xSearch: true` 时固定附加 `x_search` |
 
 `web-fetch` 的正文输出上限为 12,000 字符（按 JavaScript 字符串长度计算）。`markdown`、`text`、`html` 超限时返回带截断提示的预览；`json` 和 `links` 只返回完整结果，序列化后超限会报本地输出错误，不重试或切换供应商。
@@ -78,6 +79,7 @@ pi -e .
     { "id": "tavily", "preset": "tavily", "mode": "sdk", "keys": ["${TAVILY_API_KEY}"] },
     { "id": "xai", "preset": "xai", "mode": "sdk", "keys": ["${XAI_API_KEY}"], "model": "grok-4.7" },
     { "id": "tencent", "preset": "tencent", "mode": "sdk", "keys": ["${TENCENTCLOUD_WSA_APIKEY}"] },
+    { "id": "kimi", "preset": "kimi", "mode": "sdk", "keys": ["${MOONSHOT_API_KEY}"] },
     {
       "id": "cloudflare",
       "preset": "cloudflare",
@@ -95,6 +97,7 @@ pi -e .
   - `proxy`：通过自定义代理转发请求（需填写 `baseUrl`），仍由插件本地做多 Key 轮换与冷却（支持添加或逐条移除多个 Key）。
 - **`baseUrl` 填写层级**：只需填到域名或反代前缀（例如 `https://proxy.example.com`），不要包含 `/search`、`/extract`、`/responses` 等具体接口路径；结尾的 `/v1`、`/v2`、`/v4` 版本段会自动归一化处理。Cloudflare 可填到 `/client` 或 `/client/v4`。
 - **凭证与环境变量**：腾讯云元宝搜索采用服务 API KEY 兼容模式（`api.wsa.cloud.tencent.com/SearchPro`，在控制台「概览 > 服务 API KEY 方式」创建 `sk-...` 密钥，推荐使用 `${TENCENTCLOUD_WSA_APIKEY}`）。没有可用凭据的实例会标为“未配置”并跳过。
+- **Kimi 凭证**：使用 Moonshot API Key（推荐 `${MOONSHOT_API_KEY}`），直连 `api.moonshot.cn` 的 Search Pro 与 Fetch 接口。
 - **Cloudflare OAuth**：只有启用、使用 `bearer` 且没有配置静态 `keys` 的 Cloudflare `sdk` 实例才使用 OAuth；静态凭据失效时不会改用 OAuth。每个实例独立登录、刷新和退出，实例名不能与已有 OAuth 凭据仅大小写不同。读取配置和测试连接不回填账号。
 - **旧版授权**：`search-oauth.json` 只自动迁移给唯一且账号无冲突的合格实例。多个候选时，用 `/search migrate cloudflare <实例>` 指定一个；其他实例需独立登录。已有不同或损坏的目标凭据不会被覆盖。未迁移的授权可用 `/search logout cloudflare @legacy` 撤销。
 - **Cloudflare 账号**：登录只回填当前实例。自动回填的 `accountId` 会随重新登录切号更新；旧配置里没有 `oauthBackfilledAccountId` 标记的字面值和 `${VAR}` 始终按手工绑定处理。在面板手工设置账号会清除标记。未绑定时使用令牌账号；显式账号变量未设置时，只能使用不含 `{accountId}` 的自定义端点。
@@ -115,7 +118,7 @@ pi -e .
 | 参数 | 说明 |
 | --- | --- |
 | `query` | 必填，搜索关键词 |
-| `provider` | 可选，支持上表中的八家供应商 |
+| `provider` | 可选，支持上表中的九家供应商 |
 | `limit` | 结果条数，范围 1–20，默认 10 |
 | `domains` | 仅保留指定域名下的结果 |
 | `excludeDomains` | 排除指定域名下的结果 |
@@ -129,7 +132,7 @@ pi -e .
 
 #### 跨供应商参数映射
 
-- **域名过滤**：Firecrawl、xAI 和腾讯云不支持同时使用 `domains` 和 `excludeDomains`。xAI 每个列表最多 5 个域名，不会截断；腾讯云最多包含 1 个或排除 5 个。请求带有任一域名列表时，工具会跳过启用 `xSearch` 的 xAI 实例，因为 X 搜索不支持网站域名过滤；链内未启用 `xSearch` 的实例仍可用。
+- **域名过滤**：Firecrawl、xAI 和腾讯云不支持同时使用 `domains` 和 `excludeDomains`；Kimi 只支持 `domains`，`excludeDomains` 会在请求前拒绝。xAI 每个列表最多 5 个域名，不会截断；腾讯云最多包含 1 个或排除 5 个。请求带有任一域名列表时，工具会跳过启用 `xSearch` 的 xAI 实例，因为 X 搜索不支持网站域名过滤；链内未启用 `xSearch` 的实例仍可用。
 - **搜索正文**：`contents=markdown` 会跳过只返回网页摘要的 Cloudflare Web Search，不会额外发起抓取。以上硬条件都在发送请求前检查。
 
 - **搜索质量（`quality`）**：
@@ -140,13 +143,13 @@ pi -e .
   | `advanced` | `auto` | `advanced` | `medium` |
   | `deep` | `deep` | `advanced` | `high` |
 
-  Firecrawl、DeepSeek、Cloudflare、AnySearch 与腾讯云没有原生质量参数，请求时不发送该字段，在 `advanced` / `deep` 下会在 `notes` 中注明降级。Exa `lite` 不支持同时指定实时正文参数，请求正文时自动按 `auto` 发起并在 `notes` 说明。
+  Firecrawl、DeepSeek、Cloudflare、AnySearch、Kimi 与腾讯云没有原生质量参数，请求时不发送该字段，在 `advanced` / `deep` 下会在 `notes` 中注明降级。Exa `lite` 不支持同时指定实时正文参数，请求正文时自动按 `auto` 发起并在 `notes` 说明。
 
 - **信源范围（`sourceMode`）**：腾讯云映射官方 `Mode`（不传或 `public` → `0` 公开网页、`authoritative` → `1` 权威垂直信源、`mixed` → `2` 混合）。其余供应商无原生字段，照常执行并在 `notes` 说明降级；xAI 将其写入提示词作为软约束，不额外写 `notes`。
 
-- **搜索主题（`topic`）**：`general` 与不传等价；`news` 分别映射到 Tavily `topic: "news"`、Exa `category: "news"`、Firecrawl `sources: ["news"]`（解析 `data.news`）以及腾讯云 `Industry: "news"`。DeepSeek、Cloudflare、AnySearch 在 `notes` 说明降级；xAI 走提示词软约束。
+- **搜索主题（`topic`）**：`general` 与不传等价；`news` 分别映射到 Tavily `topic: "news"`、Exa `category: "news"`、Firecrawl `sources: ["news"]`（解析 `data.news`）以及腾讯云 `Industry: "news"`。DeepSeek、Cloudflare、AnySearch、Kimi 在 `notes` 说明降级；xAI 走提示词软约束。
 
-- **地区偏好（`country`）**：按 ISO 3166-1 alpha-2 校验并统一为大写，非法值直接拒绝且不发请求。原生映射到 Exa `userLocation.country` 与 Firecrawl `country`（两者均为排序偏置，非硬地域过滤）；Tavily 仅接受国家全名枚举，不发该字段并在 `notes` 说明降级；DeepSeek、Cloudflare、AnySearch、腾讯云在 `notes` 说明降级；xAI 走提示词软约束。
+- **地区偏好（`country`）**：按 ISO 3166-1 alpha-2 校验并统一为大写，非法值直接拒绝且不发请求。原生映射到 Exa `userLocation.country` 与 Firecrawl `country`（两者均为排序偏置，非硬地域过滤）；Tavily 仅接受国家全名枚举，不发该字段并在 `notes` 说明降级；DeepSeek、Cloudflare、AnySearch、Kimi、腾讯云在 `notes` 说明降级；xAI 走提示词软约束。
 
 - **实时正文**：正文默认按实时抓取，不对外暴露缓存时长参数。Tavily 固定传 `max_age_hours: 0`；Exa 在请求正文与 `/contents` 时固定传 `contents.maxAgeHours: 0`；Firecrawl 搜索与单页抓取固定传 `maxAge: 0`；xAI 通过提示词要求优先最新来源并传递 `freshness` 时间窗口。
 
@@ -157,7 +160,7 @@ pi -e .
 | `url` | 必填，要抓取的 HTTP(S) 地址 |
 | `format` | `markdown`（默认）、`text`、`html`、`json`、`links`。Tavily 的原生纯文本保留字面 Markdown 符号和空白；其他实例返回的 Markdown 在请求 `text` 时转为纯文本；`html` / `json` / `links` 仅 Firecrawl 与 Cloudflare 兑现，链上其余实例跳过 |
 | `schema` | JSON 抓取结构；单独出现时当作 `json`。仅 Firecrawl、Cloudflare |
-| `provider` | 可选：`tavily`、`exa`、`firecrawl`、`deepseek`、`cloudflare`、`anysearch` |
+| `provider` | 可选：`tavily`、`exa`、`firecrawl`、`deepseek`、`kimi`、`cloudflare`、`anysearch` |
 
 ### `web-map`
 

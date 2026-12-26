@@ -2,6 +2,7 @@
 
 ## 1.3.0
 
+- 新增 Kimi Web Search Pro 搜索与 Fetch Markdown 抓取供应商。
 - `/search` TUI 主面板重构为「供应商」「搜索优先级」「抓取优先级」「全局配置」分类入口，新增搜索/抓取优先级可视化排序组件与凭据快捷键管理列表（支持按 `d`/`Delete`/`Backspace` 删除凭据、抓取调序、`Esc` 保存）；实例列表与编辑页标题仅显示凭据数量，打码摘要集中在凭据列表页展示。
 - 故障切换默认覆盖 `auth`/`quota`/`rateLimit`/`server`/`network`/`timeout`/`invalidRequest`（仅本地参数校验与 `aborted` 默认中止），HTTP `408` 归类为 `timeout`；修复各适配器 HTTP 200 业务失败与 AnySearch 空正文提取的错误分类，使业务失败正常参与切换重试，并避免无抓取能力实例因设置 `priority` 混入 `fetchChain`。
 - 支持按 `Retry-After` 重试头与冷却类错误冷却对应 Key 或实例，全部 Key 冷却后暂时跳过该供应商且不计入 `maxAttempts`（整条链全部冷却时按最早到期兜底）；本地配额跳过同样不计入 `maxAttempts`，`maxAttempts` 默认尝试完当前可用链。
