@@ -114,20 +114,38 @@ test("summary 请求使用官方 content_size=medium", async (t) => {
 	assert.equal(body.content_size, "medium");
 });
 
-test("contents=markdown 在请求前拒绝", async (t) => {
+test("contents=markdown 在显式 provider 和默认链都预筛", async (t) => {
 	const server = await startMockServer((_request, response) => sendJson(response, 200, SEARCH_RESPONSE));
 	t.after(() => server.close());
+	const search = service(config([zhipu(server.base)]));
 
-	const error = await rejection(
-		service(config([zhipu(server.base)])).search({
-			query: "网页正文",
-			instance: "zhipu",
-			contents: "markdown",
-		}),
-	);
-	assert.equal(error.code, "invalidRequest");
-	assertMessage(error, /contents=markdown/);
+	const explicit = await rejection(search.search({ query: "网页正文", provider: "zhipu", contents: "markdown" }));
+	assert.equal(explicit.code, "invalidRequest");
+	assertMessage(explicit, /contents=markdown/);
+
+	const defaultRoute = await rejection(search.search({ query: "网页正文", contents: "markdown" }));
+	assert.equal(defaultRoute.code, "invalidRequest");
+	assertMessage(defaultRoute, /contents=markdown/);
 	assert.equal(server.requests.length, 0);
+});
+
+test("查询长度 70 可发送，超出 70 在显式 provider 和默认链预筛", async (t) => {
+	const server = await startMockServer((_request, response) => sendJson(response, 200, { search_result: [] }));
+	t.after(() => server.close());
+	const search = service(config([zhipu(server.base)]));
+	const atLimit = "a".repeat(70);
+
+	await search.search({ query: atLimit, provider: "zhipu" });
+	const body = server.requests[0]?.json as Record<string, unknown>;
+	assert.equal(body.search_query, atLimit);
+
+	const explicit = await rejection(search.search({ query: `${atLimit}a`, provider: "zhipu" }));
+	assert.equal(explicit.code, "invalidRequest");
+	assertMessage(explicit, /query 超过 70 个字符/);
+	const defaultRoute = await rejection(search.search({ query: `${atLimit}a` }));
+	assert.equal(defaultRoute.code, "invalidRequest");
+	assertMessage(defaultRoute, /query 超过 70 个字符/);
+	assert.equal(server.requests.length, 1);
 });
 
 test("搜索 freshness 映射与默认 noLimit", async (t) => {
@@ -233,25 +251,44 @@ test("Reader 请求发送 url 和 no_cache，返回 Markdown 与 request_id", as
 	assert.equal(request.path, "/api/paas/v4/reader");
 	assert.equal(request.headers.authorization, "Bearer zhipu-test-key");
 	assert.equal(request.headers["content-type"], "application/json");
-	assert.deepEqual(request.json, { url: "https://example.com/article", no_cache: true });
+	assert.deepEqual(request.json, { url: "https://example.com/article", no_cache: true, return_format: "markdown" });
 	assert.equal(response.format, "markdown");
 	assert.equal(response.title, "智谱文章");
 	assert.equal(response.content, "# 智谱文章\n\n正文内容。");
 	assert.equal(response.requestId, "zhipu-reader-1");
 });
 
-test("Reader 的 text 由公共服务转换，html 不伪造", async (t) => {
-	const server = await startMockServer((_request, response) => sendJson(response, 200, READER_RESPONSE));
+test("Reader text 使用原生 return_format 并保留字面 Markdown 与空白，html/json/links 不伪造", async (t) => {
+	const rawText = " \t# heading\r\n\n**literal** __literal__ `code` [x](y)\n```js\n# raw\n```\n\n\n  ";
+	const server = await startMockServer((_request, response) => sendJson(response, 200, {
+		request_id: "zhipu-reader-text-1",
+		reader_result: {
+			content: rawText,
+			title: "智谱文章",
+			url: "https://example.com/article",
+		},
+	}));
 	t.after(() => server.close());
 	const search = service(config([zhipu(server.base)]));
 
 	const text = await search.extract({ url: "https://example.com/article", format: "text" });
+	const request = server.requests[0];
+	assert.ok(request);
+	assert.deepEqual(request.json, { url: "https://example.com/article", no_cache: true, return_format: "text" });
 	assert.equal(text.format, "text");
-	assert.equal(text.content, "智谱文章\n\n正文内容。");
+	assert.equal(text.content, rawText);
 
-	const error = await rejection(search.extract({ url: "https://example.com/article", instance: "zhipu", format: "html" }));
-	assert.equal(error.code, "invalidRequest");
-	assertMessage(error, /不支持/);
+	for (const format of ["html", "json", "links"] as const) {
+		const request = {
+			url: "https://example.com/article",
+			instance: "zhipu" as const,
+			format,
+			...(format === "json" ? { schema: { type: "object" } } : {}),
+		};
+		const error = await rejection(search.extract(request));
+		assert.equal(error.code, "invalidRequest");
+		assertMessage(error, /不支持/);
+	}
 	assert.equal(server.requests.length, 1);
 });
 

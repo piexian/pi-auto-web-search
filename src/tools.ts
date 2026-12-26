@@ -359,7 +359,7 @@ const fetchParameters = Type.Object({
 	format: Type.Optional(
 		stringEnum(
 			FETCH_FORMATS,
-			"markdown（默认）、text、html、json、links；text 由 Tavily 原生 format=text 兑现，其余实例抓 markdown 再本地转换；html/json/links 仅 Firecrawl 与 Cloudflare 兑现，其余实例跳过",
+			"markdown（默认）、text、html、json、links；支持原生 text 的供应商按请求格式返回，其他仅 Markdown 实例由公共服务转换；html/json/links 仅 Firecrawl 与 Cloudflare 兑现，其余实例跳过",
 		),
 	),
 	schema: Type.Optional(

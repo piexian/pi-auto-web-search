@@ -25,6 +25,7 @@ import {
 } from "./util.ts";
 
 const MAX_RESULTS = 50;
+const MAX_QUERY_LENGTH = 70;
 const SEARCH_ENGINE = "search_std";
 const RECENCY_FILTERS: Record<Freshness | "noLimit", string> = {
 	day: "oneDay",
@@ -41,6 +42,7 @@ function unsupportedParams(params: SearchParams): string[] {
 	if (params.excludeDomains?.length) names.push("excludeDomains");
 	if (params.answer) names.push("answer");
 	if (params.contents === "markdown") names.push("contents=markdown");
+	if (params.query.length > MAX_QUERY_LENGTH) names.push(`query 超过 ${MAX_QUERY_LENGTH} 个字符`);
 	return names;
 }
 
@@ -99,7 +101,7 @@ function hitOf(value: unknown, params: SearchParams): SearchHit | undefined {
 	return hit;
 }
 
-/** 智谱 Web Search 与 Reader：Bearer 鉴权，Reader 返回 Markdown。 */
+/** 智谱 Web Search 与 Reader：Bearer 鉴权，Reader 按请求格式返回 Markdown 或 text。 */
 export const zhipuAdapter: SearchAdapter = {
 	preset: "zhipu",
 	capabilities: { search: true, fetch: true, map: false },
@@ -148,7 +150,7 @@ export const zhipuAdapter: SearchAdapter = {
 	},
 
 	buildExtract(instance: ResolvedInstance, params: ExtractParams): RequestSpec {
-		return { instance, path: "reader", method: "POST", body: { url: params.url, no_cache: true } };
+		return { instance, path: "reader", method: "POST", body: { url: params.url, no_cache: true, return_format: params.format } };
 	},
 
 	checkExtract(response: ProviderResponse): void {
@@ -159,9 +161,9 @@ export const zhipuAdapter: SearchAdapter = {
 		if (!asString(result.content)) throw businessFailure(response, "zhipu 抓取未返回正文", "network");
 	},
 
-	mapExtract(response: ProviderResponse): ExtractOutput {
+	mapExtract(response: ProviderResponse, params: ExtractParams): ExtractOutput {
 		const result = asRecord(asRecord(response.data)?.reader_result) ?? {};
-		return { format: "markdown", title: asString(result.title), content: asString(result.content) ?? "" };
+		return { format: params.format, title: asString(result.title), content: asString(result.content) ?? "" };
 	},
 
 	unsupportedExtract: markdownOnlyExtract,
