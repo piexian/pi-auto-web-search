@@ -50,7 +50,7 @@ test("Search Pro 请求构造、Bearer 鉴权、time_window 与 chunks 映射", 
 				{ text: "Second chunk.", score: 0.82 },
 			],
 		}],
-	}, { "x-request-id": "kimi-search-1" }));
+	}, { "x-msh-track-id": "kimi-search-1" }));
 	t.after(() => server.close());
 
 	const response = await service(config([kimi(server.base)])).search({
@@ -111,7 +111,7 @@ test("HTTP 错误保留状态码、上游消息和请求标识", async (t) => {
 		response,
 		401,
 		{ error: { type: "authentication_error", message: "Invalid Moonshot API key", code: "invalid_api_key" } },
-		{ "x-request-id": "kimi-http-401" },
+		{ "x-msh-track-id": "kimi-http-401" },
 	));
 	t.after(() => server.close());
 
@@ -128,7 +128,7 @@ test("HTTP 200 的 error 业务失败参与统一错误分类", async (t) => {
 		response,
 		200,
 		{ error: { type: "server_error", message: "Search backend unavailable", code: "backend_error" } },
-		{ "x-request-id": "kimi-business-500" },
+		{ "x-msh-track-id": "kimi-business-500" },
 	));
 	t.after(() => server.close());
 
@@ -172,7 +172,7 @@ test("Fetch 请求只发 url，映射 title 与 Markdown", async (t) => {
 			url: "https://example.com/article",
 			title: "Example article",
 			markdown: "# Example article\n\nFetched Markdown.",
-		}, { "x-request-id": "kimi-fetch-1" });
+		}, { "x-msh-track-id": "kimi-fetch-1" });
 	});
 	t.after(() => server.close());
 
