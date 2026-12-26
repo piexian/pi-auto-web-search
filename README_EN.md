@@ -25,13 +25,13 @@ Connect multiple search and scraping services behind one interface with automati
 | Exa | `exa` | Yes | Yes | No | Quality tiers, news category, regional bias, and live content extraction |
 | Firecrawl | `firecrawl` | Yes | Yes | Yes | Web and news search, regional bias, live page scraping, and site mapping |
 | AnySearch | `anysearch` | Yes | Yes | No | Works anonymously with no API key; easy zero-config start or fallback |
-| Baidu AI Search | `baidu` | Yes | Yes | No | Qianfan AI Search with Bearer API key, domain/freshness filters, and native Markdown or plain-text fetch |
+| Baidu AI Search | `baidu` | Yes | Yes | No | Qianfan AI Search with Bearer API key, domain/freshness filters, a 72-character query limit, and a 20-site block_websites limit |
 | Tencent Yuanbao | `tencent` | Yes | No | No | SearchPro Service API KEY (Bearer) mode, default 2,000 calls/month per-key hard quota, `sourceMode`, and 10/20 result tiers |
 | Zhipu | `zhipu` | Yes | Yes | No | Web Search and Reader; Reader returns native Markdown or text |
 | Tavily | `tavily` | Yes | Yes | Yes | Search depth, news topic, live content extraction, and site mapping |
 | Cloudflare | `cloudflare` | Yes | Yes | No | Web Search and Browser Rendering via API token or OAuth login |
 | DeepSeek | `deepseek` | Yes | Yes | No | Official Search and Fetch endpoints |
-| Kimi | `kimi` | Yes | Yes | No | Moonshot Web Search Pro and Fetch; search chunks become content and Fetch returns Markdown |
+| Kimi | `kimi` | Yes | Yes | No | Moonshot Search Pro with site and time-window filters and Markdown Fetch |
 | xAI | `xai` | Yes | No | No | Responses API `web_search`; set `xSearch: true` on an instance to also enable `x_search` |
 
 `web-fetch` limits the returned content to 12,000 characters (JavaScript string length). Oversized `markdown`, `text`, and `html` responses return a marked preview. `json` and `links` are returned only in full: exceeding the limit after serialization produces a local output error without retrying or switching providers.

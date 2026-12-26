@@ -5,6 +5,7 @@
 - 新增 Kimi Web Search Pro 搜索与 Fetch Markdown 抓取供应商。
 - 新增百度 AI Search 供应商：支持 Bearer API Key、域名与时效筛选，以及 Markdown/纯文本网页抓取。
 - 新增智谱 Web Search/Reader 供应商，支持 Bearer API Key、单域名过滤、时间范围映射和 Markdown Reader。
+- 公共 PR #8：配置与 OAuth 写入使用稳定的短 SQLite 锁并拒绝过期 ConfigStore 快照；AnySearch 支持匿名/Bearer，带凭证的远程 HTTP 被拒绝。
 
 ## 1.3.0
 
