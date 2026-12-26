@@ -2,7 +2,7 @@ import type { FetchOutputFormat } from "./adapters/types.ts";
 import type { KeyQuotaConfig } from "./key-quota.ts";
 
 /** 供应商预设：描述一家供应商的默认接口形态，实例只声明差异项。 */
-export type PresetId = "tavily" | "exa" | "firecrawl" | "deepseek" | "kimi" | "xai" | "cloudflare" | "anysearch" | "tencent" | "baidu";
+export type PresetId = "tavily" | "exa" | "firecrawl" | "deepseek" | "kimi" | "xai" | "cloudflare" | "anysearch" | "tencent" | "baidu" | "zhipu";
 
 export type AuthType = "bearer" | "header" | "query" | "body" | "none";
 
@@ -167,6 +167,15 @@ export const PRESETS: Readonly<Record<PresetId, Preset>> = {
 		capabilities: { search: true, fetch: false, map: false },
 		defaultPriority: { search: 35 },
 		defaultKeyQuota: { limit: 2000, period: "month" },
+		...NO_ACCOUNT,
+	},
+	zhipu: {
+		id: "zhipu",
+		baseUrl: "https://open.bigmodel.cn",
+		auth: { type: "bearer" },
+		paths: { search: "/api/paas/v4/web_search", reader: "/api/paas/v4/reader" },
+		capabilities: { search: true, fetch: true, map: false },
+		defaultPriority: { search: 45, fetch: 45 },
 		...NO_ACCOUNT,
 	},
 };

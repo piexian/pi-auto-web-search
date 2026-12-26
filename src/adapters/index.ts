@@ -8,6 +8,7 @@ import { exaAdapter } from "./exa.ts";
 import { firecrawlAdapter } from "./firecrawl.ts";
 import { tavilyAdapter } from "./tavily.ts";
 import { tencentAdapter } from "./tencent.ts";
+import { zhipuAdapter } from "./zhipu.ts";
 import type { SearchAdapter } from "./types.ts";
 import { xaiAdapter } from "./xai.ts";
 
@@ -23,4 +24,5 @@ export const ADAPTERS: Partial<Record<PresetId, SearchAdapter>> = {
 	anysearch: anysearchAdapter,
 	tencent: tencentAdapter,
 	baidu: baiduAdapter,
+	zhipu: zhipuAdapter,
 };

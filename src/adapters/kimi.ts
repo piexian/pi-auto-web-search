@@ -112,7 +112,7 @@ export const kimiAdapter: SearchAdapter = {
 		};
 		if (params.domains?.length) body.sites = params.domains;
 		if (params.freshness) body.time_window = timeWindowOf(params.freshness);
-		return { instance, path: "search", method: "POST", body };
+		return { instance, operation: "search", path: "search", method: "POST", body };
 	},
 
 	checkSearch(response: ProviderResponse): void {
@@ -139,7 +139,7 @@ export const kimiAdapter: SearchAdapter = {
 	},
 
 	buildExtract(instance: ResolvedInstance, params: ExtractParams): RequestSpec {
-		return { instance, path: "fetch", method: "POST", body: { url: params.url } };
+		return { instance, operation: "fetch", path: "fetch", method: "POST", body: { url: params.url } };
 	},
 
 	checkExtract(response: ProviderResponse): void {
