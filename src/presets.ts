@@ -2,7 +2,7 @@ import type { FetchOutputFormat } from "./adapters/types.ts";
 import type { KeyQuotaConfig } from "./key-quota.ts";
 
 /** 供应商预设：描述一家供应商的默认接口形态，实例只声明差异项。 */
-export type PresetId = "tavily" | "exa" | "firecrawl" | "deepseek" | "kimi" | "xai" | "cloudflare" | "anysearch" | "tencent" | "zhipu";
+export type PresetId = "tavily" | "exa" | "firecrawl" | "deepseek" | "kimi" | "xai" | "cloudflare" | "anysearch" | "tencent" | "baidu" | "zhipu";
 
 export type AuthType = "bearer" | "header" | "query" | "body" | "none";
 
@@ -145,6 +145,18 @@ export const PRESETS: Readonly<Record<PresetId, Preset>> = {
 		defaultPriority: { search: 30, fetch: 30 },
 		anonymous: true,
 		requiresAccountId: false,
+	},
+	baidu: {
+		id: "baidu",
+		baseUrl: "https://qianfan.baidubce.com",
+		auth: { type: "bearer" },
+		paths: {
+			search: "/v2/ai_search/web_search",
+			fetch: "/v2/ai_search/web_fetch",
+		},
+		capabilities: { search: true, fetch: true, map: false },
+		defaultPriority: { search: 25, fetch: 25 },
+		...NO_ACCOUNT,
 	},
 	// 腾讯云元宝搜索服务 API KEY 兼容模式，只提供 SearchPro 搜索接口；后付费免费额度默认单密钥每自然月 2000 次。
 	tencent: {

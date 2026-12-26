@@ -1,5 +1,6 @@
 import type { PresetId } from "../presets.ts";
 import { anysearchAdapter } from "./anysearch.ts";
+import { baiduAdapter } from "./baidu.ts";
 import { cloudflareAdapter } from "./cloudflare.ts";
 import { deepseekAdapter } from "./deepseek.ts";
 import { kimiAdapter } from "./kimi.ts";
@@ -22,5 +23,6 @@ export const ADAPTERS: Partial<Record<PresetId, SearchAdapter>> = {
 	cloudflare: cloudflareAdapter,
 	anysearch: anysearchAdapter,
 	tencent: tencentAdapter,
+	baidu: baiduAdapter,
 	zhipu: zhipuAdapter,
 };

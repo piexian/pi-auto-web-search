@@ -166,6 +166,7 @@ const KEY_PLACEHOLDER: Readonly<Record<PresetId, string>> = {
 	anysearch: "anysearch 可匿名，留空即可",
 	zhipu: "${ZHIPU_API_KEY}",
 	tencent: "${TENCENTCLOUD_WSA_APIKEY}",
+	baidu: "${BAIDU_API_KEY}",
 };
 
 /** 面板里显示的一行。 */
@@ -903,6 +904,7 @@ const BASE_URL_GUIDE: Readonly<Record<PresetId, string>> = {
 	cloudflare: "只需填到域名或 /client 前缀（如 https://proxy.example.com/client，结尾 /v4 会自动处理），不要包含 /accounts/...",
 	anysearch: "只需填到域名或反代前缀（如 https://proxy.example.com），结尾 /v1 会自动处理，不要包含 /search",
 	tencent: "只需填到域名或反代前缀（如 https://api.wsa.cloud.tencent.com），不要包含 /SearchPro",
+	baidu: "官方默认地址为 https://qianfan.baidubce.com；只需填到域名或反代前缀，不要包含 /v2/ai_search/web_search 或 /v2/ai_search/web_fetch",
 	kimi: "官方地址为 https://api.moonshot.cn；只需填到域名或反代前缀，不要包含 /v1/tools/search_pro 或 /v1/tools/fetch",
 	zhipu: "官方默认 https://open.bigmodel.cn；只需填到域名或反代前缀，不要包含 /api/paas/v4/web_search 或 /api/paas/v4/reader",
 };
