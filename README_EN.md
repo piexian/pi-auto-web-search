@@ -117,7 +117,7 @@ Remove `instance` and `chain` from existing tool calls; both inputs are rejected
 | Parameter | Description |
 | --- | --- |
 | `query` | Required search query |
-| `provider` | Optional; accepts any of the nine preset IDs listed above |
+| `provider` | Optional; accepts any preset ID listed above |
 | `limit` | Number of results, 1–20, default `10` |
 | `domains` | Restrict results to these domains |
 | `excludeDomains` | Exclude results from these domains |
