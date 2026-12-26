@@ -195,37 +195,34 @@ test("状态码分类：401/403 是 auth，432/433 是 quota，429 是 rateLimit
 	}
 });
 
+test("相同的错误体只在 Kimi 对应端点覆盖 HTTP 状态码分类", async (t) => {
+	const blocked = { type: "security_risk", message: "blocked by provider policy" };
+	const quota = { type: "exceeded_current_quota_error", message: "current quota exceeded" };
+	const quotaByCode = { code: "exceeded_current_quota_error", message: "current quota exceeded" };
+	const cases = [
+		["deepseek", "fetch", 403, blocked, "auth"],
+		["deepseek", "search", 429, quota, "rateLimit"],
+		["deepseek", "fetch", 429, quotaByCode, "rateLimit"],
+		["kimi", "search", 403, blocked, "auth"],
+		["kimi", "/v1/tools/fetch", 403, blocked, "invalidRequest"],
+		["kimi", "/v1/tools/search_pro", 429, quota, "quota"],
+		["kimi", "/other", 429, quota, "rateLimit"],
+	] as const;
 
-test("响应 body 的精确错误字段覆盖 403/429 默认分类且不冷却错误凭证", async (t) => {
-	const securityServer = await startServer((_request, response) => sendJson(
-		response,
-		403,
-		{ error: { type: "security_risk", message: "blocked by provider policy" } },
-	));
-	const quotaServer = await startServer((_request, response) => sendJson(
-		response,
-		429,
-		{ error: { code: "exceeded_current_quota_error", message: "current quota exceeded" } },
-	));
-	t.after(async () => {
-		await securityServer.close();
-		await quotaServer.close();
-	});
+	for (const [preset, path, status, detail, expected] of cases) {
+		const server = await startServer((_request, response) => sendJson(
+			response, status, { error: detail }, { "x-request-id": "req-classification" },
+		));
+		t.after(() => server.close());
 
-	const securityClient = new HttpClient(config([instance(securityServer.base)]), { env: ENV });
-	const securityError = await rejection(securityClient.execute(["i1"], (target) => spec(target)));
-	assert.equal(securityError.code, "invalidRequest");
-	assert.equal(securityError.status, 403);
-	assert.match(securityError.message, /blocked by provider policy/);
-	assert.doesNotMatch(securityError.message, /key-a/);
-	assert.equal(securityClient.poolState("i1")[0]?.cooling, false);
-
-	const quotaClient = new HttpClient(config([instance(quotaServer.base)]), { env: ENV });
-	const quotaError = await rejection(quotaClient.execute(["i1"], (target) => spec(target)));
-	assert.equal(quotaError.code, "quota");
-	assert.equal(quotaError.status, 429);
-	assert.match(quotaError.message, /current quota exceeded/);
-	assert.doesNotMatch(quotaError.message, /key-a/);
+		const client = new HttpClient(config([instance(server.base, { preset })]), { env: ENV });
+		const error = await rejection(client.execute(["i1"], (target) => spec(target, { path })));
+		assert.equal(error.code, expected, `${preset} ${path} ${status}`);
+		assert.equal(error.status, status);
+		assert.equal(error.requestId, "req-classification");
+		assert.ok(error.message.includes(detail.message));
+		assert.doesNotMatch(error.message, /key-a/);
+	}
 });
 
 test("成功请求清除凭证冷却", async (t) => {

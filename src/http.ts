@@ -10,11 +10,7 @@ import type { PresetId } from "./presets.ts";
 import { resolveSecret } from "./secrets.ts";
 
 /** 一次调用失败的原因分类，取值与配置里的 failover.on / stopOn 一致。 */
-export function classifyStatus(status: number, data?: unknown): ErrorClass {
-	const body = isRecord(data) ? data : undefined;
-	const error = body && isRecord(body.error) ? body.error : undefined;
-	if (status === 403 && error?.type === "security_risk") return "invalidRequest";
-	if (status === 429 && error?.code === "exceeded_current_quota_error") return "quota";
+export function classifyStatus(status: number): ErrorClass {
 	if (status === 401 || status === 403) return "auth";
 	if (status === 402 || status === 432 || status === 433) return "quota";
 	if (status === 408) return "timeout";
@@ -267,6 +263,20 @@ function errorDetail(data: unknown): string | undefined {
 		}
 	}
 	return undefined;
+}
+
+function classifyResponseError({ instance, path }: RequestSpec, status: number, data: unknown): ErrorClass {
+	const fallback = classifyStatus(status);
+	if (instance.preset.id !== "kimi" || !isRecord(data) || !isRecord(data.error)) return fallback;
+
+	const { type, code } = data.error;
+	const isFetch = path === "fetch" || path === instance.paths.fetch;
+	if (status === 403 && isFetch && type === "security_risk") return "invalidRequest";
+
+	const isSearch = path === "search" || path === instance.paths.search;
+	const quotaExceeded = type === "exceeded_current_quota_error" || code === "exceeded_current_quota_error";
+	if (status === 429 && (isSearch || isFetch) && quotaExceeded) return "quota";
+	return fallback;
 }
 
 function responseMessage(status: number, data: unknown, text: string): string {
@@ -791,7 +801,7 @@ export class HttpClient {
 				throw new ProviderError({
 					instance: instance.id,
 					status: response.status,
-					code: classifyStatus(response.status, data),
+					code: classifyResponseError(spec, response.status, data),
 					message: responseMessage(response.status, data, text),
 					retryAfter: parseRetryAfter(response.headers.get("retry-after"), this.clock()),
 					requestId,

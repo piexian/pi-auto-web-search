@@ -6,6 +6,7 @@ import { SearchService } from "../src/search-service.ts";
 import { sendJson, startMockServer } from "./mock-server.ts";
 
 const ENV: NodeJS.ProcessEnv = { MOONSHOT_API_KEY: "moonshot-test-key" };
+const TWO_KEYS = ["${MOONSHOT_API_KEY}", "moonshot-test-backup"];
 
 function config(instances: Record<string, unknown>[], extra: Record<string, unknown> = {}): LoadedConfig {
 	return resolveConfig({ instances, ...extra } as ConfigFile, ENV);
@@ -215,33 +216,67 @@ test("html、json 与 links 不会发给只支持 Markdown 的 Kimi Fetch", asyn
 	assert.equal(server.requests.length, 0);
 });
 
-
-test("Kimi Fetch 的 security_risk 403 按 invalidRequest 处理且不冷却凭证", async (t) => {
+test("Kimi Fetch 的 security_risk 只请求一次，不轮换或冷却密钥", async (t) => {
 	const server = await startMockServer((_request, response) => sendJson(
 		response,
 		403,
 		{ error: { type: "security_risk", message: "URL blocked by Kimi security policy" } },
+		{ "x-msh-track-id": "kimi-blocked" },
 	));
 	t.after(() => server.close());
 
-	const error = await rejection(service(config([kimi(server.base)])).extract({ url: "https://example.com/article" }));
+	const client = service(config([kimi(server.base, { keys: TWO_KEYS })]));
+	const error = await rejection(client.extract({ url: "https://example.com/article" }));
 	assert.equal(error.code, "invalidRequest");
 	assert.equal(error.status, 403);
+	assert.equal(error.requestId, "kimi-blocked");
 	assert.match(error.message, /URL blocked by Kimi security policy/);
-	assert.doesNotMatch(error.message, /moonshot-test-key/);
+	assert.doesNotMatch(error.message, /moonshot-test-/);
+	assert.deepEqual(server.requests.map((request) => request.path), ["/v1/tools/fetch"]);
+	assert.deepEqual(client.poolState("kimi").map((key) => key.cooling), [false, false]);
 });
 
-test("Kimi Search Pro 的 quota 429 按 quota 处理且保留状态码", async (t) => {
-	const server = await startMockServer((_request, response) => sendJson(
-		response,
-		429,
-		{ error: { code: "exceeded_current_quota_error", message: "Kimi quota exceeded" } },
-	));
+test("Kimi Fetch 普通 403 冷却第一把密钥并使用第二把重试", async (t) => {
+	const server = await startMockServer((request, response) => {
+		if (request.headers.authorization === `Bearer ${ENV.MOONSHOT_API_KEY}`) {
+			return sendJson(response, 403, { error: { type: "permission_denied", code: "security_risk" } });
+		}
+		sendJson(response, 200, { markdown: "page" }, { "x-msh-track-id": "kimi-retry" });
+	});
 	t.after(() => server.close());
 
-	const error = await rejection(service(config([kimi(server.base)])).search({ query: "node 26" }));
-	assert.equal(error.code, "quota");
-	assert.equal(error.status, 429);
-	assert.match(error.message, /Kimi quota exceeded/);
-	assert.doesNotMatch(error.message, /moonshot-test-key/);
+	const client = service(config([kimi(server.base, { keys: TWO_KEYS })]));
+	const result = await client.extract({ url: "https://example.com/article" });
+	assert.equal(server.requests.length, 2);
+	assert.ok(server.requests[1]?.headers.authorization === `Bearer ${TWO_KEYS[1]}`);
+	assert.deepEqual(client.poolState("kimi").map((key) => key.reason), ["AUTH", undefined]);
+	assert.equal(result.requestId, "kimi-retry");
+	assert.equal(result.content, "page");
+});
+
+test("Kimi 搜索和抓取的 429 只在 error.type 或 error.code 表示配额耗尽时归为 quota", async (t) => {
+	const cases = [
+		[{ type: "exceeded_current_quota_error" }, "quota", "QUOTA"],
+		[{ code: "exceeded_current_quota_error" }, "quota", "QUOTA"],
+		[{ type: "rate_limit_reached_error" }, "rateLimit", "RATE_LIMIT"],
+	] as const;
+
+	for (const [detail, expected, reason] of cases) {
+		const server = await startMockServer((_request, response) => sendJson(
+			response, 429, { error: detail }, { "x-msh-track-id": "kimi-429" },
+		));
+		t.after(() => server.close());
+
+		for (const operation of ["search", "fetch"]) {
+			const client = service(config([kimi(server.base)]));
+			const error = await rejection(operation === "search"
+				? client.search({ query: "node 26" })
+				: client.extract({ url: "https://example.com/article" }));
+			assert.equal(error.code, expected, operation);
+			assert.equal(error.status, 429);
+			assert.equal(error.requestId, "kimi-429");
+			assert.doesNotMatch(error.message, /moonshot-test-/);
+			assert.equal(client.poolState("kimi")[0]?.reason, reason);
+		}
+	}
 });
