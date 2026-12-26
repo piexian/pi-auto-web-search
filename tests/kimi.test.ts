@@ -214,3 +214,34 @@ test("html、json 与 links 不会发给只支持 Markdown 的 Kimi Fetch", asyn
 	}
 	assert.equal(server.requests.length, 0);
 });
+
+
+test("Kimi Fetch 的 security_risk 403 按 invalidRequest 处理且不冷却凭证", async (t) => {
+	const server = await startMockServer((_request, response) => sendJson(
+		response,
+		403,
+		{ error: { type: "security_risk", message: "URL blocked by Kimi security policy" } },
+	));
+	t.after(() => server.close());
+
+	const error = await rejection(service(config([kimi(server.base)])).extract({ url: "https://example.com/article" }));
+	assert.equal(error.code, "invalidRequest");
+	assert.equal(error.status, 403);
+	assert.match(error.message, /URL blocked by Kimi security policy/);
+	assert.doesNotMatch(error.message, /moonshot-test-key/);
+});
+
+test("Kimi Search Pro 的 quota 429 按 quota 处理且保留状态码", async (t) => {
+	const server = await startMockServer((_request, response) => sendJson(
+		response,
+		429,
+		{ error: { code: "exceeded_current_quota_error", message: "Kimi quota exceeded" } },
+	));
+	t.after(() => server.close());
+
+	const error = await rejection(service(config([kimi(server.base)])).search({ query: "node 26" }));
+	assert.equal(error.code, "quota");
+	assert.equal(error.status, 429);
+	assert.match(error.message, /Kimi quota exceeded/);
+	assert.doesNotMatch(error.message, /moonshot-test-key/);
+});

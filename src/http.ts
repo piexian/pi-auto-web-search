@@ -10,7 +10,11 @@ import type { PresetId } from "./presets.ts";
 import { resolveSecret } from "./secrets.ts";
 
 /** 一次调用失败的原因分类，取值与配置里的 failover.on / stopOn 一致。 */
-export function classifyStatus(status: number): ErrorClass {
+export function classifyStatus(status: number, data?: unknown): ErrorClass {
+	const body = isRecord(data) ? data : undefined;
+	const error = body && isRecord(body.error) ? body.error : undefined;
+	if (status === 403 && error?.type === "security_risk") return "invalidRequest";
+	if (status === 429 && error?.code === "exceeded_current_quota_error") return "quota";
 	if (status === 401 || status === 403) return "auth";
 	if (status === 402 || status === 432 || status === 433) return "quota";
 	if (status === 408) return "timeout";
@@ -787,7 +791,7 @@ export class HttpClient {
 				throw new ProviderError({
 					instance: instance.id,
 					status: response.status,
-					code: classifyStatus(response.status),
+					code: classifyStatus(response.status, data),
 					message: responseMessage(response.status, data, text),
 					retryAfter: parseRetryAfter(response.headers.get("retry-after"), this.clock()),
 					requestId,
