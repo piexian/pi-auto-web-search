@@ -44,7 +44,7 @@ function unsupportedParams(params: SearchParams): string[] {
 }
 
 function contentSizeOf(params: SearchParams): string | undefined {
-	if (params.contents === "summary") return "low";
+	if (params.contents === "summary") return "medium";
 	if (params.contents === "markdown") return "high";
 	return undefined;
 }

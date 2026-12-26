@@ -95,6 +95,16 @@ test("搜索请求构造、Bearer 鉴权、结果映射与 request_id", async (t
 	assert.equal(result.providerUsed, "zhipu");
 });
 
+test("summary 请求使用官方 content_size=medium", async (t) => {
+	const server = await startMockServer((_request, response) => sendJson(response, 200, { search_result: [] }));
+	t.after(() => server.close());
+
+	await service(config([zhipu(server.base)])).search({ query: "摘要", contents: "summary" });
+	const request = server.requests[0];
+	assert.ok(request);
+	assert.equal(request.json?.content_size, "medium");
+});
+
 test("搜索 freshness 映射与默认 noLimit", async (t) => {
 	const server = await startMockServer((_request, response) => sendJson(response, 200, { search_result: [] }));
 	t.after(() => server.close());
