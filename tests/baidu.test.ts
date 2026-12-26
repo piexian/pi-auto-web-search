@@ -5,7 +5,10 @@ import { HttpClient, ProviderError } from "../src/http.ts";
 import { SearchService } from "../src/search-service.ts";
 import { sendJson, startMockServer } from "./mock-server.ts";
 
-const ENV: NodeJS.ProcessEnv = { BAIDU_API_KEY: "baidu-secret-key" };
+const ENV: NodeJS.ProcessEnv = {
+	BAIDU_API_KEY: "baidu-secret-key",
+	TAVILY_API_KEY: "tavily-secret-key",
+};
 
 function config(instances: Record<string, unknown>[], extra: Record<string, unknown> = {}): LoadedConfig {
 	return resolveConfig({ instances, ...extra } as ConfigFile, ENV);
@@ -13,6 +16,10 @@ function config(instances: Record<string, unknown>[], extra: Record<string, unkn
 
 function baidu(base: string, overrides: Record<string, unknown> = {}): Record<string, unknown> {
 	return { id: "baidu", preset: "baidu", mode: "sdk", baseUrl: base, keys: ["${BAIDU_API_KEY}"], ...overrides };
+}
+
+function tavily(base: string, id = "fallback"): Record<string, unknown> {
+	return { id, preset: "tavily", mode: "sdk", baseUrl: base, keys: ["${TAVILY_API_KEY}"] };
 }
 
 function service(loaded: LoadedConfig): SearchService {
@@ -33,6 +40,7 @@ test("搜索请求使用官方字段，映射 references 并保留 request_id", 
 	const server = await startMockServer((_request, response) =>
 		sendJson(response, 200, {
 			code: 0,
+			message: "informational response",
 			references: [
 				{
 					title: "百度文档",
@@ -72,8 +80,8 @@ test("搜索请求使用官方字段，映射 references 并保留 request_id", 
 		resource_type_filter: [{ type: "web", top_k: 7 }],
 		search_filter: {
 			match: { site: ["example.com", "docs.example.com"] },
-			range: { page_time: { gte: "now-1w/d", lte: "now/d" } },
 		},
+		search_recency_filter: "week",
 		block_websites: ["spam.example"],
 	});
 
@@ -93,15 +101,15 @@ test("搜索请求使用官方字段，映射 references 并保留 request_id", 
 	]);
 });
 
-test("freshness 的四个公共值映射到完整 page_time range", async (t) => {
+test("freshness 的四个公共值映射到官方字段", async (t) => {
 	const server = await startMockServer((_request, response) => sendJson(response, 200, { references: [] }));
 	t.after(() => server.close());
 
 	const cases = [
-		{ freshness: "day" as const, pageTime: { gte: "now-1d/d", lte: "now/d" } },
-		{ freshness: "week" as const, pageTime: { gte: "now-1w/d", lte: "now/d" } },
-		{ freshness: "month" as const, pageTime: { gte: "now-1M/d", lte: "now/d" } },
-		{ freshness: "year" as const, pageTime: { gte: "now-1y/d", lte: "now/d" } },
+		{ freshness: "day" as const, fields: { search_filter: { range: { page_time: { gte: "now/d", lte: "now/d" } } } } },
+		{ freshness: "week" as const, fields: { search_recency_filter: "week" } },
+		{ freshness: "month" as const, fields: { search_recency_filter: "month" } },
+		{ freshness: "year" as const, fields: { search_recency_filter: "year" } },
 	];
 
 	for (const item of cases) {
@@ -118,7 +126,7 @@ test("freshness 的四个公共值映射到完整 page_time range", async (t) =>
 				messages: [{ role: "user", content: item.freshness }],
 				search_source: "baidu_search_v2",
 				resource_type_filter: [{ type: "web", top_k: 3 }],
-				search_filter: { range: { page_time: item.pageTime } },
+				...item.fields,
 			},
 			item.freshness,
 		);
@@ -152,20 +160,77 @@ test("query 按百度字符规则校验 72 字符边界", async (t) => {
 
 	const invalidQueries = ["a".repeat(73), "中".repeat(37), `${"中".repeat(35)}abc`];
 	for (const query of invalidQueries) {
-		const error = await rejection(search.search({ query, instance: "baidu" }));
+		const error = await rejection(search.search({ query, provider: "baidu" }));
 		assert.equal(error.code, "invalidRequest", query);
+		assert.deepEqual(error.attempts, [], query);
 		assert.match(error.message, /72/);
 		assert.doesNotMatch(error.message, /baidu-secret-key/);
 	}
 	assert.equal(server.requests.length, validQueries.length);
 });
 
+test("仅有 message 时仍按成功响应处理", async (t) => {
+	const server = await startMockServer((_request, response) =>
+		sendJson(response, 200, {
+			message: "Authentication error: baidu-secret-key",
+			references: [],
+			request_id: "req-baidu-message-only",
+		}),
+	);
+	t.after(() => server.close());
+
+	const response = await service(config([baidu(server.base)])).search({ query: "message only" });
+	assert.deepEqual(response.results, []);
+	assert.equal(response.requestId, "req-baidu-message-only");
+	assert.equal(server.requests.length, 1);
+});
+
+test("超长 query 在默认链预筛百度且不标记 degraded", async (t) => {
+	const baiduServer = await startMockServer((_request, response) => sendJson(response, 500, { unexpected: true }));
+	const fallbackServer = await startMockServer((_request, response) =>
+		sendJson(response, 200, { results: [{ title: "Fallback", url: "https://example.com/fallback", content: "ok" }] }),
+	);
+	t.after(async () => {
+		await baiduServer.close();
+		await fallbackServer.close();
+	});
+
+	const response = await service(config(
+		[baidu(baiduServer.base), tavily(fallbackServer.base)],
+		{ defaultChain: ["baidu", "fallback"] },
+	)).search({ query: "a".repeat(73) });
+	assert.equal(response.instance, "fallback");
+	assert.equal(response.degraded, false);
+	assert.deepEqual(response.skipped, ["已跳过 baidu：不支持 query 超过 72 字符限制（当前 73）"]);
+	assert.equal(baiduServer.requests.length, 0);
+	assert.equal(fallbackServer.requests.length, 1);
+});
+
+test("domains 白名单最多 100 个，超出时在请求前拒绝", async (t) => {
+	const server = await startMockServer((_request, response) => sendJson(response, 200, { references: [] }));
+	t.after(() => server.close());
+
+	const search = service(config([baidu(server.base)]));
+	const domains = Array.from({ length: 100 }, (_, index) => `site${index}.example`);
+	await search.search({ query: "domain boundary", provider: "baidu", domains });
+	assert.deepEqual(
+		(server.requests[0]?.json as { search_filter: { match: { site: string[] } } }).search_filter.match.site,
+		domains,
+	);
+
+	const error = await rejection(search.search({ query: "domain too many", provider: "baidu", domains: [...domains, "overflow.example"] }));
+	assert.equal(error.code, "invalidRequest");
+	assert.deepEqual(error.attempts, []);
+	assert.match(error.message, /100/);
+	assert.equal(server.requests.length, 1);
+});
+
 test("HTTP 200 业务错误保留 request_id、分类且不暴露 API Key", async (t) => {
 	const server = await startMockServer((_request, response) =>
 		sendJson(response, 200, {
-			code: "INVALID_ARGUMENT",
-			message: "invalid api key",
-			error: "request rejected: baidu-secret-key",
+			code: 216003,
+			message: "Authentication error: baidu-secret-key",
+			error: "authentication failed for baidu-secret-key",
 			request_id: "req-baidu-business-error",
 		}),
 	);
@@ -175,8 +240,8 @@ test("HTTP 200 业务错误保留 request_id、分类且不暴露 API Key", asyn
 	assert.equal(error.code, "auth");
 	assert.equal(error.status, 200);
 	assert.equal(error.requestId, "req-baidu-business-error");
-	assert.match(error.message, /INVALID_ARGUMENT/);
-	assert.match(error.message, /invalid api key/);
+	assert.match(error.message, /216003/);
+	assert.doesNotMatch(error.message, /Authentication error/);
 	assert.doesNotMatch(error.message, /baidu-secret-key/);
 });
 

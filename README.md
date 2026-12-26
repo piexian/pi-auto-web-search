@@ -25,7 +25,7 @@
 | Exa | `exa` | 支持 | 支持 | 不支持 | 支持搜索质量档位、新闻分类、地区偏好与实时正文提取 |
 | Firecrawl | `firecrawl` | 支持 | 支持 | 支持 | 支持网页与新闻搜索、地区偏好、实时单页抓取与站点地图 |
 | AnySearch | `anysearch` | 支持 | 支持 | 不支持 | 可免 Key 匿名调用，适合快速上手或兜底 |
-| 百度 AI Search | `baidu` | 支持 | 支持 | 不支持 | 百度千帆 AI Search，Bearer API Key，支持域名过滤、时效筛选和 Markdown/纯文本抓取 |
+| 百度 AI Search | `baidu` | 支持 | 支持 | 不支持 | 百度千帆 AI Search，Bearer API Key，支持域名过滤、时效筛选和原生 Markdown/纯文本抓取 |
 | 腾讯云元宝搜索 | `tencent` | 支持 | 不支持 | 不支持 | SearchPro 服务 API KEY（Bearer）模式，默认单密钥每自然月限额 2000 次，支持信源范围（`sourceMode`）与 10/20 条档位 |
 | Tavily | `tavily` | 支持 | 支持 | 支持 | 支持搜索深度、新闻主题、实时正文提取与站点地图 |
 | Cloudflare | `cloudflare` | 支持 | 支持 | 不支持 | Web Search 与 Browser Rendering，支持 API Token 或 OAuth 登录 |
@@ -136,6 +136,7 @@ pi -e .
 #### 跨供应商参数映射
 
 - **域名过滤**：Firecrawl、xAI 和腾讯云不支持同时使用 `domains` 和 `excludeDomains`；Kimi 只支持 `domains`，`excludeDomains` 会在请求前拒绝。xAI 每个列表最多 5 个域名，不会截断；腾讯云最多包含 1 个或排除 5 个。请求带有任一域名列表时，工具会跳过启用 `xSearch` 的 xAI 实例，因为 X 搜索不支持网站域名过滤；链内未启用 `xSearch` 的实例仍可用。
+- **百度 AI Search 搜索限制**：`query` 最多 72 个字符，汉字按 2 个字符计算；`domains` 最多 100 个；`excludeDomains` 映射为 `block_websites`；`day` 只查询当天，`week`、`month`、`year` 使用供应商原生 `search_recency_filter`。
 - **搜索正文**：`contents=markdown` 会跳过只返回网页摘要的 Cloudflare Web Search，不会额外发起抓取。以上硬条件都在发送请求前检查。
 
 - **搜索质量（`quality`）**：
@@ -161,9 +162,11 @@ pi -e .
 | 参数 | 说明 |
 | --- | --- |
 | `url` | 必填，要抓取的 HTTP(S) 地址 |
-| `format` | `markdown`（默认）、`text`、`html`、`json`、`links`。Tavily 的原生纯文本保留字面 Markdown 符号和空白；其他实例返回的 Markdown 在请求 `text` 时转为纯文本；`html` / `json` / `links` 仅 Firecrawl 与 Cloudflare 兑现，链上其余实例跳过 |
+| `format` | `markdown`（默认）、`text`、`html`、`json`、`links`。Tavily 与百度 AI Search 的 `text` 请求使用供应商原生纯文本；Tavily 的原生纯文本保留字面 Markdown 符号和空白；其他仅返回 Markdown 的实例在请求 `text` 时转为纯文本；`html` / `json` / `links` 仅 Firecrawl 与 Cloudflare 兑现，链上其余实例跳过 |
 | `schema` | JSON 抓取结构；单独出现时当作 `json`。仅 Firecrawl、Cloudflare |
 | `provider` | 可选：`tavily`、`exa`、`firecrawl`、`deepseek`、`kimi`、`cloudflare`、`anysearch`、`baidu` |
+
+- **百度 AI Search 抓取**：仅支持 `markdown` 与原生 `text`，不支持 `html`、`json`、`links`。
 
 ### `web-map`
 

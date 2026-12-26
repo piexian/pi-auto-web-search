@@ -25,7 +25,7 @@ Connect multiple search and scraping services behind one interface with automati
 | Exa | `exa` | Yes | Yes | No | Quality tiers, news category, regional bias, and live content extraction |
 | Firecrawl | `firecrawl` | Yes | Yes | Yes | Web and news search, regional bias, live page scraping, and site mapping |
 | AnySearch | `anysearch` | Yes | Yes | No | Works anonymously with no API key; easy zero-config start or fallback |
-| Baidu AI Search | `baidu` | Yes | Yes | No | Qianfan AI Search with Bearer API key, domain/freshness filters, and Markdown or plain-text fetch |
+| Baidu AI Search | `baidu` | Yes | Yes | No | Qianfan AI Search with Bearer API key, domain/freshness filters, and native Markdown or plain-text fetch |
 | Tencent Yuanbao | `tencent` | Yes | No | No | SearchPro Service API KEY (Bearer) mode, default 2,000 calls/month per-key hard quota, `sourceMode`, and 10/20 result tiers |
 | Tavily | `tavily` | Yes | Yes | Yes | Search depth, news topic, live content extraction, and site mapping |
 | Cloudflare | `cloudflare` | Yes | Yes | No | Web Search and Browser Rendering via API token or OAuth login |
@@ -136,6 +136,7 @@ Remove `instance` and `chain` from existing tool calls; both inputs are rejected
 #### Cross-provider parameter mapping
 
 - **Domain filters:** Firecrawl, xAI, and Tencent cannot combine `domains` with `excludeDomains`; Kimi supports only `domains` and rejects `excludeDomains` before the request. xAI accepts up to five domains in either list without truncation; Tencent accepts one included domain or up to five excluded domains. When a domain filter is set, xAI instances with `xSearch` enabled are skipped because X results cannot be filtered by website domain. Other xAI instances on the chain remain eligible.
+- **Baidu AI Search limits:** `query` accepts at most 72 characters, with each Han character counting as two; `domains` accepts at most 100 sites; `excludeDomains` maps to `block_websites`; `day` covers today only, while `week`, `month`, and `year` use the native `search_recency_filter`.
 - **Search content:** `contents=markdown` skips Cloudflare Web Search, which returns page descriptions rather than full text. These requirements are checked before sending a request; no extra fetch is made.
 
 - **Quality (`quality`)**:
@@ -161,9 +162,11 @@ Remove `instance` and `chain` from existing tool calls; both inputs are rejected
 | Parameter | Description |
 | --- | --- |
 | `url` | Required HTTP(S) URL to fetch |
-| `format` | `markdown` (default), `text`, `html`, `json`, `links`. Tavily's native text preserves literal Markdown characters and whitespace; Markdown returned by other instances is converted locally when `text` is requested; `html` / `json` / `links` are fulfilled only by Firecrawl and Cloudflare, other instances on the chain are skipped |
+| `format` | `markdown` (default), `text`, `html`, `json`, `links`. Tavily and Baidu AI Search use their native plain-text format for `text`; Tavily's native text preserves literal Markdown characters and whitespace; other Markdown-only instances convert Markdown locally when `text` is requested; `html` / `json` / `links` are fulfilled only by Firecrawl and Cloudflare, other instances on the chain are skipped |
 | `schema` | JSON scrape schema; treated as `json` when given alone. Firecrawl and Cloudflare only |
 | `provider` | Optional: `tavily`, `exa`, `firecrawl`, `deepseek`, `kimi`, `cloudflare`, `anysearch`, `baidu` |
+
+- **Baidu AI Search fetch:** Supports only `markdown` and native `text`; `html`, `json`, and `links` are unsupported.
 
 ### `web-map`
 

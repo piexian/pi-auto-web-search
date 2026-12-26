@@ -1,9 +1,8 @@
 import type { ResolvedInstance } from "../config.ts";
-import { ProviderError, type ProviderResponse, type RequestSpec } from "../http.ts";
+import type { ProviderResponse, RequestSpec } from "../http.ts";
 import type {
 	ExtractOutput,
 	ExtractParams,
-	Freshness,
 	SearchAdapter,
 	SearchHit,
 	SearchOutput,
@@ -24,13 +23,9 @@ import {
 
 const SEARCH_SOURCE = "baidu_search_v2";
 const MAX_QUERY_CHARS = 72;
+const MAX_SITES = 100;
 const HAN_CHARACTER = /\p{Script=Han}/u;
-const FRESHNESS_PAGE_TIME: Record<Freshness, { gte: string; lte: string }> = {
-	day: { gte: "now-1d/d", lte: "now/d" },
-	week: { gte: "now-1w/d", lte: "now/d" },
-	month: { gte: "now-1M/d", lte: "now/d" },
-	year: { gte: "now-1y/d", lte: "now/d" },
-};
+const DAY_PAGE_TIME = { gte: "now/d", lte: "now/d" } as const;
 
 function textOf(value: unknown): string | undefined {
 	if (typeof value === "string" || typeof value === "number") {
@@ -47,16 +42,6 @@ function queryCharCount(query: string): number {
 	return count;
 }
 
-function rejectLongQuery(instance: ResolvedInstance, query: string): void {
-	const count = queryCharCount(query);
-	if (count <= MAX_QUERY_CHARS) return;
-	throw new ProviderError({
-		instance: instance.id,
-		code: "invalidRequest",
-		message: `baidu query 超过 ${MAX_QUERY_CHARS} 字符限制（当前 ${count}）`,
-	});
-}
-
 function bodyOf(response: ProviderResponse): Record<string, unknown> {
 	const body = asRecord(response.data);
 	if (!body) throw businessFailure(response, "baidu 响应不是 JSON 对象");
@@ -69,19 +54,20 @@ function checkBusiness(response: ProviderResponse, body: Record<string, unknown>
 	const message = textOf(body.message);
 	const codeFailed = body.code !== undefined && body.code !== null && code !== "0";
 	const errorFailed = body.error !== undefined && body.error !== null && (error !== undefined || typeof body.error === "object");
-	const messageFailed = body.message !== undefined && body.message !== null && (message !== undefined || typeof body.message === "object");
-	if (!codeFailed && !errorFailed && !messageFailed) return;
+	if (!codeFailed && !errorFailed) return;
 
 	const classification = classifyBusinessError([code, error, message].filter(Boolean).join(" "));
 	const suffix = code ? `（${code}）` : "";
-	const detail = message ? `：${message}` : "";
-	throw businessFailure(response, `baidu 返回业务失败${suffix}${detail}`, classification);
+	throw businessFailure(response, `baidu 返回业务失败${suffix}`, classification);
 }
 
 function unsupportedParams(params: SearchParams): string[] {
 	const names: string[] = [];
 	if (params.answer) names.push("answer");
 	if (params.contents === "markdown") names.push("contents=markdown");
+	const queryChars = queryCharCount(params.query);
+	if (queryChars > MAX_QUERY_CHARS) names.push(`query 超过 ${MAX_QUERY_CHARS} 字符限制（当前 ${queryChars}）`);
+	if ((params.domains?.length ?? 0) > MAX_SITES) names.push(`超过 ${MAX_SITES} 个 domains`);
 	return names;
 }
 
@@ -119,7 +105,6 @@ export const baiduAdapter: SearchAdapter = {
 
 	buildSearch(instance: ResolvedInstance, params: SearchParams): RequestSpec {
 		rejectUnsupported(instance, "baidu", unsupportedParams(params));
-		rejectLongQuery(instance, params.query);
 
 		const body: Record<string, unknown> = {
 			messages: [{ role: "user", content: params.query }],
@@ -129,7 +114,8 @@ export const baiduAdapter: SearchAdapter = {
 		const searchFilter: Record<string, unknown> = {};
 		if (params.domains?.length) searchFilter.match = { site: params.domains };
 		if (params.excludeDomains?.length) body.block_websites = params.excludeDomains;
-		if (params.freshness) searchFilter.range = { page_time: FRESHNESS_PAGE_TIME[params.freshness] };
+		if (params.freshness === "day") searchFilter.range = { page_time: DAY_PAGE_TIME };
+		else if (params.freshness) body.search_recency_filter = params.freshness;
 		if (Object.keys(searchFilter).length > 0) body.search_filter = searchFilter;
 		return { instance, path: "search", method: "POST", body };
 	},
