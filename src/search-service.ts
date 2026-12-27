@@ -240,6 +240,46 @@ function prefilterNotes(prefiltered: PrefilteredSkip[]): string[] {
 	return [`参数预筛未参与（未发请求）：${formatPrefiltered(prefiltered)}`];
 }
 
+// 仅这四个字段是参数存在即不支持；html/json/links、contents=markdown 等属于取值受限，可改取值。
+const PRESENCE_ONLY_PARAMS = new Set(["domains", "excludeDomains", "freshness", "answer"]);
+const CAPABILITY_GAPS = new Set(["抓取", "站点地图"]);
+
+function valueHintForGap(gap: string): string {
+	if (gap === "html" || gap === "json" || gap === "links") return "把 format 参数改为支持的格式（如 markdown）或省略 format";
+	if (gap === "contents" || gap === "contents=markdown") return "把 contents 参数改为该供应商支持的取值或省略 contents 参数";
+	if (gap.startsWith("query 超过")) return "缩短 query 到长度限制以内";
+	if (gap === "domains 与 excludeDomains 同时使用") return "不要同时传 domains 与 excludeDomains（去掉其中之一）";
+	if (gap === "同时搜索 X 并按网站域名过滤") return "去掉 domains 或 excludeDomains 域名过滤参数";
+	if (gap.includes("excludeDomains")) return "减少 excludeDomains 数量到上限以内或去掉部分排除域名";
+	if (gap.includes("domains")) return "减少 domains 数量到上限以内或去掉部分包含域名";
+	return `调整或省略 ${gap} 对应的内容`;
+}
+
+/** 按缺口性质给出真实可执行的恢复建议，不把取值受限或能力限制说成必须删参数。 */
+function prefilterRecoveryAdvice(gaps: string[], specifiedProvider: boolean): string {
+	const unique = [...new Set(gaps)];
+	const presenceParams = unique.filter((gap) => PRESENCE_ONLY_PARAMS.has(gap));
+	const capability = unique.filter((gap) => CAPABILITY_GAPS.has(gap));
+	const valueGaps = unique.filter((gap) => !PRESENCE_ONLY_PARAMS.has(gap) && !CAPABILITY_GAPS.has(gap));
+
+	const parts: string[] = [];
+	if (presenceParams.length > 0) {
+		parts.push(specifiedProvider
+			? `${presenceParams.join("、")} 是该供应商不支持的参数本身，修改不支持的参数取值无效；若仍需指定该供应商，必须省略这些参数`
+			: `参数本身不支持的字段 ${presenceParams.join("、")} 修改取值无效，需整个省略这些参数后重试`);
+	}
+	if (valueGaps.length > 0) {
+		const hints = [...new Set(valueGaps.map(valueHintForGap))];
+		parts.push(specifiedProvider
+			? `若仍需指定该供应商，也可按支持范围调整取值：${hints.join("；")}`
+			: `涉及取值、格式或数量限制的内容可通过调整后重试：${hints.join("；")}`);
+	}
+	if (capability.length > 0) {
+		parts.push(`${capability.join("、")} 属于操作能力限制，调整参数无法解决，请改用支持该能力的供应商`);
+	}
+	return parts.join("。") + "。";
+}
+
 function emptyChainMessage(
 	subject: string,
 	provider: PresetId | undefined,
@@ -251,7 +291,7 @@ function emptyChainMessage(
 	const alternatives = provider ? compatibleProviders.filter((item) => item !== provider) : [];
 	if (provider !== undefined && prefiltered.length > 0) {
 		const gaps = [...new Set(prefiltered.flatMap((item) => item.gaps))];
-		return `${subject}：当前供应商 ${provider} 不支持 ${gaps.join("、")}，请去除供应商指定（省略 provider 参数）后重试；修改不支持的参数取值无效，若仍需指定该供应商，必须省略这些参数。`;
+		return `${subject}：当前供应商 ${provider} 不支持 ${gaps.join("、")}，请去除供应商指定（省略 provider 参数）后重试。${prefilterRecoveryAdvice(gaps, true)}`;
 	}
 	if (provider !== undefined && unavailableProviders.length > 0) {
 		const hint = alternatives.length > 0
@@ -267,7 +307,8 @@ function emptyChainMessage(
 	}
 	if (prefiltered.length > 0) {
 		const extra = unavailableProviders.length > 0 ? "另有供应商实例当前不可用。" : "";
-		return `${subject}：没有可用供应商；以下供应商因不支持本次请求参数/能力在预筛阶段跳过（未发请求）：${formatPrefiltered(prefiltered)}。请去掉不支持的参数后重试。${extra}`;
+		const allGaps = prefiltered.flatMap((item) => item.gaps);
+		return `${subject}：没有可用供应商；以下供应商在预筛阶段跳过（未发请求）：${formatPrefiltered(prefiltered)}。${prefilterRecoveryAdvice(allGaps, false)}${extra}`;
 	}
 	return `${subject}：没有可用供应商，请运行 /search 查看配置`;
 }

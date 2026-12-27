@@ -91,6 +91,7 @@ test("web-fetch 指定供应商遇到不支持的格式时也提示去除供应�
 	const text = textOf(result.content);
 	assert.match(text, /当前供应商 anysearch 不支持 html/);
 	assert.match(text, /请去除供应商指定/);
+	assert.doesNotMatch(text, /修改不支持的参数取值无效/);
 	assert.doesNotMatch(JSON.stringify([result.content, result.structuredContent]), /PRIVATE_ANY_FETCH/);
 	assert.equal(server.requests.length, 0);
 });
@@ -250,4 +251,82 @@ test("空白 provider 与 country 按省略处理，非空非法值仍拒绝且�
 	assert.equal(badCountry.isError, true);
 	assert.match(textOf(badCountry.result.content), /country 必须/);
 	assert.equal(server.requests.length, before);
+});
+
+test("取值、长度、数量与组合类预筛缺口给出改取值建议而非误称改取值无效", async (t) => {
+	const server = await startMockServer((_request, response) => sendJson(response, 500, { detail: "should not be called" }));
+	t.after(() => server.close());
+	const baidu: Record<string, unknown> = { id: "PRIVATE_BAIDU", preset: "baidu", mode: "sdk", baseUrl: server.base, keys: ["key-a"] };
+	const tencent: Record<string, unknown> = { id: "PRIVATE_TENCENT", preset: "tencent", mode: "sdk", baseUrl: server.base, keys: ["key-a"] };
+	const any = anysearchInstance("PRIVATE_ANY_VALUE", server.base);
+	const { dir, runtime } = harness([baidu, tencent, any], {
+		defaultChain: ["PRIVATE_BAIDU", "PRIVATE_TENCENT", "PRIVATE_ANY_VALUE"],
+	});
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+	// contents=markdown 是取值受限，参数名为 contents。
+	const contentsResult = await createSearchTool(runtime).execute(
+		"id",
+		{ query: "q", provider: "tencent", contents: "markdown" },
+		undefined,
+		undefined,
+		TOOL_CONTEXT,
+	);
+	const contentsText = textOf(contentsResult.content);
+	assert.equal(contentsResult.isError, true);
+	assert.match(contentsText, /当前供应商 tencent 不支持 contents=markdown，请去除供应商指定/);
+	assert.match(contentsText, /把 contents 参数改为该供应商支持的取值或省略 contents 参数/);
+	assert.doesNotMatch(contentsText, /修改不支持的参数取值无效/);
+
+	// query 超长要缩短 query，不能说“省略参数”。
+	const longQuery = await createSearchTool(runtime).execute(
+		"id",
+		{ query: "词".repeat(80), provider: "baidu" },
+		undefined,
+		undefined,
+		TOOL_CONTEXT,
+	);
+	const longQueryText = textOf(longQuery.content);
+	assert.equal(longQuery.isError, true);
+	assert.match(longQueryText, /缩短 query 到长度限制以内/);
+	assert.doesNotMatch(longQueryText, /修改不支持的参数取值无效|必须省略这些参数/);
+
+	// domains 数量上限与组合互斥分别给减量与去掉其一的建议。
+	const tooManyDomains = await createSearchTool(runtime).execute(
+		"id",
+		{ query: "q", provider: "tencent", domains: ["a.com", "b.com"] },
+		undefined,
+		undefined,
+		TOOL_CONTEXT,
+	);
+	assert.match(textOf(tooManyDomains.content), /多个 domains/);
+	assert.match(textOf(tooManyDomains.content), /减少 domains 数量到上限以内/);
+
+	const bothLists = await createSearchTool(runtime).execute(
+		"id",
+		{ query: "q", provider: "tencent", domains: ["a.com"], excludeDomains: ["b.com"] },
+		undefined,
+		undefined,
+		TOOL_CONTEXT,
+	);
+	assert.match(textOf(bothLists.content), /不要同时传 domains 与 excludeDomains/);
+
+	// 默认链混合缺口：纯参数缺口与取值缺口分别给出对应建议，不统一写“去掉不支持的参数”。
+	const mixedDefault = await createSearchTool(runtime).execute(
+		"id",
+		{ query: "q", freshness: "week", contents: "markdown" },
+		undefined,
+		undefined,
+		TOOL_CONTEXT,
+	);
+	const mixedText = textOf(mixedDefault.content);
+	assert.equal(mixedDefault.isError, true);
+	// baidu 与 tencent 不支持 contents=markdown，anysearch 不支持 freshness，全部预筛跳过。
+	assert.match(mixedText, /anysearch 不支持 freshness/);
+	assert.match(mixedText, /tencent 不支持 contents=markdown/);
+	assert.match(mixedText, /参数本身不支持的字段 freshness 修改取值无效，需整个省略/);
+	assert.match(mixedText, /把 contents 参数改为该供应商支持的取值/);
+	assert.doesNotMatch(mixedText, /请去掉不支持的参数后重试/);
+	assert.doesNotMatch(JSON.stringify([mixedDefault.content, mixedDefault.structuredContent]), /PRIVATE_/);
+	assert.equal(server.requests.length, 0);
 });
