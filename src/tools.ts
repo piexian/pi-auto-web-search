@@ -282,7 +282,7 @@ function providerRouting(operation: keyof AdapterCapabilities) {
 			let message: string | undefined;
 			if (Object.hasOwn(args, "instance") || Object.hasOwn(args, "chain")) {
 				message = "不再接受 instance 或 chain；要指定供应商，请使用 provider";
-			} else if ("provider" in args && !providers.some((id) => id === args.provider)) {
+			} else if ("provider" in args && !(typeof args.provider === "string" && args.provider.trim() === "") && !providers.some((id) => id === args.provider)) {
 				message = `web-${operation} 不支持此 provider，可选值：${providers.join("、")}`;
 			}
 			if (message) throw new ToolRequestError(`参数错误：${message}`);
@@ -294,10 +294,17 @@ function providerRouting(operation: keyof AdapterCapabilities) {
 
 	function prepareArguments<S extends TSchema>(args: unknown, parameters: S): Static<S> {
 		checkRoute(args);
+		// 模型常把可选路由参数填成空串；去掉空白 provider，保持与省略参数一致且不改动原入参。
+		let normalizedArgs = args;
+		if (args !== null && typeof args === "object" && "provider" in args && typeof args.provider === "string" && args.provider.trim() === "") {
+			const copy: Record<string, unknown> = { ...args };
+			delete copy.provider;
+			normalizedArgs = copy;
+		}
 		// pi 的校验异常包含完整原始参数，不能直接作为嵌套调用的错误文本。
 		try {
 			return validateToolArguments({ name, description: "", parameters }, {
-				type: "toolCall", id: "", name, arguments: args as JsonObject,
+				type: "toolCall", id: "", name, arguments: normalizedArgs as JsonObject,
 			});
 		} catch {
 			throw invalidInput();
@@ -562,7 +569,13 @@ function publicErrorMessage(error: unknown): string {
 
 function publicFailure(error: unknown) {
 	const failure = error instanceof ProviderError ? error : undefined;
-	return failureResult(publicErrorMessage(error), failure?.attempts ?? [], failure?.unattempted ?? [], failure?.code === "aborted", failure?.prefiltered ?? []);
+	return failureResult(
+		publicErrorMessage(error),
+		failure?.attempts ?? [],
+		failure?.unattempted ?? [],
+		failure?.code === "aborted",
+		failure?.prefiltered ?? [],
+	);
 }
 
 function failureResult(

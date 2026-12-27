@@ -446,7 +446,8 @@ export class HttpClient {
 				nextIndex = index + 1;
 				const stopForStorage = (storage: QuotaStorageError) => new ProviderError({
 					instance: instance.id, code: "invalidRequest", message: storage.message, quotaStorageError: storage,
-					attempts, skipped, unattempted: skipsOf(candidates.slice(dispatched ? index + 1 : index)), prefiltered: options.prefiltered,
+					attempts, skipped, unattempted: skipsOf(candidates.slice(dispatched ? index + 1 : index)),
+					prefiltered: options.prefiltered,
 				});
 				if (error instanceof QuotaStorageError) throw stopForStorage(error);
 				const failure = toProviderError(instance.id, error);

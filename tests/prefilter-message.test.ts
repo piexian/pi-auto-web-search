@@ -203,3 +203,51 @@ test("有预筛跳过项后请求被取消，模型文本仍严格为请求已�
 	const out = result.structuredContent as JsonObject;
 	assert.equal(out.error, "请求已取消");
 });
+
+test("空白 provider 与 country 按省略处理，非空非法值仍拒绝且不改原入参", async (t) => {
+	const server = await startMockServer((_request, response) =>
+		sendJson(response, 200, { results: [{ title: "T", url: "https://example.com/t", content: "snip" }] }),
+	);
+	t.after(() => server.close());
+	const { dir, runtime } = harness([tavilyInstance("TAV_DEFAULT", server.base)]);
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+	for (const blank of ["", "   "]) {
+		const nested = await runSearchTool(runtime, { query: "q", provider: blank, country: blank });
+		assert.ok(!nested.isError, `provider=${JSON.stringify(blank)} 应走默认链成功`);
+		assert.match(textOf(nested.result.content), /供应商 tavily/);
+		assert.doesNotMatch(textOf(nested.result.content), /country=/);
+
+		// 直接调用 execute（绕过 prepareArguments）同样把空白 provider/country 当未传。
+		const direct = await createSearchTool(runtime).execute(
+			"id",
+			{ query: "q", provider: blank as never, country: blank },
+			undefined,
+			undefined,
+			TOOL_CONTEXT,
+		);
+		assert.ok(!direct.isError);
+	}
+
+	// 非空但带首尾空白的 provider 不做模糊匹配，按不支持的供应商拒绝。
+	const padded = await runSearchTool(runtime, { query: "q", provider: " tavily " });
+	assert.equal(padded.isError, true);
+	assert.match(textOf(padded.result.content), /不支持此 provider/);
+
+	const input = { query: "q", provider: "" };
+	const tool = createSearchTool(runtime);
+	const prepared = tool.prepareArguments?.(input) as Record<string, unknown>;
+	assert.equal("provider" in prepared, false);
+	assert.equal("provider" in input, true);
+	assert.equal(input.provider, "");
+
+	const before = server.requests.length;
+	const badProvider = await runSearchTool(runtime, { query: "q", provider: "not-a-provider" });
+	assert.equal(badProvider.isError, true);
+	assert.match(textOf(badProvider.result.content), /不支持此 provider/);
+
+	const badCountry = await runSearchTool(runtime, { query: "q", country: "USA" });
+	assert.equal(badCountry.isError, true);
+	assert.match(textOf(badCountry.result.content), /country 必须/);
+	assert.equal(server.requests.length, before);
+});

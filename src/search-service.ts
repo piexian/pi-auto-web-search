@@ -121,6 +121,7 @@ export class ToolRequestError extends ProviderError {
 		this.publicMessage = publicMessage;
 	}
 }
+
 function requestError(reason: string, detail = reason): ToolRequestError {
 	return new ToolRequestError(`参数错误：${reason}`, detail);
 }
@@ -164,7 +165,7 @@ const COUNTRY_PATTERN = /^[A-Za-z]{2}$/;
 
 /** 地区偏好只接受 ISO 3166-1 alpha-2 两字母，统一规范为大写，其余值按请求错误拒绝。 */
 function normalizeCountry(value: string | undefined): string | undefined {
-	if (value === undefined) return undefined;
+	if (value === undefined || value.trim() === "") return undefined;
 	const code = value.trim().toUpperCase();
 	if (!COUNTRY_PATTERN.test(code)) {
 		throw requestError(`country 必须是 ISO 3166-1 alpha-2 两字母代码，例如 US、JP`);
@@ -433,6 +434,7 @@ export class SearchService {
 		const ids = operation === "search" ? this.config.searchChain : this.config.fetchChain;
 		const tool = operation === "search" ? "web-search" : operation === "map" ? "web-map" : "web-fetch";
 		const operationLabel = operation === "search" ? "搜索" : operation === "map" ? "站点地图" : "抓取";
+		const provider = request.provider === undefined || request.provider.trim() === "" ? undefined : request.provider;
 		// 替代供应商推荐看当前操作链全集，不受本次显式 provider 限制。
 		const compatibleProviders: PresetId[] = [];
 		for (const id of ids) {
@@ -448,7 +450,7 @@ export class SearchService {
 		const unavailableProviders: PresetId[] = [];
 		for (const id of ids) {
 			const instance = this.instanceOf(id);
-			if (request.provider !== undefined && instance.preset.id !== request.provider) continue;
+			if (provider !== undefined && instance.preset.id !== provider) continue;
 			const unavailable = this.unavailableReason(instance, operation);
 			if (unavailable) {
 				skipped.push(`已跳过 ${id}：${unavailable}`);
@@ -472,18 +474,18 @@ export class SearchService {
 		}
 
 		if (chain.length === 0) {
-			const subject = request.provider ? `${tool}（${request.provider}）` : tool;
+			const subject = provider ? `${tool}（${provider}）` : tool;
 			let detail: string;
-			if (request.provider !== undefined) {
+			if (provider !== undefined) {
 				const reason = skipped.join("；") || "当前链上没有该供应商的可用实例";
-				detail = `${tool} 的供应商 ${request.provider} 没有可调用的实例：${reason}`;
+				detail = `${tool} 的供应商 ${provider} 没有可调用的实例：${reason}`;
 			} else {
 				const reasons = skipped.length > 0 ? skipped.join("；") : this.config.instances
 					.map((instance) => `${instance.id}：${this.unavailableReason(instance, operation) ?? "不在链上"}`)
 					.join("；");
 				detail = `没有可调用的实例：${reasons || "链为空"}`;
 			}
-			const message = emptyChainMessage(subject, request.provider, prefiltered, unavailableProviders, compatibleProviders, operationLabel);
+			const message = emptyChainMessage(subject, provider, prefiltered, unavailableProviders, compatibleProviders, operationLabel);
 			throw new ToolRequestError(message, detail, prefiltered);
 		}
 		return { chain, skipped, prefiltered };

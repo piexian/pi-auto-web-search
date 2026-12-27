@@ -119,17 +119,24 @@ async function rejection(promise: Promise<unknown>): Promise<ProviderError> {
 	assert.fail("预期请求失败，但成功返回了");
 }
 
-test("country 非法值按请求错误拒绝，不发请求", async (t) => {
-	const server = await startMockServer((_request, response) => sendJson(response, 200, { results: [] }));
+test("country 非法值按请求错误拒绝不发请求，空白值按未传处理", async (t) => {
+	const server = await startMockServer((_request, response) => sendJson(response, 200, provider("exa").response));
 	t.after(() => server.close());
 
 	const search = service(config([provider("exa").instance(server.base)]));
-	for (const value of ["USA", "U1", "", " u ", "U", "美国"]) {
+	for (const value of ["USA", "U1", " u ", "U", "美国"]) {
 		const error = await rejection(search.search({ query: "pi", country: value }));
 		assert.equal(error.code, "invalidRequest", value);
 		assert.match(error.message, /country 必须是 ISO 3166-1 alpha-2 两字母代码/, value);
 	}
 	assert.equal(server.requests.length, 0);
+
+	for (const blank of ["", "   "]) {
+		await search.search({ query: "pi", country: blank });
+		const body = server.requests.at(-1)?.json as Record<string, unknown>;
+		assert.equal("userLocation" in body, false);
+	}
+	assert.equal(server.requests.length, 2);
 });
 
 test("country 规范为大写并映射到 Exa userLocation.country 与 Firecrawl country", async (t) => {
