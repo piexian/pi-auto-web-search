@@ -172,10 +172,11 @@ test("默认链预筛跳过项在失败文本与 structuredContent 可见，且�
 	);
 	assert.ok(!ok.isError);
 	assert.equal(ok.details.degraded, false);
-	assert.match(textOf(ok.content), /备注：.*anysearch 不支持 freshness/);
+	assert.doesNotMatch(textOf(ok.content), /预筛|备注|anysearch/);
 	assert.match(textOf(ok.content), /tavily/);
 	const okOut = ok.structuredContent as JsonObject;
 	assert.equal(okOut.degraded, false);
+	assert.deepEqual(okOut.notes, []);
 	assert.equal(anyServer.requests.length, 0);
 });
 

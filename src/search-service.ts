@@ -235,10 +235,6 @@ function formatPrefiltered(prefiltered: PrefilteredSkip[]): string {
 	return prefiltered.map((item) => `${item.provider} 不支持 ${item.gaps.join("、")}`).join("；");
 }
 
-function prefilterNotes(prefiltered: PrefilteredSkip[]): string[] {
-	if (prefiltered.length === 0) return [];
-	return [`参数预筛未参与（未发请求）：${formatPrefiltered(prefiltered)}`];
-}
 
 // 仅这三个字段是非空即不支持；answer 仅 true 被拒（false 可用），contents 与 format 属取值受限。
 const PRESENCE_ONLY_PARAMS = new Set(["domains", "excludeDomains", "freshness"]);
@@ -363,7 +359,7 @@ export class SearchService {
 			instance: instance.id,
 			providerUsed: instance.preset.id,
 			degraded,
-			notes: [...paramNotes, ...(output.notes ?? []), ...prefilterNotes(prefiltered)],
+			notes: [...paramNotes, ...(output.notes ?? [])],
 			skipped: response.skipped ?? skipped,
 			attempts: response.attempts ?? [],
 			requestId: response.requestId,
@@ -404,7 +400,7 @@ export class SearchService {
 			instance: instance.id,
 			providerUsed: instance.preset.id,
 			degraded: response.degraded === true,
-			notes: prefilterNotes(prefiltered),
+			notes: [],
 			skipped: response.skipped ?? skipped,
 			attempts,
 			unattempted: response.unattempted ?? chain.slice(attempts.length + 1).map((id) => ({ instance: id, provider: this.instanceOf(id).preset.id })),
@@ -441,7 +437,7 @@ export class SearchService {
 			instance: instance.id,
 			providerUsed: instance.preset.id,
 			degraded: response.degraded === true,
-			notes: [...(output.notes ?? []), ...prefilterNotes(prefiltered)],
+			notes: output.notes ?? [],
 			skipped: response.skipped ?? skipped,
 			attempts: response.attempts ?? [],
 			requestId: response.requestId,

@@ -183,8 +183,7 @@ test("默认链跳过不支持参数的实例并记录原因", async (t) => {
 	assert.equal(anyServer.requests.length, 0);
 	assert.equal(tavilyServer.requests.length, 1);
 	assert.equal(response.instance, "tavily");
-	assert.equal(response.notes.length, 1);
-	assert.match(response.notes[0] ?? "", /anysearch 不支持 domains/);
+	assert.deepEqual(response.notes, []);
 	assert.match(response.skipped.join("；"), /anysearch.*domains/);
 	assert.equal(response.degraded, false);
 });
