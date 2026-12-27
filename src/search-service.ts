@@ -1,5 +1,5 @@
 import { instanceUnavailableReason, type LoadedConfig, type ResolvedInstance, type ToolOperation } from "./config.ts";
-import { ProviderError, type HttpClient, type ProviderAttempt, type ProviderSkip, type RateLimitInfo } from "./http.ts";
+import { ProviderError, type HttpClient, type PrefilteredSkip, type ProviderAttempt, type ProviderSkip, type RateLimitInfo } from "./http.ts";
 import type { KeyState } from "./key-pool.ts";
 import type { PresetId } from "./presets.ts";
 import { ADAPTERS } from "./adapters/index.ts";
@@ -109,14 +109,15 @@ export interface MapResponse extends RouteDiagnostics {
 interface ResolvedChain {
 	chain: string[];
 	skipped: string[];
+	prefiltered: PrefilteredSkip[];
 }
 
 /** 公共说明单独构造，本地诊断仍由 Error.message 保存。 */
 export class ToolRequestError extends ProviderError {
 	readonly publicMessage: string;
 
-	constructor(publicMessage: string, detail = publicMessage) {
-		super({ instance: "", code: "invalidRequest", message: detail });
+	constructor(publicMessage: string, detail = publicMessage, prefiltered: PrefilteredSkip[] = []) {
+		super({ instance: "", code: "invalidRequest", message: detail, prefiltered });
 		this.publicMessage = publicMessage;
 	}
 }
@@ -164,7 +165,7 @@ const COUNTRY_PATTERN = /^[A-Za-z]{2}$/;
 
 /** 地区偏好只接受 ISO 3166-1 alpha-2 两字母，统一规范为大写，其余值按请求错误拒绝。 */
 function normalizeCountry(value: string | undefined): string | undefined {
-	if (value === undefined) return undefined;
+	if (value === undefined || value.trim() === "") return undefined;
 	const code = value.trim().toUpperCase();
 	if (!COUNTRY_PATTERN.test(code)) {
 		throw requestError(`country 必须是 ISO 3166-1 alpha-2 两字母代码，例如 US、JP`);
@@ -230,6 +231,88 @@ function uniqueByUrl<T extends { url: string }>(items: T[], limit: number): T[] 
 	return unique;
 }
 
+function formatPrefiltered(prefiltered: PrefilteredSkip[]): string {
+	return prefiltered.map((item) => `${item.provider} 不支持 ${item.gaps.join("、")}`).join("；");
+}
+
+
+// 仅这三个字段是非空即不支持；answer 仅 true 被拒（false 可用），contents 与 format 属取值受限。
+const PRESENCE_ONLY_PARAMS = new Set(["domains", "excludeDomains", "freshness"]);
+const CAPABILITY_GAPS = new Set(["抓取", "站点地图"]);
+
+/** 每个缺口对应一条可独立执行的恢复动作；与省略类动作一起做不会互相冲突。 */
+function valueHintForGap(gap: string): string {
+	// json 预筛只会在携带 schema 时发生：只改 format 或只省略 format 都会再次报错。
+	if (gap === "json") return "将 format 改为 markdown 或 text 并同时去掉 schema（或连同 format 一起省略 schema）";
+	// html/links 在 extract 入参校验下不可能同时携带 schema，可单独改 format 或省略 format。
+	if (gap === "html" || gap === "links") return "将 format 参数改为 markdown 或 text（或省略 format）";
+	if (gap === "contents=markdown") return "将 contents 改为 summary 或 none（或省略 contents）";
+	if (gap === "contents") return "将 contents 改为 none 或省略 contents";
+	if (gap === "answer") return "将 answer 改为 false 或省略 answer";
+	if (gap.startsWith("query 超过")) return "缩短 query 到长度限制以内";
+	if (gap === "多个 domains") return "将 domains 减少至 1 个或省略 domains";
+	const domainsLimit = /^超过 (\d+) 个 domains$/.exec(gap);
+	if (domainsLimit) return `将 domains 减少至最多 ${domainsLimit[1]} 个或省略 domains`;
+	const excludeLimit = /^超过 (\d+) 个 excludeDomains$/.exec(gap);
+	if (excludeLimit) return `将 excludeDomains 减少至最多 ${excludeLimit[1]} 个或省略 excludeDomains`;
+	if (gap === "domains 与 excludeDomains 同时使用") return "不要同时传 domains 与 excludeDomains（去掉其中之一）";
+	if (gap === "同时搜索 X 并按网站域名过滤") return "去掉 domains 或 excludeDomains 域名过滤参数";
+	return `调整或省略 ${gap} 对应的内容`;
+}
+
+/** 单个供应商的恢复动作列表；同一供应商的多个缺口按这些动作同时调整即可全部满足。 */
+function recoveryActionsForGaps(gaps: string[]): string[] {
+	const unique = [...new Set(gaps)];
+	const actions: string[] = [];
+	const presence = unique.filter((gap) => PRESENCE_ONLY_PARAMS.has(gap));
+	const adjustments = unique.filter((gap) => !PRESENCE_ONLY_PARAMS.has(gap) && !CAPABILITY_GAPS.has(gap));
+	if (presence.length > 0) actions.push(`省略 ${presence.join("、")}（修改不支持的参数取值无效）`);
+	for (const hint of new Set(adjustments.map(valueHintForGap))) actions.push(hint);
+	return actions;
+}
+
+function emptyChainMessage(
+	subject: string,
+	provider: PresetId | undefined,
+	prefiltered: PrefilteredSkip[],
+	unavailableProviders: PresetId[],
+	compatibleProviders: PresetId[],
+	operationLabel: string,
+): string {
+	const alternatives = provider ? compatibleProviders.filter((item) => item !== provider) : [];
+	if (provider !== undefined && prefiltered.length > 0) {
+		const gaps = [...new Set(prefiltered.flatMap((item) => item.gaps))];
+		if (gaps.some((gap) => CAPABILITY_GAPS.has(gap))) {
+			const capability = gaps.filter((gap) => CAPABILITY_GAPS.has(gap)).join("、");
+			return `${subject}：当前供应商 ${provider} 不支持 ${capability}，属于操作能力限制，调整参数无法解决，请去除供应商指定（省略 provider 参数）后重试或改用支持该能力的供应商。`;
+		}
+		return `${subject}：当前供应商 ${provider} 不支持 ${gaps.join("、")}，请去除供应商指定（省略 provider 参数）后重试；若仍需使用该供应商，以下调整须同时做到：${recoveryActionsForGaps(gaps).join("；")}。`;
+	}
+	if (provider !== undefined && unavailableProviders.length > 0) {
+		const hint = alternatives.length > 0
+			? `可改用支持本次请求的供应商：${alternatives.join("、")}，或不传 provider 走默认链。`
+			: "当前链上没有其他支持本次请求的可用供应商，请省略 provider 并检查参数或链配置。";
+		return `${subject}：没有可用供应商，当前链上的 ${provider} 实例均不可用（未启用或凭证、账号未配置完整），修改本次参数重试无效。${hint}`;
+	}
+	if (provider !== undefined) {
+		const hint = alternatives.length > 0
+			? `当前链上兼容本次请求的供应商：${alternatives.join("、")}，请改用其中之一或省略 provider。`
+			: "当前链上没有兼容本次请求的可用供应商，请省略 provider 并检查参数或链配置。";
+		return `${subject}：当前链上没有 ${provider} 供应商的实例，指定 provider="${provider}" 无法调用（${operationLabel}只从对应链的供应商中筛选）。${hint}`;
+	}
+	if (prefiltered.length > 0) {
+		const extra = unavailableProviders.length > 0 ? "另有供应商实例当前不可用。" : "";
+		const perProvider = prefiltered.map((item) => {
+			if (item.gaps.some((gap) => CAPABILITY_GAPS.has(gap))) {
+				return `${item.provider} 不支持该操作能力，需改用支持该能力的供应商`;
+			}
+			return `${item.provider} 需同时做到：${recoveryActionsForGaps(item.gaps).join("；")}`;
+		});
+		return `${subject}：没有可用供应商；以下供应商在预筛阶段跳过（未发请求）：${formatPrefiltered(prefiltered)}。可调整参数使下列任一供应商参与（满足其中一家即可）：${perProvider.join("；")}。${extra}`;
+	}
+	return `${subject}：没有可用供应商，请运行 /search 查看配置`;
+}
+
 /** 搜索服务：按链调用适配器，供应商业务失败也参与换实例。 */
 export class SearchService {
 	private readonly config: LoadedConfig;
@@ -250,7 +333,7 @@ export class SearchService {
 
 	async search(request: SearchRequest): Promise<SearchResponse> {
 		const { params, notes: paramNotes } = normalizeParams(this.config, request);
-		const { chain, skipped } = this.resolveChain(
+		const { chain, skipped, prefiltered } = this.resolveChain(
 			request,
 			"search",
 			(instance) => this.adapterFor(instance).unsupported(params, instance),
@@ -258,7 +341,7 @@ export class SearchService {
 		const response = await this.client.execute(
 			chain,
 			(instance) => this.adapterFor(instance).buildSearch(instance, params),
-			{ signal: request.signal, skipped },
+			{ signal: request.signal, skipped, prefiltered },
 			(result) => this.adapterFor(this.instanceOf(result.instance)).checkSearch?.(result, params),
 		);
 		const instance = this.instanceOf(response.instance);
@@ -297,13 +380,13 @@ export class SearchService {
 		const params: ExtractParams = { url, format };
 		if (request.schema !== undefined) params.schema = request.schema;
 
-		const { chain, skipped } = this.resolveChain(request, format, (instance) =>
+		const { chain, skipped, prefiltered } = this.resolveChain(request, format, (instance) =>
 			this.fetchGap(instance, params),
 		);
 		const response = await this.client.execute(
 			chain,
 			(instance) => this.adapterFor(instance).buildExtract(instance, params),
-			{ signal: request.signal, skipped },
+			{ signal: request.signal, skipped, prefiltered },
 			(result) => this.adapterFor(this.instanceOf(result.instance)).checkExtract?.(result, params),
 		);
 		const instance = this.instanceOf(response.instance);
@@ -337,13 +420,13 @@ export class SearchService {
 		const instructions = request.instructions?.trim();
 		if (instructions) params.instructions = instructions;
 
-		const { chain, skipped } = this.resolveChain(request, "map", (instance) =>
+		const { chain, skipped, prefiltered } = this.resolveChain(request, "map", (instance) =>
 			this.mapGap(instance),
 		);
 		const response = await this.client.execute(
 			chain,
 			(instance) => this.adapterFor(instance).buildMap(instance, params),
-			{ signal: request.signal, skipped },
+			{ signal: request.signal, skipped, prefiltered },
 			(result) => this.adapterFor(this.instanceOf(result.instance)).checkMap?.(result, params),
 		);
 		const instance = this.instanceOf(response.instance);
@@ -384,48 +467,69 @@ export class SearchService {
 			if (unavailable) throw new ToolRequestError("实例不可用", `实例不可用：${instance.id}（${unavailable}）`);
 			const unsupported = capability(instance);
 			if (unsupported.length > 0) {
-				throw new ToolRequestError("实例不支持本次请求", `实例 ${instance.id} 不支持 ${unsupported.join("、")}`);
+				throw new ToolRequestError(`实例不支持 ${unsupported.join("、")}`, `实例 ${instance.id} 不支持 ${unsupported.join("、")}`);
 			}
-			return { chain: [instance.id], skipped: [] };
+			return { chain: [instance.id], skipped: [], prefiltered: [] };
 		}
 
 		const ids = operation === "search" ? this.config.searchChain : this.config.fetchChain;
-		const chain: string[] = [];
-		const skipped: string[] = [];
-		const gaps = new Set<string>();
+		const tool = operation === "search" ? "web-search" : operation === "map" ? "web-map" : "web-fetch";
+		const operationLabel = operation === "search" ? "搜索" : operation === "map" ? "站点地图" : "抓取";
+		const provider = request.provider === undefined || request.provider.trim() === "" ? undefined : request.provider;
+		// 替代供应商推荐看当前操作链全集，不受本次显式 provider 限制。
+		const compatibleProviders: PresetId[] = [];
 		for (const id of ids) {
 			const instance = this.instanceOf(id);
-			if (request.provider !== undefined && instance.preset.id !== request.provider) continue;
+			if (this.unavailableReason(instance, operation) !== undefined) continue;
+			if (capability(instance).length > 0) continue;
+			if (!compatibleProviders.includes(instance.preset.id)) compatibleProviders.push(instance.preset.id);
+		}
+
+		const chain: string[] = [];
+		const skipped: string[] = [];
+		const prefiltered: PrefilteredSkip[] = [];
+		const unavailableProviders: PresetId[] = [];
+		for (const id of ids) {
+			const instance = this.instanceOf(id);
+			if (provider !== undefined && instance.preset.id !== provider) continue;
 			const unavailable = this.unavailableReason(instance, operation);
 			if (unavailable) {
 				skipped.push(`已跳过 ${id}：${unavailable}`);
+				if (!unavailableProviders.includes(instance.preset.id)) unavailableProviders.push(instance.preset.id);
 				continue;
 			}
 			const unsupported = capability(instance);
 			if (unsupported.length > 0) {
-				for (const gap of unsupported) gaps.add(gap);
 				skipped.push(`已跳过 ${id}：不支持 ${unsupported.join("、")}`);
+				const entry = prefiltered.find((item) => item.provider === instance.preset.id);
+				if (entry) {
+					for (const gap of unsupported) {
+						if (!entry.gaps.includes(gap)) entry.gaps.push(gap);
+					}
+				} else {
+					prefiltered.push({ provider: instance.preset.id, gaps: [...unsupported] });
+				}
 				continue;
 			}
 			chain.push(id);
 		}
 
 		if (chain.length === 0) {
-			const tool = operation === "search" ? "web-search" : operation === "map" ? "web-map" : "web-fetch";
-			const subject = request.provider ? `${tool}（${request.provider}）` : tool;
-			const message = gaps.size > 0
-				? `${subject}：当前可用供应商不支持 ${[...gaps].join("、")}`
-				: `${subject}：没有可用供应商，请运行 /search 查看配置`;
-			if (request.provider !== undefined) {
+			const subject = provider ? `${tool}（${provider}）` : tool;
+			let detail: string;
+			if (provider !== undefined) {
 				const reason = skipped.join("；") || "当前链上没有该供应商的可用实例";
-				throw new ToolRequestError(message, `${tool} 的供应商 ${request.provider} 没有可调用的实例：${reason}`);
+				detail = `${tool} 的供应商 ${provider} 没有可调用的实例：${reason}`;
+			} else {
+				const reasons = skipped.length > 0 ? skipped.join("；") : this.config.instances
+					.map((instance) => `${instance.id}：${this.unavailableReason(instance, operation) ?? "不在链上"}`)
+					.join("；");
+				detail = `没有可调用的实例：${reasons || "链为空"}`;
 			}
-			const reasons = skipped.length > 0 ? skipped.join("；") : this.config.instances
-				.map((instance) => `${instance.id}：${this.unavailableReason(instance, operation) ?? "不在链上"}`)
-				.join("；");
-			throw new ToolRequestError(message, `没有可调用的实例：${reasons || "链为空"}`);
+			const message = emptyChainMessage(subject, provider, prefiltered, unavailableProviders, compatibleProviders, operationLabel);
+			throw new ToolRequestError(message, detail, prefiltered);
 		}
-		return { chain, skipped };
+		return { chain, skipped, prefiltered };
 	}
 
 	private instanceOf(id: string): ResolvedInstance {

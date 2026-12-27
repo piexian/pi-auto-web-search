@@ -43,6 +43,8 @@ export class ProviderError extends Error {
 	readonly skipped: string[];
 	/** 记录每个失败候选及失败阶段，按实际顺序排列。 */
 	readonly attempts: ProviderAttempt[];
+	/** 参数能力预筛阶段跳过的供应商与缺口（仅供应商级信息）。 */
+	readonly prefiltered: PrefilteredSkip[];
 
 	constructor(init: {
 		instance: string;
@@ -55,6 +57,7 @@ export class ProviderError extends Error {
 		unattempted?: ProviderSkip[];
 		skipped?: string[];
 		attempts?: ProviderAttempt[];
+		prefiltered?: PrefilteredSkip[];
 	}) {
 		super(init.message);
 		this.name = "ProviderError";
@@ -67,8 +70,15 @@ export class ProviderError extends Error {
 		this.unattempted = init.unattempted ?? [];
 		this.skipped = init.skipped ?? [];
 		this.attempts = init.attempts ?? [];
+		this.prefiltered = init.prefiltered ?? [];
 	}
 }
+
+/** 参数能力预筛阶段跳过的供应商与缺口；只含 preset 与固定缺口名。 */
+export type PrefilteredSkip = {
+	provider: PresetId;
+	gaps: string[];
+};
 
 /** 一次失败尝试：实例、供应商、错误分类与拦截后的消息。 */
 export interface ProviderAttempt {
@@ -360,7 +370,7 @@ export class HttpClient {
 	async execute(
 		chain: string[],
 		build: (instance: ResolvedInstance) => RequestSpec,
-		options: RequestOptions & { skipped?: string[] } = {},
+		options: RequestOptions & { skipped?: string[]; prefiltered?: PrefilteredSkip[] } = {},
 		check?: (response: ProviderResponse) => void,
 	): Promise<ProviderResponse> {
 		const allCandidates = chain
@@ -416,7 +426,7 @@ export class HttpClient {
 			}
 			const instance = candidates[index]!;
 			if (options.signal?.aborted) {
-				throw abortedRequest(instance.id, skipsOf(candidates.slice(index)), attempts, skipped);
+				throw abortedRequest(instance.id, skipsOf(candidates.slice(index)), attempts, skipped, options.prefiltered);
 			}
 
 			let spec: RequestSpec | undefined;
@@ -437,13 +447,14 @@ export class HttpClient {
 				const stopForStorage = (storage: QuotaStorageError) => new ProviderError({
 					instance: instance.id, code: "invalidRequest", message: storage.message, quotaStorageError: storage,
 					attempts, skipped, unattempted: skipsOf(candidates.slice(dispatched ? index + 1 : index)),
+					prefiltered: options.prefiltered,
 				});
 				if (error instanceof QuotaStorageError) throw stopForStorage(error);
 				const failure = toProviderError(instance.id, error);
 				// 取消不是供应商失败：已发生的尝试照常带出，取消本身只报一次。
 				if (!failure.quotaStorageError && (failure.code === "aborted" || options.signal?.aborted)) {
 					const remaining = candidates.slice(dispatched ? index + 1 : index);
-					throw abortedRequest(instance.id, skipsOf(remaining), attempts, skipped);
+					throw abortedRequest(instance.id, skipsOf(remaining), attempts, skipped, options.prefiltered);
 				}
 				if (failure.code !== "aborted") {
 					const hop: ProviderAttempt = {
@@ -477,6 +488,7 @@ export class HttpClient {
 				message: lastError.message,
 				skipped,
 				attempts,
+				prefiltered: options.prefiltered,
 			});
 		}
 
@@ -491,6 +503,7 @@ export class HttpClient {
 			unattempted: remaining,
 			skipped,
 			attempts,
+			prefiltered: options.prefiltered,
 		});
 	}
 
@@ -868,8 +881,9 @@ function abortedRequest(
 	remaining: ProviderSkip[] = [],
 	attempts: ProviderAttempt[] = [],
 	skipped: string[] = [],
+	prefiltered: PrefilteredSkip[] = [],
 ): ProviderError {
-	return new ProviderError({ instance, code: "aborted", message: "请求已取消", unattempted: remaining, attempts, skipped });
+	return new ProviderError({ instance, code: "aborted", message: "请求已取消", unattempted: remaining, attempts, skipped, prefiltered });
 }
 
 /** 把链上剩下的实例映射成实例与供应商，用于失败输出。 */

@@ -17,7 +17,7 @@ import {
 	readOAuthToken,
 	type OAuthToken,
 } from "./cloudflare-oauth.ts";
-import { HttpClient, ProviderError, type ProviderAttempt, type ProviderSkip } from "./http.ts";
+import { HttpClient, ProviderError, type PrefilteredSkip, type ProviderAttempt, type ProviderSkip } from "./http.ts";
 import { oauthLockTarget } from "./oauth-lock.ts";
 import { formatInstanceQuotaSummary, UsageStore } from "./key-quota.ts";
 import { SearchService, ToolRequestError, type ExtractResponse, type MapResponse, type SearchResponse } from "./search-service.ts";
@@ -282,7 +282,7 @@ function providerRouting(operation: keyof AdapterCapabilities) {
 			let message: string | undefined;
 			if (Object.hasOwn(args, "instance") || Object.hasOwn(args, "chain")) {
 				message = "不再接受 instance 或 chain；要指定供应商，请使用 provider";
-			} else if ("provider" in args && !providers.some((id) => id === args.provider)) {
+			} else if ("provider" in args && !(typeof args.provider === "string" && args.provider.trim() === "") && !providers.some((id) => id === args.provider)) {
 				message = `web-${operation} 不支持此 provider，可选值：${providers.join("、")}`;
 			}
 			if (message) throw new ToolRequestError(`参数错误：${message}`);
@@ -294,10 +294,17 @@ function providerRouting(operation: keyof AdapterCapabilities) {
 
 	function prepareArguments<S extends TSchema>(args: unknown, parameters: S): Static<S> {
 		checkRoute(args);
+		// 模型常把可选路由参数填成空串；去掉空白 provider，保持与省略参数一致且不改动原入参。
+		let normalizedArgs = args;
+		if (args !== null && typeof args === "object" && "provider" in args && typeof args.provider === "string" && args.provider.trim() === "") {
+			const copy: Record<string, unknown> = { ...args };
+			delete copy.provider;
+			normalizedArgs = copy;
+		}
 		// pi 的校验异常包含完整原始参数，不能直接作为嵌套调用的错误文本。
 		try {
 			return validateToolArguments({ name, description: "", parameters }, {
-				type: "toolCall", id: "", name, arguments: args as JsonObject,
+				type: "toolCall", id: "", name, arguments: normalizedArgs as JsonObject,
 			});
 		} catch {
 			throw invalidInput();
@@ -437,6 +444,14 @@ const failureOutput = Type.Object({
 			provider: Type.String(),
 		}),
 	),
+	prefiltered: Type.Optional(
+		Type.Array(
+			Type.Object({
+				provider: Type.String(),
+				gaps: Type.Array(Type.String()),
+			}),
+		),
+	),
 });
 
 /** 搜索工具的结构化输出，覆盖成功结果与失败尝试链。 */
@@ -554,19 +569,35 @@ function publicErrorMessage(error: unknown): string {
 
 function publicFailure(error: unknown) {
 	const failure = error instanceof ProviderError ? error : undefined;
-	return failureResult(publicErrorMessage(error), failure?.attempts ?? [], failure?.unattempted ?? [], failure?.code === "aborted");
+	return failureResult(
+		publicErrorMessage(error),
+		failure?.attempts ?? [],
+		failure?.unattempted ?? [],
+		failure?.code === "aborted",
+		failure?.prefiltered ?? [],
+	);
 }
 
-function failureResult(message: string, hops: ProviderAttempt[], remaining: ProviderSkip[], cancelled = false) {
+function failureResult(
+	message: string,
+	hops: ProviderAttempt[],
+	remaining: ProviderSkip[],
+	cancelled = false,
+	prefiltered: PrefilteredSkip[] = [],
+) {
 	const attempts = hops.filter((hop) => hop.stage === "request").map((hop) => ({
 		provider: hop.provider, code: hop.code, ...(hop.status === undefined ? {} : { status: hop.status }),
 	}));
 	const unattempted = [...hops.filter((hop) => hop.stage !== "request"), ...remaining]
 		.map(({ provider }) => ({ provider }));
 	const chain = attempts.map((hop) => `${hop.provider} ${failureLabel(hop.code, hop.status)}`).join(" → ");
+	const baseText = chain && !cancelled ? `${message}；尝试链：${chain}` : message;
+	const text = !cancelled && prefiltered.length > 0
+		? `${baseText}；参数预筛跳过（未发请求，不计入切换）：${prefiltered.map((item) => `${item.provider} 不支持 ${item.gaps.join("、")}`).join("；")}`
+		: baseText;
 	return {
-		content: [{ type: "text" as const, text: chain && !cancelled ? `${message}；尝试链：${chain}` : message }],
-		structuredContent: { error: message, attempts, unattempted },
+		content: [{ type: "text" as const, text }],
+		structuredContent: { error: message, attempts, unattempted, ...(prefiltered.length > 0 ? { prefiltered } : {}) },
 		isError: true,
 	};
 }
