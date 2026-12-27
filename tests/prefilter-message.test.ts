@@ -275,7 +275,7 @@ test("取值、长度、数量与组合类预筛缺口给出改取值建议而�
 	const contentsText = textOf(contentsResult.content);
 	assert.equal(contentsResult.isError, true);
 	assert.match(contentsText, /当前供应商 tencent 不支持 contents=markdown，请去除供应商指定/);
-	assert.match(contentsText, /把 contents 参数改为该供应商支持的取值或省略 contents 参数/);
+	assert.match(contentsText, /将 contents 改为 summary 或 none（或省略 contents）/);
 	assert.doesNotMatch(contentsText, /修改不支持的参数取值无效/);
 
 	// query 超长要缩短 query，不能说“省略参数”。
@@ -300,7 +300,7 @@ test("取值、长度、数量与组合类预筛缺口给出改取值建议而�
 		TOOL_CONTEXT,
 	);
 	assert.match(textOf(tooManyDomains.content), /多个 domains/);
-	assert.match(textOf(tooManyDomains.content), /减少 domains 数量到上限以内/);
+	assert.match(textOf(tooManyDomains.content), /将 domains 减少至 1 个或省略 domains/);
 
 	const bothLists = await createSearchTool(runtime).execute(
 		"id",
@@ -324,9 +324,147 @@ test("取值、长度、数量与组合类预筛缺口给出改取值建议而�
 	// baidu 与 tencent 不支持 contents=markdown，anysearch 不支持 freshness，全部预筛跳过。
 	assert.match(mixedText, /anysearch 不支持 freshness/);
 	assert.match(mixedText, /tencent 不支持 contents=markdown/);
-	assert.match(mixedText, /参数本身不支持的字段 freshness 修改取值无效，需整个省略/);
-	assert.match(mixedText, /把 contents 参数改为该供应商支持的取值/);
+	assert.match(mixedText, /anysearch 需同时做到：省略 freshness（修改不支持的参数取值无效）/);
+	assert.match(mixedText, /tencent 需同时做到：将 contents 改为 summary 或 none（或省略 contents）/);
 	assert.doesNotMatch(mixedText, /请去掉不支持的参数后重试/);
 	assert.doesNotMatch(JSON.stringify([mixedDefault.content, mixedDefault.structuredContent]), /PRIVATE_/);
 	assert.equal(server.requests.length, 0);
+});
+
+test("json 抓取预筛提示要求同时处理 schema，按提示调整后真实请求成功", async (t) => {
+	const server = await startMockServer((_request, response) =>
+		sendJson(response, 200, { code: 0, message: "ok", data: { title: "Doc", content: "# 正文" } }),
+	);
+	t.after(() => server.close());
+	const { dir, runtime } = harness([anysearchInstance("PRIVATE_JSON_ANY", server.base)], { fetchChain: ["PRIVATE_JSON_ANY"] });
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const fetchTool = createFetchTool(runtime);
+	const url = "https://example.com/doc";
+	const schema = { type: "object", properties: { title: { type: "string" } } };
+
+	const failed = await fetchTool.execute(
+		"id",
+		{ url, provider: "anysearch", format: "json", schema },
+		undefined,
+		undefined,
+		TOOL_CONTEXT,
+	);
+	assert.equal(failed.isError, true);
+	const text = textOf(failed.content);
+	assert.match(text, /当前供应商 anysearch 不支持 json，请去除供应商指定/);
+	assert.match(text, /将 format 改为 markdown 或 text 并同时去掉 schema/);
+
+	// 验证旧提示指引的两条歧路确实都会失败（不带请求发出）。
+	const onlyFormatChanged = await fetchTool.execute(
+		"id",
+		{ url, provider: "anysearch", format: "markdown", schema },
+		undefined,
+		undefined,
+		TOOL_CONTEXT,
+	);
+	assert.equal(onlyFormatChanged.isError, true);
+	const onlyFormatOmitted = await fetchTool.execute(
+		"id",
+		{ url, provider: "anysearch", schema },
+		undefined,
+		undefined,
+		TOOL_CONTEXT,
+	);
+	assert.equal(onlyFormatOmitted.isError, true);
+	assert.match(textOf(onlyFormatOmitted.content), /不支持 json/);
+
+	// 按新提示两条路（改 format 且去 schema；或两者一起省略）都能真实请求成功。
+	const retryA = await fetchTool.execute(
+		"id",
+		{ url, provider: "anysearch", format: "markdown" },
+		undefined,
+		undefined,
+		TOOL_CONTEXT,
+	);
+	assert.ok(!retryA.isError);
+	const retryB = await fetchTool.execute("id", { url, provider: "anysearch" }, undefined, undefined, TOOL_CONTEXT);
+	assert.ok(!retryB.isError);
+	assert.equal(server.requests.length, 2);
+});
+
+test("answer=true 预筛提示可将 answer 改为 false，按提示调整后真实请求成功", async (t) => {
+	const server = await startMockServer((_request, response) =>
+		sendJson(response, 200, { code: 0, message: "ok", data: { results: [{ title: "R", url: "https://example.com/r" }] } }),
+	);
+	t.after(() => server.close());
+	const { dir, runtime } = harness([anysearchInstance("PRIVATE_ANS_ANY", server.base)]);
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const tool = createSearchTool(runtime);
+
+	const failed = await tool.execute(
+		"id",
+		{ query: "q", provider: "anysearch", answer: true },
+		undefined,
+		undefined,
+		TOOL_CONTEXT,
+	);
+	assert.equal(failed.isError, true);
+	const text = textOf(failed.content);
+	assert.match(text, /将 answer 改为 false 或省略 answer/);
+	assert.doesNotMatch(text, /修改不支持的参数取值无效/);
+	assert.equal(server.requests.length, 0);
+
+	const retried = await tool.execute(
+		"id",
+		{ query: "q", provider: "anysearch", answer: false },
+		undefined,
+		undefined,
+		TOOL_CONTEXT,
+	);
+	assert.ok(!retried.isError);
+	assert.equal(server.requests.length, 1);
+});
+
+test("默认链不同供应商的 domains 缺口分开给条件且按各自条件调整后均可成功", async (t) => {
+	const anyServer = await startMockServer((_request, response) =>
+		sendJson(response, 200, { code: 0, message: "ok", data: { results: [{ title: "A", url: "https://example.com/a" }] } }),
+	);
+	const txServer = await startMockServer((_request, response) =>
+		sendJson(response, 200, { Response: { Pages: [JSON.stringify({ title: "T", url: "https://example.com/t" })] } }),
+	);
+	t.after(() => Promise.all([anyServer.close(), txServer.close()]));
+	const tencent: Record<string, unknown> = { id: "PRIVATE_DOM_TX", preset: "tencent", mode: "sdk", baseUrl: txServer.base, keys: ["key-a"] };
+	const { dir, runtime } = harness(
+		[anysearchInstance("PRIVATE_DOM_ANY", anyServer.base), tencent],
+		{ defaultChain: ["PRIVATE_DOM_ANY", "PRIVATE_DOM_TX"] },
+	);
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const tool = createSearchTool(runtime);
+
+	const failed = await tool.execute(
+		"id",
+		{ query: "q", domains: ["a.com", "b.com"] },
+		undefined,
+		undefined,
+		TOOL_CONTEXT,
+	);
+	assert.equal(failed.isError, true);
+	const text = textOf(failed.content);
+	// anysearch 完全不支持 domains，tencent 只是超过 1 个才不支持：两家条件必须分开陈述。
+	assert.match(text, /anysearch 需同时做到：省略 domains（修改不支持的参数取值无效）/);
+	assert.match(text, /tencent 需同时做到：将 domains 减少至 1 个或省略 domains/);
+	assert.equal(anyServer.requests.length, 0);
+	assert.equal(txServer.requests.length, 0);
+
+	// 默认链下满足 anysearch 的条件：anysearch 参与并真实成功。
+	const retryAny = await tool.execute("id", { query: "q" }, undefined, undefined, TOOL_CONTEXT);
+	assert.ok(!retryAny.isError);
+	assert.equal(anyServer.requests.length, 1);
+
+	// 默认链下满足 tencent 的条件：anysearch 预筛跳过、tencent 真实请求成功。
+	const retryTx = await tool.execute(
+		"id",
+		{ query: "q", domains: ["a.com"] },
+		undefined,
+		undefined,
+		TOOL_CONTEXT,
+	);
+	assert.ok(!retryTx.isError);
+	assert.equal(retryTx.details.providerUsed, "tencent");
+	assert.equal(txServer.requests.length, 1);
 });
