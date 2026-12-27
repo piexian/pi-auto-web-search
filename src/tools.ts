@@ -17,7 +17,7 @@ import {
 	readOAuthToken,
 	type OAuthToken,
 } from "./cloudflare-oauth.ts";
-import { HttpClient, ProviderError, type ProviderAttempt, type ProviderSkip } from "./http.ts";
+import { HttpClient, ProviderError, type PrefilteredSkip, type ProviderAttempt, type ProviderSkip } from "./http.ts";
 import { oauthLockTarget } from "./oauth-lock.ts";
 import { formatInstanceQuotaSummary, UsageStore } from "./key-quota.ts";
 import { SearchService, ToolRequestError, type ExtractResponse, type MapResponse, type SearchResponse } from "./search-service.ts";
@@ -437,6 +437,14 @@ const failureOutput = Type.Object({
 			provider: Type.String(),
 		}),
 	),
+	prefiltered: Type.Optional(
+		Type.Array(
+			Type.Object({
+				provider: Type.String(),
+				gaps: Type.Array(Type.String()),
+			}),
+		),
+	),
 });
 
 /** 搜索工具的结构化输出，覆盖成功结果与失败尝试链。 */
@@ -554,19 +562,29 @@ function publicErrorMessage(error: unknown): string {
 
 function publicFailure(error: unknown) {
 	const failure = error instanceof ProviderError ? error : undefined;
-	return failureResult(publicErrorMessage(error), failure?.attempts ?? [], failure?.unattempted ?? [], failure?.code === "aborted");
+	return failureResult(publicErrorMessage(error), failure?.attempts ?? [], failure?.unattempted ?? [], failure?.code === "aborted", failure?.prefiltered ?? []);
 }
 
-function failureResult(message: string, hops: ProviderAttempt[], remaining: ProviderSkip[], cancelled = false) {
+function failureResult(
+	message: string,
+	hops: ProviderAttempt[],
+	remaining: ProviderSkip[],
+	cancelled = false,
+	prefiltered: PrefilteredSkip[] = [],
+) {
 	const attempts = hops.filter((hop) => hop.stage === "request").map((hop) => ({
 		provider: hop.provider, code: hop.code, ...(hop.status === undefined ? {} : { status: hop.status }),
 	}));
 	const unattempted = [...hops.filter((hop) => hop.stage !== "request"), ...remaining]
 		.map(({ provider }) => ({ provider }));
 	const chain = attempts.map((hop) => `${hop.provider} ${failureLabel(hop.code, hop.status)}`).join(" → ");
+	const baseText = chain && !cancelled ? `${message}；尝试链：${chain}` : message;
+	const text = !cancelled && prefiltered.length > 0
+		? `${baseText}；参数预筛跳过（未发请求，不计入切换）：${prefiltered.map((item) => `${item.provider} 不支持 ${item.gaps.join("、")}`).join("；")}`
+		: baseText;
 	return {
-		content: [{ type: "text" as const, text: chain && !cancelled ? `${message}；尝试链：${chain}` : message }],
-		structuredContent: { error: message, attempts, unattempted },
+		content: [{ type: "text" as const, text }],
+		structuredContent: { error: message, attempts, unattempted, ...(prefiltered.length > 0 ? { prefiltered } : {}) },
 		isError: true,
 	};
 }
